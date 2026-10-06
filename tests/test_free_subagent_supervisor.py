@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused tests for free_subagent_supervisor (read-only slice)."""
+
 import json
 import os
 import pathlib
@@ -23,9 +24,7 @@ def test_enumerate_free_models_from_fixture():
     # Deepseek is not free in fixture (pricing non-zero, no free tag), so should be absent.
     assert not deepseek_in_models, f"expected deepseek excluded from free models: {models}"
     paid_completion = any("zero-prompt-paid-completion" in (m.get("id") or "") for m in models)
-    assert not paid_completion, (
-        "zero prompt price alone must never qualify a paid-completion model as free"
-    )
+    assert not paid_completion, "zero prompt price alone must never qualify a paid-completion model as free"
 
 
 def test_credential_present_no_secret_leak():
@@ -66,8 +65,6 @@ def test_register_inspect_duplicates():
         assert dups[0]["worktree"] == "/tmp/wt-test-dup"
     finally:
         path.unlink(missing_ok=True)
-
-
 
 
 def test_register_rejects_unresolved_router_alias_and_records_exact_model():
@@ -119,6 +116,7 @@ def test_register_rejects_unresolved_router_alias_and_records_exact_model():
     finally:
         path.unlink(missing_ok=True)
 
+
 def test_projection_readonly_and_verdict():
     proj = supervisor.emit_projection(
         free_models=supervisor.enumerate_free_models(FIXTURE_MODELS),
@@ -138,7 +136,7 @@ def test_projection_healthy_when_clean():
     try:
         # Empty clean state with free models and credential simulated by monkey? We just test structure.
         proj = supervisor.emit_projection(
-            free_models=[{"id":"openrouter/free/test","tags":["free"]}],
+            free_models=[{"id": "openrouter/free/test", "tags": ["free"]}],
             state_path=clean_path,
         )
         assert proj.get("read_only") is True
@@ -174,9 +172,12 @@ def test_sqlite_session_history_is_not_treated_as_concurrent_process_duplication
 
 
 def test_discover_live_sessions_readonly_query_only():
-    import sys, sqlite3
+    import sqlite3
+    import sys
+
     sys.path.insert(0, "scripts")
-    from free_subagent_supervisor import discover_live_sessions, _opencode_db_uri
+    from free_subagent_supervisor import _opencode_db_uri, discover_live_sessions
+
     result = discover_live_sessions(query_only=True)
     assert isinstance(result, list)
     # Verify path derived from HOME (not a literal hardcoded /home/scott in source)
@@ -195,7 +196,8 @@ def test_discover_live_sessions_readonly_query_only():
 
 
 def test_projection_with_trace_exporter_integration():
-    import sys, json
+    import sys
+
     sys.path.insert(0, "scripts")
     from free_subagent_supervisor import emit_projection
 
@@ -206,7 +208,7 @@ def test_projection_with_trace_exporter_integration():
     trace_exporter_path = pathlib.Path(__file__).parent / "fixtures" / "empty_trace_exporter.py"
     if not trace_exporter_path.exists():
         # Create a mock trace exporter
-        trace_exporter_path.write_text('''
+        trace_exporter_path.write_text("""
 import json
 import pathlib
 import sqlite3
@@ -214,13 +216,19 @@ from typing import Any
 
 def export_sessions(db_path: pathlib.Path) -> list[dict[str, Any]]:
     return []
-''')
+""")
 
     # Test projection with trace exporter (will fail gracefully if no DB)
     proj = emit_projection(
-        free_models=[{"id": "openrouter/claude-3.5-sonnet", "provider": "openrouter", "pricing": {"prompt": "0", "completion": "0"}}],
+        free_models=[
+            {
+                "id": "openrouter/claude-3.5-sonnet",
+                "provider": "openrouter",
+                "pricing": {"prompt": "0", "completion": "0"},
+            }
+        ],
         state_path=FIXTURE_STATE,
-        trace_exporter_path=trace_exporter_path
+        trace_exporter_path=trace_exporter_path,
     )
 
     # Check that trace exporter integration fields are present
@@ -232,17 +240,12 @@ def export_sessions(db_path: pathlib.Path) -> list[dict[str, Any]]:
 
 def test_trace_exporter_readonly_query_only():
     import importlib.util
-    import json
     import pathlib
     import sqlite3
     import tempfile
     from typing import Any
 
-    MODULE_PATH = (
-        pathlib.Path(__file__).parent.parent
-        / "scripts"
-        / "export_opencode_session_traces.py"
-    )
+    MODULE_PATH = pathlib.Path(__file__).parent.parent / "scripts" / "export_opencode_session_traces.py"
     SPEC = importlib.util.spec_from_file_location("trace_exporter", MODULE_PATH)
     trace_exporter = importlib.util.module_from_spec(SPEC)
     assert SPEC.loader is not None
@@ -273,9 +276,19 @@ def test_trace_exporter_readonly_query_only():
         con.execute(
             "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                "ses_trace_test", None, str(root), "trace-test-session",
+                "ses_trace_test",
+                None,
+                str(root),
+                "trace-test-session",
                 json.dumps({"providerID": "test-provider", "id": "test-model", "variant": "test"}),
-                0.0, 100, 20, 5, 50, 0, 1, 2,
+                0.0,
+                100,
+                20,
+                5,
+                50,
+                0,
+                1,
+                2,
             ),
         )
         con.commit()
@@ -297,7 +310,7 @@ def test_classify_free_model_openrouter_account_free():
         "id": "openrouter/anthropic/claude-3.5-sonnet",
         "provider": "openrouter",
         "pricing": {"prompt": "0", "completion": "0"},
-        "tags": ["free"]
+        "tags": ["free"],
     }
     assert classify_free_model(model) == "opencode-native-free"
 
@@ -323,7 +336,7 @@ def test_classify_free_model_opencode_native():
     model = {
         "id": "openrouter/some-model:free",
         "provider": "openrouter",
-        "pricing": {"prompt": "0.1", "completion": "0.2"}
+        "pricing": {"prompt": "0.1", "completion": "0.2"},
     }
     assert classify_free_model(model) == "opencode-native-free"
 
@@ -332,7 +345,7 @@ def test_classify_free_model_opencode_native():
         "id": "openrouter/some-model",
         "provider": "openrouter",
         "pricing": {"prompt": "0.1", "completion": "0.2"},
-        "tags": ["free"]
+        "tags": ["free"],
     }
     assert classify_free_model(model) == "opencode-native-free"
 
@@ -341,19 +354,11 @@ def test_classify_free_model_provider_specific():
     from free_subagent_supervisor import classify_free_model
 
     # Z.AI zero-cost
-    model = {
-        "id": "zai/glm-4-flash",
-        "provider": "zai",
-        "pricing": {"prompt": "0", "completion": "0"}
-    }
+    model = {"id": "zai/glm-4-flash", "provider": "zai", "pricing": {"prompt": "0", "completion": "0"}}
     assert classify_free_model(model) == "zai-zero-cost"
 
     # Cohere zero-cost
-    model = {
-        "id": "cohere/command-r-plus",
-        "provider": "cohere",
-        "pricing": {"prompt": "0", "completion": "0"}
-    }
+    model = {"id": "cohere/command-r-plus", "provider": "cohere", "pricing": {"prompt": "0", "completion": "0"}}
     assert classify_free_model(model) == "cohere-zero-cost"
 
     # Rate-limited Cohere
@@ -361,11 +366,7 @@ def test_classify_free_model_provider_specific():
     assert classify_free_model(model) == "rate-limited"
 
     # LM Studio
-    model = {
-        "id": "lmstudio/mistral",
-        "provider": "lmstudio",
-        "pricing": {"prompt": "0", "completion": "0"}
-    }
+    model = {"id": "lmstudio/mistral", "provider": "lmstudio", "pricing": {"prompt": "0", "completion": "0"}}
     assert classify_free_model(model) == "lmstudio-zero-cost"
 
 
@@ -373,11 +374,7 @@ def test_classify_free_model_unknown_free():
     from free_subagent_supervisor import classify_free_model
 
     # Unknown free model (zero pricing but unclassified provider)
-    model = {
-        "id": "custom/free-model",
-        "provider": "custom",
-        "pricing": {"prompt": "0", "completion": "0"}
-    }
+    model = {"id": "custom/free-model", "provider": "custom", "pricing": {"prompt": "0", "completion": "0"}}
     assert classify_free_model(model) == "unknown-free"
 
     # Model with partial zero pricing (should be rate-limited)
@@ -396,11 +393,7 @@ def test_enumerate_free_models_with_classification():
     # Check that each model has classification
     for m in models:
         assert "free_model_type" in m
-        assert m["free_model_type"] in [
-            "openrouter-account-free",
-            "opencode-native-free",
-            "rate-limited"
-        ]
+        assert m["free_model_type"] in ["openrouter-account-free", "opencode-native-free", "rate-limited"]
 
     # Verify specific model types from fixture
     # Claude has tags=["free"] so it's classified as opencode-native-free
@@ -418,10 +411,7 @@ def test_enumerate_free_models_with_classification():
     deepseek_ids = [m.get("id", "") for m in models if "deepseek" in m.get("id", "").lower()]
     assert len(deepseek_ids) == 0, "Deepseek with paid pricing should not be included in free models"
 
-    zero_pricing_ids = [
-        m.get("id", "") for m in models
-        if "zero-prompt-paid-completion" in m.get("id", "")
-    ]
+    zero_pricing_ids = [m.get("id", "") for m in models if "zero-prompt-paid-completion" in m.get("id", "")]
     assert len(zero_pricing_ids) == 0, "Zero-prompt-paid-completion should not be included in free models"
 
 
@@ -446,15 +436,11 @@ def test_projection_includes_free_model_types():
                 "id": "openrouter/claude-3.5-sonnet",
                 "provider": "openrouter",
                 "pricing": {"prompt": "0", "completion": "0"},
-                "tags": ["free"]
+                "tags": ["free"],
             },
-            {
-                "id": "openrouter/claude-3.5-sonnet:free",
-                "provider": "openrouter",
-                "tags": ["free"]
-            },
+            {"id": "openrouter/claude-3.5-sonnet:free", "provider": "openrouter", "tags": ["free"]},
         ],
-        state_path=FIXTURE_STATE
+        state_path=FIXTURE_STATE,
     )
 
     assert "free_model_types" in proj
@@ -467,7 +453,6 @@ FIXTURE_POOLS = pathlib.Path(__file__).parent / "fixtures" / "provider_pools_sam
 
 
 def _load_pool_models():
-    import json
 
     models = []
     with FIXTURE_POOLS.open("r", encoding="utf-8") as handle:
@@ -485,8 +470,8 @@ def test_kilo_anonymous_pool_constants():
     from free_subagent_supervisor import (
         KILO_ANONYMOUS_BASE_URL,
         KILO_ANONYMOUS_BEARER,
-        pool_tier,
         is_anonymous_pool,
+        pool_tier,
     )
 
     assert KILO_ANONYMOUS_BASE_URL == "https://api.kilo.ai/api/openrouter"
@@ -504,8 +489,8 @@ def test_kilo_anonymous_pool_constants():
 def test_pool_ordering_prefers_anonymous_before_reserved():
     from free_subagent_supervisor import (
         order_free_pools,
-        pool_tier,
         pool_preference_rank,
+        pool_tier,
     )
 
     models = _load_pool_models()
@@ -531,15 +516,13 @@ def test_pool_ordering_prefers_anonymous_before_reserved():
 
 
 def test_zai_is_reserve_only_unless_explicitly_requested():
-    from free_subagent_supervisor import order_free_pools, pool_tier, RESERVE_ONLY_POOLS
+    from free_subagent_supervisor import RESERVE_ONLY_POOLS, order_free_pools, pool_tier
 
     models = _load_pool_models()
 
     # Default: Z.AI excluded entirely.
     default_ordered = order_free_pools(models, allow_reserve=False)
-    assert "zai-reserve" not in {
-        pool_tier(m.get("provider") or "", m.get("base_url") or "") for m in default_ordered
-    }
+    assert "zai-reserve" not in {pool_tier(m.get("provider") or "", m.get("base_url") or "") for m in default_ordered}
 
     # Explicitly requested: Z.AI included, but still ranked after
     # every anonymous / zero-cost pool.
@@ -571,7 +554,7 @@ def test_route_kind_distinguishes_exact_model_from_router_alias():
 
 
 def test_provider_state_surface_without_spending():
-    from free_subagent_supervisor import provider_state, PROVIDER_STATES
+    from free_subagent_supervisor import PROVIDER_STATES, provider_state
 
     assert set(PROVIDER_STATES) == {
         "usable",
@@ -582,33 +565,53 @@ def test_provider_state_surface_without_spending():
     }
 
     # Zero-cost model is usable.
-    assert provider_state({
-        "id": "kilo/kimi-k2-turbo",
-        "provider": "kilo",
-        "base_url": "https://api.kilo.ai/api/openrouter",
-        "pricing": {"prompt": "0", "completion": "0"},
-    }) == "usable"
+    assert (
+        provider_state(
+            {
+                "id": "kilo/kimi-k2-turbo",
+                "provider": "kilo",
+                "base_url": "https://api.kilo.ai/api/openrouter",
+                "pricing": {"prompt": "0", "completion": "0"},
+            }
+        )
+        == "usable"
+    )
 
     # Kilo anonymous pool is zero-cost by policy even without pricing metadata.
-    assert provider_state({
-        "id": "kilo/kimi-k2-turbo",
-        "provider": "kilo",
-        "base_url": "https://api.kilo.ai/api/openrouter",
-    }) == "usable"
+    assert (
+        provider_state(
+            {
+                "id": "kilo/kimi-k2-turbo",
+                "provider": "kilo",
+                "base_url": "https://api.kilo.ai/api/openrouter",
+            }
+        )
+        == "usable"
+    )
 
     # A non-zero price is always payment_required and never auto-spent.
-    assert provider_state({
-        "id": "openrouter/anthropic/claude-sonnet-4.5",
-        "provider": "openrouter",
-        "pricing": {"prompt": "3.0", "completion": "15.0"},
-    }) == "payment_required"
+    assert (
+        provider_state(
+            {
+                "id": "openrouter/anthropic/claude-sonnet-4.5",
+                "provider": "openrouter",
+                "pricing": {"prompt": "3.0", "completion": "15.0"},
+            }
+        )
+        == "payment_required"
+    )
 
     # Unknown provider is unqualified.
-    assert provider_state({
-        "id": "unknown/model",
-        "provider": "some-unknown-provider",
-        "pricing": {"prompt": "0", "completion": "0"},
-    }) == "unqualified"
+    assert (
+        provider_state(
+            {
+                "id": "unknown/model",
+                "provider": "some-unknown-provider",
+                "pricing": {"prompt": "0", "completion": "0"},
+            }
+        )
+        == "unqualified"
+    )
 
     # Read-only observed signals upgrade the state without spending.
     base = {
@@ -780,7 +783,6 @@ def test_projection_healthy_with_anonymous_pool_even_without_credential():
 
 
 def test_provider_pools_cli_exposes_reserve_policy():
-    import json
     import subprocess
     import sys
 
@@ -808,7 +810,6 @@ def test_provider_pools_cli_exposes_reserve_policy():
 
 
 def test_provider_pools_cli_allow_reserve_includes_zai():
-    import json
     import subprocess
     import sys
 
@@ -819,9 +820,12 @@ def test_provider_pools_cli_allow_reserve_includes_zai():
 
     proc = subprocess.run(
         [
-            sys.executable, str(script),
-            "--provider-pools", "--allow-reserve",
-            "--pools-fixture", str(FIXTURE_POOLS),
+            sys.executable,
+            str(script),
+            "--provider-pools",
+            "--allow-reserve",
+            "--pools-fixture",
+            str(FIXTURE_POOLS),
         ],
         capture_output=True,
         text=True,

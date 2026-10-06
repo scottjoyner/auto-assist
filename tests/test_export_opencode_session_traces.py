@@ -5,12 +5,7 @@ import sqlite3
 import subprocess
 import tempfile
 
-
-MODULE_PATH = (
-    pathlib.Path(__file__).parent.parent
-    / "scripts"
-    / "export_opencode_session_traces.py"
-)
+MODULE_PATH = pathlib.Path(__file__).parent.parent / "scripts" / "export_opencode_session_traces.py"
 SPEC = importlib.util.spec_from_file_location("trace_exporter", MODULE_PATH)
 trace_exporter = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
@@ -43,9 +38,19 @@ def test_export_preserves_model_tokens_tools_and_git_shape():
         con.execute(
             "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                "ses1", None, str(root), "trace-test",
+                "ses1",
+                None,
+                str(root),
+                "trace-test",
                 json.dumps({"providerID": "zai", "id": "glm-4.5-flash", "variant": "default"}),
-                0.0, 100, 20, 5, 50, 0, 1, 2,
+                0.0,
+                100,
+                20,
+                5,
+                50,
+                0,
+                1,
+                2,
             ),
         )
         con.execute(
@@ -113,22 +118,44 @@ def test_export_records_exact_requested_and_resolved_model():
         con.execute(
             "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                "ses_alias", None, str(root), "alias-route",
+                "ses_alias",
+                None,
+                str(root),
+                "alias-route",
                 json.dumps({"providerID": "openrouter", "id": "openrouter/free"}),
-                0.0, 10, 5, 0, 0, 0, 1, 2,
+                0.0,
+                10,
+                5,
+                0,
+                0,
+                0,
+                1,
+                2,
             ),
         )
         # An exact-model route with a resolved model reported by the provider.
         con.execute(
             "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                "ses_exact", None, str(root), "exact-route",
-                json.dumps({
-                    "providerID": "kilo",
-                    "id": "kilo/kimi-k2-turbo",
-                    "resolvedID": "kilo/kimi-k2-turbo-2026-01",
-                }),
-                0.0, 20, 8, 0, 0, 0, 1, 2,
+                "ses_exact",
+                None,
+                str(root),
+                "exact-route",
+                json.dumps(
+                    {
+                        "providerID": "kilo",
+                        "id": "kilo/kimi-k2-turbo",
+                        "resolvedID": "kilo/kimi-k2-turbo-2026-01",
+                    }
+                ),
+                0.0,
+                20,
+                8,
+                0,
+                0,
+                0,
+                1,
+                2,
             ),
         )
         con.commit()
@@ -166,10 +193,18 @@ def test_exporter_records_git_head_and_worktree():
         )
         subprocess.run(
             [
-                "git", "-C", str(root),
-                "-c", "user.email=test@example.com",
-                "-c", "user.name=Test",
-                "commit", "--allow-empty", "-q", "-m", "init",
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
             ],
             check=True,
             capture_output=True,
@@ -198,9 +233,19 @@ def test_exporter_records_git_head_and_worktree():
         con.execute(
             "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                "ses_git", None, str(root), "git-route",
+                "ses_git",
+                None,
+                str(root),
+                "git-route",
                 json.dumps({"providerID": "zai", "id": "zai/glm-4.7-flash"}),
-                0.0, 1, 1, 0, 0, 0, 1, 2,
+                0.0,
+                1,
+                1,
+                0,
+                0,
+                0,
+                1,
+                2,
             ),
         )
         con.commit()
@@ -221,11 +266,7 @@ def test_exporter_records_git_head_and_worktree():
 def test_supervisor_annotates_trace_sessions_with_route_kind():
     import importlib.util
 
-    supervisor_path = (
-        pathlib.Path(__file__).parent.parent
-        / "scripts"
-        / "free_subagent_supervisor.py"
-    )
+    supervisor_path = pathlib.Path(__file__).parent.parent / "scripts" / "free_subagent_supervisor.py"
     spec = importlib.util.spec_from_file_location("free_subagent_supervisor", supervisor_path)
     supervisor = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
