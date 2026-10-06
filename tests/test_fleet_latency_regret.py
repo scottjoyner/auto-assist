@@ -280,4 +280,3 @@ def test_shadow_plan_without_artifact_identity_is_rejected() -> None:
                 )
             ],
         )
-
