@@ -1,270 +1,210 @@
-#!/usr/bin/env python3
-"""Tests for launch_kilo_exact.py - narrowest launch/registration helper."""
-
 from __future__ import annotations
 
+import importlib.util
 import json
 import pathlib
+import sqlite3
 import subprocess
-import sys
 import tempfile
-import unittest
-from unittest.mock import MagicMock, patch
+from unittest import mock
 
-# Add the scripts directory to the path
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+MODULE_PATH = pathlib.Path(__file__).parent.parent / "scripts" / "launch_kilo_exact.py"
+SPEC = importlib.util.spec_from_file_location("launch_kilo_exact", MODULE_PATH)
+launch_kilo_exact = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(launch_kilo_exact)
 
 
-class TestLaunchKiloExact(unittest.TestCase):
-    """Test cases for the launch_kilo_exact helper."""
+def test_qualified_models_are_exact_and_live_ids():
+    expected = {
+        "nvidia/nemotron-3-super-120b-a12b:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "cohere/north-mini-code:free",
+        "dots-studio/dots-3-note-preview:free",
+    }
+    assert launch_kilo_exact.QUALIFIED_EXACT_MODELS == expected
+    for model in expected:
+        assert launch_kilo_exact.route_kind(model) == "exact"
+        launch_kilo_exact.validate_model(model)
 
-    def setUp(self):
-        """Set up test fixtures."""
-        self.temp_dir = pathlib.Path(tempfile.mkdtemp())
-        self.trace_exporter_path = pathlib.Path(__file__).parent / "export_opencode_session_traces.py"
 
-    def tearDown(self):
-        """Clean up test fixtures."""
-        if self.temp_dir.exists():
-            import shutil
+def test_alias_and_unknown_models_fail_closed():
+    for model in ("openrouter/free", "kilo/auto", "auto", "free"):
+        try:
+            launch_kilo_exact.validate_model(model)
+            raise AssertionError(model)
+        except ValueError:
+            pass
+    try:
+        launch_kilo_exact.validate_model("some-paid/model")
+        raise AssertionError("unknown model should fail")
+    except ValueError as exc:
+        assert "qualified" in str(exc)
 
-            shutil.rmtree(self.temp_dir)
 
-    def test_route_kind_exact_model(self):
-        """Test that exact model IDs are correctly identified as 'exact'."""
-        from scripts.launch_kilo_exact import route_kind
+def test_build_command_matches_proven_live_cli(monkeypatch):
+    monkeypatch.setenv("OPENCODE_BIN", "/opt/opencode")
+    cmd = launch_kilo_exact.build_command(
+        "cohere/north-mini-code:free",
+        "trace-title",
+        "do useful work",
+    )
+    assert cmd == [
+        "/opt/opencode",
+        "run",
+        "--auto",
+        "--format",
+        "json",
+        "--title",
+        "trace-title",
+        "-m",
+        "kilo_free/cohere/north-mini-code:free",
+        "do useful work",
+    ]
 
-        exact_model = "kilo/meta-llama/Meta-Llama-3.1-405B-Instruct"
-        self.assertEqual(route_kind(exact_model), "exact")
 
-        # Router aliases should be identified as 'alias'
-        alias_model = "kilo/auto"
-        self.assertEqual(route_kind(alias_model), "alias")
+def _make_session_db(
+    path: pathlib.Path,
+    *,
+    title: str,
+    directory: str,
+    sid: str = "ses-real",
+    model_id: str = "nvidia/nemotron-3-super-120b-a12b:free",
+    created_ms: int = 1,
+):
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE session "
+        "(id TEXT, title TEXT, directory TEXT, model TEXT, time_created INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO session VALUES (?,?,?,?,?)",
+        (
+            sid,
+            title,
+            directory,
+            json.dumps({"providerID": "kilo_free", "id": model_id}),
+            created_ms,
+        ),
+    )
+    con.commit()
+    con.close()
 
-        openrouter_alias = "openrouter/free"
-        self.assertEqual(route_kind(openrouter_alias), "alias")
 
-    def test_is_exact_kilo_free_model(self):
-        """Test exact Kilo free model identification."""
-        from scripts.launch_kilo_exact import is_exact_kilo_free_model
+def test_session_id_from_jsonl_reads_real_opencode_event(tmp_path):
+    stdout = tmp_path / "run.jsonl"
+    stdout.write_text(
+        json.dumps({"type": "step_start", "sessionID": "ses-from-jsonl"}) + "\n"
+    )
+    assert launch_kilo_exact._session_id_from_jsonl(stdout) == "ses-from-jsonl"
 
-        # Test with a known exact Kilo free model
-        result = is_exact_kilo_free_model("kilo/meta-llama/Meta-Llama-3.1-405B-Instruct")
-        self.assertTrue(result)
 
-        # Test with a non-Kilo model
-        result = is_exact_kilo_free_model("openrouter/meta-llama/Meta-Llama-3.1-405B-Instruct")
-        self.assertFalse(result)
+def test_wait_for_session_cross_checks_jsonl_id_and_model_not_directory():
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        db = root / "opencode.db"
+        stdout = root / "run.jsonl"
+        stdout.write_text(
+            json.dumps({"type": "step_start", "sessionID": "ses-real-123"}) + "\n"
+        )
+        # OpenCode may record a project root different from the Popen cwd.
+        _make_session_db(
+            db,
+            title="real-title",
+            directory="/different/opencode/project/root",
+            sid="ses-real-123",
+            model_id="cohere/north-mini-code:free",
+            created_ms=100,
+        )
+        assert launch_kilo_exact.wait_for_session(
+            db,
+            title="real-title",
+            model_id="cohere/north-mini-code:free",
+            stdout_path=stdout,
+            not_before_ms=0,
+            timeout_seconds=0.2,
+        ) == "ses-real-123"
 
-        # Test with a router alias
-        result = is_exact_kilo_free_model("kilo/auto")
-        self.assertFalse(result)
 
-    def test_route_kind_router_alias(self):
-        """Test that router alias tokens are correctly identified."""
-        from scripts.launch_kilo_exact import route_kind
+def test_failure_classification():
+    assert launch_kilo_exact.classify_failure("HTTP 429 rate limit exceeded") == "rate_limited"
+    assert launch_kilo_exact.classify_failure("402 payment required") == "payment_required"
+    assert launch_kilo_exact.classify_failure("monthly quota exhausted") == "quota_exhausted"
+    assert launch_kilo_exact.classify_failure("401 Unauthorized") == "auth_error"
+    assert launch_kilo_exact.classify_failure("boom") == "process_error"
 
-        for alias in ["free", "auto", "router", "any", "best", "default"]:
-            with self.subTest(alias=alias):
-                model_id = f"kilo/{alias}"
-                self.assertEqual(route_kind(model_id), "alias")
 
-    def test_validate_kilo_model_router_alias_rejection(self):
-        """Test that router aliases are rejected for real work."""
-        from scripts.launch_kilo_exact import validate_kilo_model
+def test_dry_run_does_not_spawn_process(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENCODE_BIN", "/opt/opencode")
+    with mock.patch.object(subprocess, "Popen") as popen:
+        result = launch_kilo_exact.launch(
+            model_id="nvidia/nemotron-3-super-120b-a12b:free",
+            objective="test objective",
+            worktree=tmp_path,
+            state_path=tmp_path / "state.jsonl",
+            trace_dir=tmp_path / "traces",
+            db_path=tmp_path / "opencode.db",
+            supervisor_path=MODULE_PATH.parent / "free_subagent_supervisor.py",
+            exporter_path=MODULE_PATH.parent / "export_opencode_session_traces.py",
+            title="dry-run-title",
+            dry_run=True,
+        )
+    popen.assert_not_called()
+    assert result["dry_run"] is True
+    assert result["effective_model"] == "nvidia/nemotron-3-super-120b-a12b:free"
+    assert result["stdin"] == "/dev/null"
 
-        # Use proper router alias tokens from ROUTE_ALIAS_TOKENS
-        router_aliases = ["kilo/auto", "kilo/free", "kilo/router", "kilo/any", "kilo/best", "kilo/default"]
 
-        for alias in router_aliases:
-            with self.subTest(alias=alias):
-                with self.assertRaises(ValueError) as cm:
-                    validate_kilo_model(alias)
+def test_launch_uses_real_child_pid_and_real_session_id(tmp_path, monkeypatch):
+    db = tmp_path / "opencode.db"
+    _make_session_db(db, title="live-title", directory=str(tmp_path), sid="ses-from-db")
 
-                self.assertIn("Router aliases are not allowed", str(cm.exception))
+    class FakeProc:
+        pid = 4242
+        returncode = 0
+        def wait(self, timeout=None):
+            return 0
+        def terminate(self):
+            pass
+        def kill(self):
+            pass
 
-    def test_validate_kilo_model_validation_error(self):
-        """Test validation error for non-Kilo models."""
-        from scripts.launch_kilo_exact import validate_kilo_model
-
-        # Mock the is_exact_kilo_free_model to return False for non-Kilo models
-        with patch("scripts.launch_kilo_exact.is_exact_kilo_free_model") as mock_is_kilo:
-            mock_is_kilo.return_value = False
-
-            with self.assertRaises(ValueError) as cm:
-                validate_kilo_model("openrouter/meta-llama/Meta-Llama-3.1-405B-Instruct")
-
-            self.assertIn("not an explicitly qualified exact Kilo free model", str(cm.exception))
-
-    def test_launch_opencode_noninteractive_command_construction(self):
-        """Test that the noninteractive launch command is correctly constructed."""
-        from scripts.launch_kilo_exact import _opencode_binary, launch_opencode_noninteractive
-
-        with patch("scripts.launch_kilo_exact._opencode_binary") as mock_opencode:
-            mock_opencode.return_value = "/fake/opencode"
-
-            model_id = "kilo/meta-llama/Meta-Llama-3.1-405B-Instruct"
-            objective = "Test objective"
-            worktree = "/fake/worktree"
-            pid = 12345
-            session_id = "test-session-123"
-
-            with patch("subprocess.run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-
-                launch_opencode_noninteractive(
-                    model_id=model_id,
-                    objective=objective,
-                    worktree=worktree,
-                    pid=pid,
-                    session_id=session_id,
-                )
-
-                # Verify command construction
-                mock_run.assert_called_once()
-                call_args = mock_run.call_args
-                cmd = call_args[0][0]
-
-                self.assertEqual(cmd[0], "/fake/opencode")
-                self.assertEqual(cmd[1], "run")
-                self.assertEqual(cmd[2], "--model")
-                self.assertEqual(cmd[3], model_id)
-                self.assertEqual(cmd[4], "--worktree")
-                self.assertEqual(cmd[5], worktree)
-                self.assertEqual(cmd[6], "--no-interactive")
-                self.assertEqual(cmd[7], "--stdin")
-                self.assertEqual(cmd[8], "/dev/null")
-                self.assertEqual(cmd[9], objective)
-
-    def test_register_launch_basic(self):
-        """Test basic launch registration."""
-        from scripts.launch_kilo_exact import register_launch
-
-        model_id = "kilo/meta-llama/Meta-Llama-3.1-405B-Instruct"
-        objective = "Test objective"
-        worktree = "/fake/worktree"
-        pid = 12345
-        session_id = "test-session-123"
-        status = "launched"
-
-        result = register_launch(
-            model_id=model_id,
-            objective=objective,
-            worktree=worktree,
-            pid=pid,
-            session_id=session_id,
-            status=status,
+    fake_proc = FakeProc()
+    monkeypatch.setenv("OPENCODE_BIN", "/opt/opencode")
+    with (
+        mock.patch.object(subprocess, "Popen", return_value=fake_proc) as popen,
+        mock.patch.object(
+            launch_kilo_exact, "wait_for_session", return_value="ses-from-db"
+        ),
+        mock.patch.object(launch_kilo_exact, "_register_initial") as register,
+        mock.patch.object(launch_kilo_exact, "_update_state") as update,
+        mock.patch.object(
+            launch_kilo_exact,
+            "_final_session_trace",
+            return_value={
+                "session_id": "ses-from-db",
+                "effective_model": "cohere/north-mini-code:free",
+            },
+        ),
+    ):
+        result = launch_kilo_exact.launch(
+            model_id="cohere/north-mini-code:free",
+            objective="test objective",
+            worktree=tmp_path,
+            state_path=tmp_path / "state.jsonl",
+            trace_dir=tmp_path / "traces",
+            db_path=db,
+            supervisor_path=MODULE_PATH.parent / "free_subagent_supervisor.py",
+            exporter_path=MODULE_PATH.parent / "export_opencode_session_traces.py",
+            title="live-title",
         )
 
-        self.assertEqual(result["session_id"], session_id)
-        self.assertEqual(result["requested_model"], model_id)
-        self.assertEqual(result["resolved_model"], None)
-        self.assertEqual(result["effective_model"], model_id)
-        self.assertEqual(result["route_kind"], "exact")
-        self.assertEqual(result["model_attribution"], "exact-request")
-        self.assertEqual(result["model_identity_complete"], True)
-        self.assertEqual(result["worktree"], worktree)
-        self.assertEqual(result["fleet_pid"], pid)
-        self.assertEqual(result["objective"], objective)
-        self.assertEqual(result["status"], status)
-
-    def test_register_launch_with_trace_exporter(self):
-        """Test launch registration with trace exporter integration."""
-        from scripts.launch_kilo_exact import register_launch
-
-        model_id = "kilo/meta-llama/Meta-Llama-3.1-405B-Instruct"
-        objective = "Test objective"
-        worktree = "/fake/worktree"
-        pid = 12345
-        session_id = "test-session-123"
-        status = "launched"
-
-        result = register_launch(
-            model_id=model_id,
-            objective=objective,
-            worktree=worktree,
-            pid=pid,
-            session_id=session_id,
-            status=status,
-            trace_exporter_path=self.trace_exporter_path,
-        )
-
-        # Should still work even if trace exporter integration fails
-        self.assertEqual(result["session_id"], session_id)
-        self.assertEqual(result["requested_model"], model_id)
-
-    @patch("scripts.launch_kilo_exact.validate_kilo_model")
-    @patch("scripts.launch_kilo_exact.launch_opencode_noninteractive")
-    @patch("scripts.launch_kilo_exact.register_launch")
-    @patch("uuid.uuid4")
-    def test_launch_kilo_exact_success(self, mock_uuid, mock_register, mock_launch, mock_validate):
-        """Test successful launch of exact Kilo model."""
-        from scripts.launch_kilo_exact import launch_kilo_exact
-
-        mock_validate.return_value = None
-        mock_launch.return_value = MagicMock(returncode=0, stdout="", stderr="")
-        mock_register.return_value = {"session_id": "test-session-123"}
-        mock_uuid.return_value = "test-session-123"
-
-        result = launch_kilo_exact(
-            model_id="kilo/meta-llama/Meta-Llama-3.1-405B-Instruct",
-            objective="Test objective",
-            worktree="/fake/worktree",
-            trace_exporter_path=self.trace_exporter_path,
-        )
-
-        self.assertTrue(result["success"])
-        self.assertEqual(result["model_id"], "kilo/meta-llama/Meta-Llama-3.1-405B-Instruct")
-        self.assertEqual(result["registration"]["session_id"], "test-session-123")
-
-    @patch("scripts.launch_kilo_exact.validate_kilo_model")
-    @patch("scripts.launch_kilo_exact.launch_opencode_noninteractive")
-    @patch("scripts.launch_kilo_exact.register_launch")
-    @patch("uuid.uuid4")
-    def test_launch_kilo_exact_failure(self, mock_uuid, mock_register, mock_launch, mock_validate):
-        """Test failed launch of exact Kilo model."""
-        from scripts.launch_kilo_exact import launch_kilo_exact
-
-        mock_validate.return_value = None
-        mock_launch.return_value = MagicMock(returncode=1, stdout="", stderr="Launch failed")
-        mock_register.return_value = {"session_id": "test-session-123"}
-        mock_uuid.return_value = "test-session-123"
-
-        result = launch_kilo_exact(
-            model_id="kilo/meta-llama/Meta-Llama-3.1-405B-Instruct",
-            objective="Test objective",
-            worktree="/fake/worktree",
-            trace_exporter_path=self.trace_exporter_path,
-        )
-
-        self.assertFalse(result["success"])
-        self.assertEqual(result["registration"]["session_id"], "test-session-123")
-
-    def test_main_dry_run_mode(self):
-        """Test main function in dry-run mode."""
-        from scripts.launch_kilo_exact import main
-
-        with patch("scripts.launch_kilo_exact.launch_kilo_exact") as mock_launch:
-            mock_launch.return_value = {
-                "success": True,
-                "registration": {"session_id": "test-session-123"},
-                "launch_result": {"returncode": 0},
-            }
-
-            sys.argv = [
-                "launch_kilo_exact.py",
-                "--model",
-                "kilo/meta-llama/Meta-Llama-3.1-405B-Instruct",
-                "--objective",
-                "Test objective",
-                "--worktree",
-                "/fake/worktree",
-                "--dry-run",
-            ]
-
-            result = main()
-            self.assertEqual(result, 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    kwargs = popen.call_args.kwargs
+    assert kwargs["cwd"] == tmp_path.resolve()
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert result["opencode_pid"] == 4242
+    assert result["session_id"] == "ses-from-db"
+    assert result["success"] is True
+    assert register.call_args.kwargs["opencode_pid"] == 4242
+    assert register.call_args.kwargs["session_id"] == "ses-from-db"
+    update.assert_called_once()

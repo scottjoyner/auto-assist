@@ -266,3 +266,51 @@ def test_supervisor_annotates_trace_sessions_with_route_kind():
     assert exact_without_provider_resolution["effective_model"] == "stepfun/step-3.7-flash:free"
     assert exact_without_provider_resolution["model_attribution"] == "exact-request"
     assert exact_without_provider_resolution["model_identity_complete"] is True
+
+def test_export_sessions_can_filter_one_session():
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        db = root / "opencode.db"
+        con = sqlite3.connect(db)
+        con.executescript(
+            """
+            CREATE TABLE session (
+              id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+              model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER,
+              tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+              tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER
+            );
+            CREATE TABLE message (
+              id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+              time_updated INTEGER, data TEXT
+            );
+            CREATE TABLE part (
+              id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+              time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+            """
+        )
+        for sid in ("keep", "skip"):
+            con.execute(
+                "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    sid,
+                    None,
+                    str(root),
+                    sid,
+                    json.dumps({"providerID": "kilo_free", "id": "cohere/north-mini-code:free"}),
+                    0.0,
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    2,
+                ),
+            )
+        con.commit()
+        con.close()
+
+        records = trace_exporter.export_sessions(db, session_id="keep")
+        assert [row["session_id"] for row in records] == ["keep"]

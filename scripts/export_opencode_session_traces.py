@@ -140,20 +140,37 @@ def _objective_digest(con: sqlite3.Connection, session_id: str) -> dict[str, Any
     }
 
 
-def export_sessions(db_path: pathlib.Path) -> list[dict[str, Any]]:
+def export_sessions(
+    db_path: pathlib.Path,
+    session_id: str | None = None,
+) -> list[dict[str, Any]]:
     uri = f"file:{db_path}?mode=ro"
     con = sqlite3.connect(uri, uri=True)
     con.row_factory = sqlite3.Row
-    sessions = con.execute(
-        """
-        SELECT id, parent_id, directory, title, model, cost,
-               tokens_input, tokens_output, tokens_reasoning,
-               tokens_cache_read, tokens_cache_write,
-               time_created, time_updated
-        FROM session
-        ORDER BY time_created ASC
-        """
-    ).fetchall()
+    if session_id:
+        sessions = con.execute(
+            """
+            SELECT id, parent_id, directory, title, model, cost,
+                   tokens_input, tokens_output, tokens_reasoning,
+                   tokens_cache_read, tokens_cache_write,
+                   time_created, time_updated
+            FROM session
+            WHERE id = ?
+            ORDER BY time_created ASC
+            """,
+            (session_id,),
+        ).fetchall()
+    else:
+        sessions = con.execute(
+            """
+            SELECT id, parent_id, directory, title, model, cost,
+                   tokens_input, tokens_output, tokens_reasoning,
+                   tokens_cache_read, tokens_cache_write,
+                   time_created, time_updated
+            FROM session
+            ORDER BY time_created ASC
+            """
+        ).fetchall()
 
     records: list[dict[str, Any]] = []
     for session in sessions:
@@ -231,6 +248,7 @@ def export_sessions(db_path: pathlib.Path) -> list[dict[str, Any]]:
                 "git": _git(directory),
             }
         )
+    con.close()
     return records
 
 
