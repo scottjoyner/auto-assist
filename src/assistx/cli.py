@@ -1,5 +1,8 @@
 
+import json
+
 import click
+from pathlib import Path
 from .neo4j_client import Neo4jClient
 from .pipeline_ingest import ingest_dir
 from .pipeline_summarize import summarize_conversation, summarize_since_days
@@ -66,6 +69,34 @@ def export_pred_cmd(out_dir, limit):
     from .exporter import export_predictions
     export_predictions(out_dir=out_dir, limit=limit)
     import click as _click; _click.echo(f"Exported predictions to {out_dir}")
+
+
+@cli.command("acceptance")
+@click.option("--map", "map_path", required=True, type=click.Path(exists=True), help="Fleet latency map (json)")
+@click.option("--plan", "plan_path", required=True, type=click.Path(exists=True), help="Shadow plan (json)")
+@click.option("--regret", "regret_path", type=click.Path(exists=True), help="Optional regret evidence (json)")
+@click.option("--output", "output_path", type=click.Path(file_okay=False), help="Write report to file instead of stdout")
+def acceptance_cmd(map_path, plan_path, regret_path, output_path):
+    from .fleet_latency_acceptance import generate_acceptance_report, AcceptanceReport
+    report = generate_acceptance_report(
+        map_path=map_path,
+        plan_path=plan_path,
+        regret_path=regret_path,
+    )
+    rendered = json.dumps(
+        report.model_dump(mode="json"),
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+    if output_path is not None:
+        Path(output_path).write_text(rendered, encoding="utf-8")
+        click.echo(f"Report written to {output_path}", err=True)
+    else:
+        click.echo(rendered, nl=False)
+    status = "PASS" if report.accepted else "BLOCKED"
+    click.echo(f"ACCEPTANCE: {status}", err=True)
+    return 0 if report.accepted else 1
+
 
 if __name__ == "__main__":
     cli()
