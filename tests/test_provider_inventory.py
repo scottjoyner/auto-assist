@@ -250,3 +250,39 @@ def test_route_kind_handles_prefixed_router_aliases():
 def test_zai_remains_reserve_only():
     assert supervisor.pool_tier("zai") == "zai-reserve"
     assert "zai-reserve" in supervisor.RESERVE_ONLY_POOLS
+
+
+def test_provider_inventory_cli_emits_safe_projection(monkeypatch, capsys):
+    monkeypatch.setattr(
+        supervisor,
+        "provider_credential_inventory",
+        lambda **kwargs: [
+            {
+                "provider": "kilo",
+                "credential_present": False,
+                "credential_sources": [],
+                "route_sources": ["anonymous"],
+                "usable_without_credential": True,
+                "local_model_count": 0,
+                "reserve_only": False,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "enumerate_free_models",
+        lambda fixture_path=None: [
+            {
+                "id": "kilo/exact-free-model",
+                "provider": "kilo",
+                "pricing": {"prompt": "0", "completion": "0"},
+            }
+        ],
+    )
+
+    assert supervisor.main(["--provider-inventory"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["read_only"] is True
+    assert payload["secrets_exposed"] is False
+    assert payload["provider_inventory"][0]["provider"] == "kilo"
+    assert payload["provider_inventory"][0]["state"] == "usable"

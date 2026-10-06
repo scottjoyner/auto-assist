@@ -1370,6 +1370,47 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.provider_inventory:
+        observations: dict[str, dict[str, Any]] = {}
+        if args.provider_observations is not None and args.provider_observations.exists():
+            try:
+                raw_observations = json.loads(
+                    args.provider_observations.read_text(encoding="utf-8")
+                )
+                if isinstance(raw_observations, dict):
+                    observations = {
+                        str(provider).lower(): value
+                        for provider, value in raw_observations.items()
+                        if isinstance(value, dict)
+                    }
+            except (OSError, json.JSONDecodeError):
+                observations = {}
+
+        credentials = provider_credential_inventory(
+            router_credential_providers=set(args.router_credential_provider),
+            local_lmstudio_models=list(args.local_lmstudio_model),
+        )
+        models = enumerate_free_models(fixture_path)
+        inventory = build_provider_inventory(
+            models,
+            credentials,
+            observed_by_provider=observations,
+        )
+        print(
+            json.dumps(
+                {
+                    "read_only": True,
+                    "secrets_exposed": False,
+                    "allow_reserve": args.allow_reserve,
+                    "provider_inventory": inventory,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
     if args.projection:
         proj = emit_projection(
             free_models=enumerate_free_models(fixture_path),
