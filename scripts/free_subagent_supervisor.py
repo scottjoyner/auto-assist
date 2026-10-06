@@ -62,6 +62,9 @@ POOL_PREFERENCE_ORDER: tuple[str, ...] = (
     "lmstudio-local",
     "openrouter-free",
     "cohere-reserved",
+    "cerebras",
+    "groq",
+    "xai",
     "zai-reserve",
 )
 RESERVE_ONLY_POOLS: frozenset[str] = frozenset({"zai-reserve"})
@@ -88,7 +91,7 @@ _STATE_SEVERITY: dict[str, int] = {
 ROUTE_ALIAS_TOKENS: frozenset[str] = frozenset({"free", "auto", "router", "any", "best", "default"})
 
 # Providers the supervisor can qualify. Anything else is unqualified.
-KNOWN_PROVIDERS: frozenset[str] = frozenset({"openrouter", "kilo", "zai", "cohere", "cohère", "lmstudio", "opencode"})
+KNOWN_PROVIDERS: frozenset[str] = frozenset({"openrouter", "kilo", "zai", "cohere", "cohère", "lmstudio", "opencode", "cerebras", "groq", "xai"})
 
 # Model-id prefixes that may carry free models, mapped to their provider.
 _FREE_PREFIX_PROVIDERS: tuple[tuple[str, str], ...] = (
@@ -97,6 +100,9 @@ _FREE_PREFIX_PROVIDERS: tuple[tuple[str, str], ...] = (
     ("zai/", "zai"),
     ("lmstudio/", "lmstudio"),
     ("cohere/", "cohere"),
+    ("cerebras/", "cerebras"),
+    ("groq/", "groq"),
+    ("xai/", "xai"),
 )
 
 # Convention reuse: projection files use compact sorted JSON.
@@ -154,6 +160,12 @@ def pool_tier(provider: str, base_url: str = "") -> str:
         return "cohere-reserved"
     if p == "zai":
         return "zai-reserve"
+    if p == "cerebras":
+        return "cerebras"
+    if p == "groq":
+        return "groq"
+    if p == "xai":
+        return "xai"
     return "unqualified"
 
 
@@ -191,31 +203,49 @@ def route_kind(model_id: str) -> str:
     return "exact"
 
 
-def provider_state(record: dict[str, Any], observed: dict[str, Any] | None = None) -> str:
-    """Return a provider state WITHOUT spending the model.
+QUALIFICATION_REQUIRED_PROVIDERS: frozenset[str] = frozenset(
+    {"cerebras", "groq", "xai"}
+)
 
-    States (see ``PROVIDER_STATES``): usable, rate_limited, quota_exhausted,
-    payment_required, unqualified. A non-zero-price model is always
-    ``payment_required`` and is never auto-selected. ``observed`` may carry
-    read-only signals (e.g. from trace analysis) that upgrade the state to
-    rate_limited / quota_exhausted / payment_required without any spend.
+
+def provider_state(record: dict[str, Any], observed: dict[str, Any] | None = None) -> str:
+    """Return a provider state without spending the model.
+
+    Observed failure evidence wins over catalog metadata. Providers whose
+    catalog/free-tier state is not sufficient proof (Cerebras, Groq, xAI)
+    remain fail-closed until both a credential is present and an observed
+    canary/trace explicitly marks the route usable. This avoids promoting a
+    model merely because a catalog says cost=0.
     """
-    observed = observed or {}
+    provider = str(record.get("provider") or "").lower()
+    observed = observed or (
+        record.get("observed") if isinstance(record.get("observed"), dict) else {}
+    )
+
     for state in ("payment_required", "quota_exhausted", "rate_limited"):
         if observed.get(state):
             return state
-    provider = str(record.get("provider") or "").lower()
+
     if provider and provider not in KNOWN_PROVIDERS:
         return "unqualified"
+
+    if provider in QUALIFICATION_REQUIRED_PROVIDERS:
+        if not observed.get("credential_present"):
+            return "unqualified"
+        if not observed.get("usable"):
+            return "unqualified"
+
     pricing = record.get("pricing")
     pricing = pricing if isinstance(pricing, dict) else {}
     has_pricing = bool(pricing)
-    zero_cost = _price_is_zero(pricing.get("prompt")) and _price_is_zero(pricing.get("completion"))
+    zero_cost = _price_is_zero(pricing.get("prompt")) and _price_is_zero(
+        pricing.get("completion")
+    )
     if has_pricing and not zero_cost:
         return "payment_required"
     if zero_cost:
         return "usable"
-    # No pricing metadata: the Kilo anonymous pool is zero-cost by policy.
+
     if pool_tier(provider, record.get("base_url") or "") == "kilo-anonymous":
         return "usable"
     return "unqualified"
@@ -484,6 +514,264 @@ def enumerate_free_models(fixture_path: pathlib.Path | None = None) -> list[dict
             seen.add(rid)
             deduped.append(r)
     return deduped
+
+
+INVENTORY_PROVIDERS: tuple[str, ...] = (
+    "kilo",
+    "lmstudio",
+    "openrouter",
+    "cohere",
+    "cerebras",
+    "groq",
+    "xai",
+    "zai",
+)
+
+PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "openrouter": ("OPENROUTER_API_KEY", "OPENROUTER_KEY", "OPENROUTER_API_KEY_2"),
+    "cohere": ("COHERE_API_KEY", "CO_API_KEY"),
+    "cerebras": ("CEREBRAS_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "xai": ("XAI_API_KEY", "GROK_API_KEY"),
+    "zai": ("ZAI_API_KEY", "ZHIPU_API_KEY"),
+}
+
+_SECRET_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "key",
+        "apikey",
+        "api_key",
+        "token",
+        "access_token",
+        "accesstoken",
+        "secret",
+        "client_secret",
+        "clientsecret",
+        "password",
+    }
+)
+
+
+def _nonempty_secret_value(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    value = value.strip().strip('"').strip("'")
+    return bool(value) and not value.startswith("${") and value.lower() not in {
+        "none",
+        "null",
+        "changeme",
+        "placeholder",
+    }
+
+
+def _contains_secret_field(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            normalized = str(key).lower().replace("-", "_")
+            if normalized in _SECRET_FIELD_NAMES and _nonempty_secret_value(child):
+                return True
+            if isinstance(child, (dict, list)) and _contains_secret_field(child):
+                return True
+    elif isinstance(value, list):
+        return any(_contains_secret_field(item) for item in value)
+    return False
+
+
+def _json_provider_has_credential(path: pathlib.Path | None, provider: str) -> bool:
+    if path is None or not path.exists():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+
+    candidates: list[Any] = []
+    if provider in payload:
+        candidates.append(payload[provider])
+    for container_name in ("providers", "credential_pool", "credentials"):
+        container = payload.get(container_name)
+        if isinstance(container, dict) and provider in container:
+            candidates.append(container[provider])
+    return any(_contains_secret_field(candidate) for candidate in candidates)
+
+
+def _env_file_provider_has_credential(
+    path: pathlib.Path | None,
+    variable_names: tuple[str, ...],
+) -> bool:
+    if path is None or not path.exists():
+        return False
+    wanted = set(variable_names)
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        if key in wanted and _nonempty_secret_value(value):
+            return True
+    return False
+
+
+def provider_credential_inventory(
+    *,
+    environ: dict[str, str] | None = None,
+    opencode_auth_path: pathlib.Path | None = None,
+    hermes_auth_path: pathlib.Path | None = None,
+    hermes_env_path: pathlib.Path | None = None,
+    router_credential_providers: set[str] | None = None,
+    local_lmstudio_models: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return provider credential/route presence without secret material."""
+    env = dict(os.environ if environ is None else environ)
+    if opencode_auth_path is None:
+        opencode_auth_path = (
+            pathlib.Path.home() / ".local" / "share" / "opencode" / "auth.json"
+        )
+    if hermes_auth_path is None:
+        hermes_auth_path = pathlib.Path.home() / ".hermes" / "auth.json"
+    if hermes_env_path is None:
+        hermes_env_path = pathlib.Path.home() / ".hermes" / ".env"
+
+    router_credential_providers = {
+        str(provider).lower() for provider in (router_credential_providers or set())
+    }
+    local_lmstudio_models = list(local_lmstudio_models or [])
+
+    records: list[dict[str, Any]] = []
+    for provider in INVENTORY_PROVIDERS:
+        sources: list[str] = []
+        variable_names = PROVIDER_ENV_VARS.get(provider, ())
+
+        if any(_nonempty_secret_value(env.get(name)) for name in variable_names):
+            sources.append("environment")
+        if _json_provider_has_credential(opencode_auth_path, provider):
+            sources.append("opencode_auth")
+        if _json_provider_has_credential(hermes_auth_path, provider):
+            sources.append("hermes_auth")
+        if _env_file_provider_has_credential(hermes_env_path, variable_names):
+            sources.append("hermes_env")
+        if provider in router_credential_providers:
+            sources.append("router")
+
+        route_sources: list[str] = []
+        usable_without_credential = False
+        if provider == "kilo":
+            route_sources.append("anonymous")
+            usable_without_credential = True
+        elif provider == "lmstudio" and local_lmstudio_models:
+            route_sources.append("local_runtime")
+            usable_without_credential = True
+
+        records.append(
+            {
+                "provider": provider,
+                "credential_present": bool(sources),
+                "credential_sources": sorted(set(sources)),
+                "route_sources": sorted(set(route_sources)),
+                "usable_without_credential": usable_without_credential,
+                "local_model_count": (
+                    len(local_lmstudio_models) if provider == "lmstudio" else 0
+                ),
+                "reserve_only": pool_tier(provider) in RESERVE_ONLY_POOLS,
+            }
+        )
+    return records
+
+
+def build_provider_inventory(
+    models: list[dict[str, Any]],
+    credential_records: list[dict[str, Any]],
+    observed_by_provider: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Combine catalog, credential and observed evidence into a read-only view."""
+    observed_by_provider = observed_by_provider or {}
+    credentials = {
+        str(record.get("provider") or "").lower(): record
+        for record in credential_records
+    }
+    providers = list(
+        dict.fromkeys(
+            list(INVENTORY_PROVIDERS)
+            + [
+                str(model.get("provider") or "").lower()
+                for model in models
+                if model.get("provider")
+            ]
+        )
+    )
+
+    result: list[dict[str, Any]] = []
+    for provider in providers:
+        provider_models = [
+            model
+            for model in models
+            if str(model.get("provider") or "").lower() == provider
+        ]
+        cred = credentials.get(
+            provider,
+            {
+                "provider": provider,
+                "credential_present": False,
+                "credential_sources": [],
+                "route_sources": [],
+                "usable_without_credential": False,
+                "local_model_count": 0,
+                "reserve_only": pool_tier(provider) in RESERVE_ONLY_POOLS,
+            },
+        )
+        observed = dict(observed_by_provider.get(provider, {}))
+        observed.setdefault("credential_present", bool(cred.get("credential_present")))
+
+        states = [provider_state(model, observed) for model in provider_models]
+        if not states:
+            states = [provider_state({"provider": provider}, observed)]
+
+        state = "usable" if "usable" in states else _least_severe_state(states)
+        exact_count = sum(
+            1
+            for model in provider_models
+            if route_kind(str(model.get("id") or "")) == "exact"
+        )
+        alias_count = len(provider_models) - exact_count
+
+        result.append(
+            {
+                "provider": provider,
+                "pool": pool_tier(provider),
+                "state": state,
+                "credential_present": bool(cred.get("credential_present")),
+                "credential_sources": list(cred.get("credential_sources") or []),
+                "route_sources": list(cred.get("route_sources") or []),
+                "usable_without_credential": bool(
+                    cred.get("usable_without_credential")
+                ),
+                "reserve_only": bool(cred.get("reserve_only")),
+                "model_count": len(provider_models),
+                "exact_model_count": exact_count,
+                "alias_model_count": alias_count,
+                "model_ids": sorted(
+                    str(model.get("id"))
+                    for model in provider_models
+                    if model.get("id")
+                ),
+                "observed_evidence": sorted(
+                    key
+                    for key, value in observed.items()
+                    if key != "credential_present" and value is True
+                ),
+            }
+        )
+    return result
+
 
 
 def credential_present() -> bool:
@@ -969,6 +1257,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--detect-stale", action="store_true", help="Detect stale subagent records")
     parser.add_argument("--projection", action="store_true", help="Emit supervision projection")
     parser.add_argument("--provider-pools", action="store_true", help="Emit qualified provider pools (read-only)")
+    parser.add_argument(
+        "--provider-inventory",
+        action="store_true",
+        help="Emit credential/capacity inventory without exposing secrets",
+    )
+    parser.add_argument(
+        "--provider-observations",
+        type=pathlib.Path,
+        default=None,
+        help="Optional JSON provider->observed-state map (read-only)",
+    )
+    parser.add_argument(
+        "--router-credential-provider",
+        action="append",
+        default=[],
+        help="Provider known to have a credential in an upstream router; repeatable",
+    )
+    parser.add_argument(
+        "--local-lmstudio-model",
+        action="append",
+        default=[],
+        help="Currently loaded local LM Studio model id; repeatable",
+    )
     parser.add_argument(
         "--allow-reserve", action="store_true", help="Explicitly request reserve-only pools (e.g. Z.AI)"
     )

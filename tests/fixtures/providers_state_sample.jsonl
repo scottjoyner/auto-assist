@@ -1,0 +1,3 @@
+{"id":"cerebras/cerebras-c3","provider":"cerebras","pricing":{"prompt":"0","completion":"0"},"tags":["free"],"observed":{"rate_limited":true}}
+{"id":"groq/groq-llama-3-70b","provider":"groq","pricing":{"prompt":"0","completion":"0"},"tags":["free"],"observed":{"quota_exhausted":true}}
+{"id":"xai/grok-2","provider":"xai","pricing":{"prompt":"0","completion":"0"},"tags":["free"],"observed":{"payment_required":true}}

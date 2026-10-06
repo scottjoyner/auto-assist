@@ -1,0 +1,5 @@
+{"id":"cerebras/cerebras-c3","provider":"cerebras","pricing":{"prompt":"0","completion":"0"},"tags":["free"]}
+{"id":"groq/groq-llama-3-70b","provider":"groq","pricing":{"prompt":"0","completion":"0"},"tags":["free"]}
+{"id":"xai/grok-2","provider":"xai","pricing":{"prompt":"0","completion":"0"},"tags":["free"]}
+{"id":"zai/glm-4.7-flash","provider":"zai","pricing":{"prompt":"0","completion":"0"}}
+{"id":"openrouter/free","provider":"openrouter","pricing":{"prompt":"0","completion":"0"},"tags":["free"]}
