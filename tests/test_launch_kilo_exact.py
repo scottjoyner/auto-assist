@@ -48,24 +48,20 @@ def _write_qualification(
     return ledger
 
 
-def test_bootstrap_models_are_exact_but_launch_requires_dynamic_evidence(tmp_path):
-    expected = {
-        "nvidia/nemotron-3-super-120b-a12b:free",
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "cohere/north-mini-code:free",
-        "dots-studio/dots-3-note-preview:free",
-        "poolside/laguna-s-2.1:free",
-        "liquid/lfm-2.5-2.6b:free",
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-        "nvidia/nemotron-3.5-lightning:free",
-        "inclusionai/ling-3.1-flash",
-    }
-    assert launch_kilo_exact.QUALIFIED_EXACT_MODELS == expected
+def test_launch_authority_is_dynamic_qualification_not_static_model_list(tmp_path):
     state = tmp_path / "state" / "live.jsonl"
-    for model in expected:
+    models = [
+        "nvidia/nemotron-3-super-120b-a12b:free",
+        "inclusionai/ling-3.1-flash",
+        "brand/new-code-model:free",
+    ]
+    assert not hasattr(launch_kilo_exact, "QUALIFIED_EXACT_MODELS")
+    for model in models:
         assert launch_kilo_exact.route_kind(model) == "exact"
         _write_qualification(state, model)
         launch_kilo_exact.validate_model(model, state)
+
+    assert launch_kilo_exact.qualified_models_from_ledger(state) == sorted(models)
 
 
 def test_alias_and_unknown_models_fail_closed(tmp_path):
