@@ -125,15 +125,17 @@ def select_model(
     if allow_diagnostic and not preferred_model:
         raise ValueError("--allow-diagnostic requires --preferred-model (exact model)")
 
-    allowed: list[tuple[str, str]] = [(model, "proven") for model in proven]
-    if allow_trial:
-        allowed.extend((model, "trial") for model in trial)
     if allow_diagnostic:
-        # Canary-only: no coding/implementation admission from this tier.
-        seen = {model for model, _ in allowed}
-        allowed.extend(
-            (model, "diagnostic") for model in diagnostic if model not in seen
-        )
+        # Always enforce the smallest budget for canaries, even if a model is
+        # also eligible for proven/trial coding work. Never inherit coding
+        # allowances or admission from those tiers in diagnostic mode.
+        allowed: list[tuple[str, str]] = [
+            (model, "diagnostic") for model in diagnostic
+        ]
+    else:
+        allowed = [(model, "proven") for model in proven]
+        if allow_trial:
+            allowed.extend((model, "trial") for model in trial)
 
     if preferred_model:
         for model, tier in allowed:

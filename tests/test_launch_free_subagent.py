@@ -166,6 +166,32 @@ def test_diagnostic_fitness_bypass_is_canary_only_and_explicit():
     assert selected["budget"]["max_no_progress_input_tokens"] == 0
 
 
+def test_diagnostic_mode_never_inherits_proven_or_trial_budget():
+    model = "inclusionai/ling-3.1-flash"
+    data = projection(proven=[model], trial=[model])
+    data["kilo"]["diagnostic_exact_models"] = [model]
+    selected = selector.select_model(
+        data,
+        allow_trial=True,
+        allow_diagnostic=True,
+        preferred_model=model,
+        task_family="canary",
+    )
+    assert selected["tier"] == "diagnostic"
+    assert selected["budget"]["max_tool_calls"] == 2
+    assert selected["budget"]["max_wall_seconds"] == 60.0
+
+    data["kilo"]["diagnostic_exact_models"] = []
+    with pytest.raises(ValueError, match="not eligible"):
+        selector.select_model(
+            data,
+            allow_trial=True,
+            allow_diagnostic=True,
+            preferred_model=model,
+            task_family="canary",
+        )
+
+
 def test_diagnostic_canary_delegates_with_small_budget_and_no_git_requirement(
     tmp_path, monkeypatch
 ):
