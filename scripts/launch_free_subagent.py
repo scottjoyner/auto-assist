@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import pwd
+import tempfile
 import time
 from typing import Any
 
@@ -72,6 +73,22 @@ BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "budget_poll_seconds": 1.0,
     },
 }
+
+
+def require_temporary_diagnostic_worktree(worktree: pathlib.Path) -> None:
+    """Protect checked-out project worktrees from exploratory model canaries.
+
+    The diagnostic tier is deliberately limited to disposable directories
+    inside the local system temporary root. Resolve symlinks before checking
+    containment to prevent a temporary link from pointing at a real repo.
+    """
+    root = pathlib.Path(tempfile.gettempdir()).resolve()
+    directory = worktree.expanduser().resolve()
+    if directory == root or not directory.is_relative_to(root) or not directory.is_dir():
+        raise ValueError(
+            "diagnostic canaries require an existing disposable worktree "
+            "under the system temporary directory"
+        )
 
 
 def load_projection(
@@ -192,6 +209,8 @@ def launch_selected(
         allow_diagnostic=allow_diagnostic,
         task_family=task_family,
     )
+    if allow_diagnostic:
+        require_temporary_diagnostic_worktree(worktree)
     launcher = _load_launcher()
     budget = selection["budget"]
     result = launcher.launch(

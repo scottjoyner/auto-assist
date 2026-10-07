@@ -192,6 +192,59 @@ def test_diagnostic_mode_never_inherits_proven_or_trial_budget():
         )
 
 
+def test_diagnostic_scratch_guard_rejects_production_and_symlink_escape(
+    tmp_path, monkeypatch
+):
+    temp_root = tmp_path / "temporary"
+    temp_root.mkdir()
+    scratch = temp_root / "scratch-run"
+    scratch.mkdir()
+    production = tmp_path / "production-worktree"
+    production.mkdir()
+    link = temp_root / "linked-production"
+    link.symlink_to(production, target_is_directory=True)
+    monkeypatch.setattr(selector.tempfile, "gettempdir", lambda: str(temp_root))
+
+    selector.require_temporary_diagnostic_worktree(scratch)
+    with pytest.raises(ValueError, match="disposable worktree"):
+        selector.require_temporary_diagnostic_worktree(production)
+    with pytest.raises(ValueError, match="disposable worktree"):
+        selector.require_temporary_diagnostic_worktree(link)
+    with pytest.raises(ValueError, match="disposable worktree"):
+        selector.require_temporary_diagnostic_worktree(temp_root)
+
+
+def test_diagnostic_launcher_refuses_non_temp_worktree_before_start(
+    tmp_path, monkeypatch
+):
+    model = "liquid/lfm-2.5-2.6b:free"
+    data = projection()
+    data["kilo"]["diagnostic_exact_models"] = [model]
+    projection_path = write_projection(tmp_path, data)
+    fake_root = tmp_path / "temporary"
+    fake_root.mkdir()
+    production = tmp_path / "production-worktree"
+    production.mkdir()
+    monkeypatch.setattr(selector.tempfile, "gettempdir", lambda: str(fake_root))
+    monkeypatch.setattr(
+        selector,
+        "_load_launcher",
+        lambda: (_ for _ in ()).throw(AssertionError("should not launch")),
+    )
+
+    with pytest.raises(ValueError, match="disposable worktree"):
+        selector.launch_selected(
+            projection_path=projection_path,
+            objective="No mutations",
+            worktree=production,
+            state_root=tmp_path,
+            preferred_model=model,
+            allow_diagnostic=True,
+            task_family="canary",
+            max_projection_age_seconds=0,
+        )
+
+
 def test_diagnostic_canary_delegates_with_small_budget_and_no_git_requirement(
     tmp_path, monkeypatch
 ):
