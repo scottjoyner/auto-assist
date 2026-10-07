@@ -427,6 +427,7 @@ def test_manifest_is_private_and_hashes_raw_traces(tmp_path):
 
     payload = json.loads(manifest.read_text())
     assert payload["session_id"] == "ses-manifest"
+    assert payload["task_family"] == "coding"
     assert payload["effective_model"] == "poolside/laguna-s-2.1:free"
     assert payload["stdout"]["sha256"]
     assert payload["stdout"]["bytes"] == len(stdout.read_bytes())

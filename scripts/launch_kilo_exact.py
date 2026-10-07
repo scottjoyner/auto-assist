@@ -83,6 +83,7 @@ def _write_manifest(
     failure_class: str | None,
     budget_limits: dict[str, Any] | None = None,
     budget_result: dict[str, Any] | None = None,
+    task_family: str = "coding",
 ) -> pathlib.Path:
     manifests_dir = state_path.parent / "manifests"
     _ensure_private_dir(manifests_dir)
@@ -91,6 +92,7 @@ def _write_manifest(
         "schema": "subagent-run-manifest/v1",
         "session_id": session_id,
         "title": title,
+        "task_family": task_family,
         "provider": PROVIDER_ID,
         "requested_model": model_id,
         "resolved_model": final_trace.get("resolved_model") if final_trace else None,
@@ -531,6 +533,7 @@ def _register_initial(
     worktree: pathlib.Path,
     opencode_pid: int,
     session_id: str,
+    task_family: str = "coding",
 ) -> dict[str, Any]:
     supervisor = _load_module(supervisor_path, "free_subagent_supervisor_launch")
     launch_git = _git_snapshot(worktree)
@@ -538,6 +541,7 @@ def _register_initial(
         {
             "title": title,
             "objective": objective,
+            "task_family": task_family,
             "objective_sha256": hashlib.sha256(objective.encode()).hexdigest(),
             "provider": PROVIDER_ID,
             "model": model_id,
@@ -815,8 +819,11 @@ def launch(
     max_total_tokens: int = 1_000_000,
     budget_poll_seconds: float = 1.0,
     require_git_head_change: bool = False,
+    task_family: str = "coding",
     dry_run: bool = False,
 ) -> dict[str, Any]:
+    if task_family not in {"coding", "review", "test", "canary", "analysis"}:
+        raise ValueError(f"unsupported task family: {task_family}")
     validate_model(model_id, state_path)
     worktree = worktree.resolve()
     if not worktree.is_dir():
@@ -848,6 +855,7 @@ def launch(
             "stdin": "/dev/null",
             "budget_limits": budget_limits,
             "require_git_head_change": require_git_head_change,
+            "task_family": task_family,
         }
 
     _ensure_private_dir(trace_dir)
@@ -913,6 +921,7 @@ def launch(
             worktree=worktree,
             opencode_pid=proc.pid,
             session_id=session_id,
+            task_family=task_family,
         )
         _secure_file(state_path)
         returncode, budget_reason, budget_metrics = _wait_with_budgets(
@@ -975,6 +984,7 @@ def launch(
         failure_class=failure_class,
         budget_limits=budget_limits,
         budget_result=budget_result,
+        task_family=task_family,
     )
 
     return {
@@ -985,6 +995,7 @@ def launch(
         "effective_model": model_id,
         "model_attribution": "exact-request",
         "model_identity_complete": True,
+        "task_family": task_family,
         "session_id": session_id,
         "opencode_pid": proc.pid,
         "launcher_pid": os.getpid(),
@@ -1029,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-total-tokens", type=int, default=1_000_000)
     parser.add_argument("--budget-poll-seconds", type=float, default=1.0)
     parser.add_argument("--require-git-head-change", action="store_true")
+    parser.add_argument("--task-family", choices=("coding", "review", "test", "canary", "analysis"), default="coding")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--list-qualified", action="store_true")
     args = parser.parse_args(argv)
@@ -1058,6 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
         max_total_tokens=args.max_total_tokens,
         budget_poll_seconds=args.budget_poll_seconds,
         require_git_head_change=args.require_git_head_change,
+        task_family=args.task_family,
         dry_run=args.dry_run,
     )
     print(json.dumps(result, sort_keys=True, indent=2))

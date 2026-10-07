@@ -146,6 +146,7 @@ def launch_selected(
     preferred_model: str | None = None,
     max_projection_age_seconds: float = 600.0,
     title: str | None = None,
+    task_family: str = "coding",
     dry_run: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -171,7 +172,8 @@ def launch_selected(
         supervisor_path=pathlib.Path(__file__).with_name("free_subagent_supervisor.py"),
         exporter_path=pathlib.Path(__file__).with_name("export_opencode_session_traces.py"),
         title=title,
-        require_git_head_change=True,
+        task_family=task_family,
+        require_git_head_change=task_family == "coding",
         dry_run=dry_run,
         **budget,
     )
@@ -191,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-trial", action="store_true")
     parser.add_argument("--max-projection-age-seconds", type=float, default=600.0)
     parser.add_argument("--title")
+    parser.add_argument("--task-family", choices=("coding", "review", "test", "canary", "analysis"), default="coding")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -209,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         preferred_model=args.preferred_model,
         max_projection_age_seconds=args.max_projection_age_seconds,
         title=args.title,
+        task_family=args.task_family,
         dry_run=args.dry_run,
     )
     print(json.dumps(result, sort_keys=True, indent=2))

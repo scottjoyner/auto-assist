@@ -129,6 +129,7 @@ def test_launch_selected_passes_projection_tier_budget_to_exact_launcher(tmp_pat
     assert received["max_no_progress_input_tokens"] == selector.BUDGET_PROFILES["proven"]["max_no_progress_input_tokens"]
     assert received["max_total_tokens"] == selector.BUDGET_PROFILES["proven"]["max_total_tokens"]
     assert received["require_git_head_change"] is True
+    assert received["task_family"] == "coding"
     assert received["state_path"] == state_root / "live.jsonl"
     assert received["trace_dir"] == state_root / "traces"
 

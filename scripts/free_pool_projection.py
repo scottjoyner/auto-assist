@@ -266,7 +266,7 @@ def _task_family(record: dict[str, Any]) -> str:
         return explicit
     title = str(record.get("title") or "").lower()
     objective = str(record.get("objective") or "").lower()
-    if "canary" in title or "canary" in objective:
+    if "canary" in title or objective.lstrip().startswith(("canary ", "qualification canary ")):
         return "canary"
     if "review" in title or "read-only review" in objective:
         return "review"

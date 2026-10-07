@@ -265,3 +265,38 @@ def test_proven_models_sort_before_trials():
     assert result["kilo"]["proven_exact_models"] == [proven]
     assert result["kilo"]["trial_exact_models"] == [trial]
     assert result["kilo"]["recommended_exact_models"] == [proven, trial]
+
+
+def test_implementation_task_mentioning_canaries_counts_as_coding_failure():
+    model = "inclusionai/ling-3.1-flash"
+    failed = state_record(
+        model,
+        status="no_progress",
+        title="free-pool-refresh-controller",
+        failure="budget_no_progress",
+        patches=0,
+    )
+    failed["objective"] = (
+        "IMPLEMENTATION ONLY. Build a controller that refreshes qualification "
+        "canaries and updates the free model projection."
+    )
+    assert projection._task_family(failed) == "coding"
+    result = projection.build_projection(
+        catalog_records=[catalog_record(model)],
+        qualification_records=[qualification(model)],
+        state_records=[failed],
+        credential_presence={},
+    )
+    row = result["kilo"]["models"][0]
+    assert row["coding_fitness"]["no_progress_runs"] == 1
+    assert row["recommendation_tier"] == "blocked_low_fitness"
+    assert row["eligible_for_recommendation"] is False
+
+
+def test_explicit_task_family_overrides_objective_keywords():
+    record = {
+        "title": "coding-review",
+        "objective": "Implement qualification canaries",
+        "task_family": "canary",
+    }
+    assert projection._task_family(record) == "canary"
