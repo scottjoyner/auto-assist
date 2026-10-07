@@ -29,19 +29,6 @@ from typing import Any
 from datetime import UTC, datetime
 
 PROVIDER_ID = "kilo_free"
-QUALIFIED_EXACT_MODELS = frozenset(
-    {
-        "nvidia/nemotron-3-super-120b-a12b:free",
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "cohere/north-mini-code:free",
-        "dots-studio/dots-3-note-preview:free",
-        "poolside/laguna-s-2.1:free",
-        "liquid/lfm-2.5-2.6b:free",
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-        "nvidia/nemotron-3.5-lightning:free",
-        "inclusionai/ling-3.1-flash",
-    }
-)
 ROUTE_ALIAS_TOKENS = frozenset({"free", "auto", "router", "any", "best", "default"})
 QUALIFICATION_MAX_AGE_SECONDS = int(
     os.environ.get("ASSIST_KILO_QUALIFICATION_MAX_AGE_SECONDS", "86400")
