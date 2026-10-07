@@ -114,6 +114,38 @@ def test_dynamic_qualification_rejects_stale_failed_and_mismatched(tmp_path):
     launch_kilo_exact.validate_model(model, state)
 
 
+def test_legacy_v1_qualification_without_capacity_state_is_accepted_only_on_http_200(tmp_path):
+    state = tmp_path / "state" / "live.jsonl"
+    ledger = state.parent / "provider-qualification.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    model = "liquid/lfm-2.5-2.6b:free"
+    base = {
+        "schema": "free-provider-qualification/v1",
+        "provider": "kilo_free",
+        "requested_model": model,
+        "response_model": model,
+        "qualified": True,
+        "model_identity_complete": True,
+        "structured_tool_call": True,
+        "cost": 0,
+        "upstream_inference_cost": 0,
+        "started_at": launch_kilo_exact._now_utc(),
+    }
+    ok_row = {**base, "http_status": 200}
+    ledger.write_text(json.dumps(ok_row) + "\n")
+    assert launch_kilo_exact.qualification_allows_launch(model, state) == (
+        True,
+        "qualified_exact_zero_cost",
+    )
+
+    blocked_row = {**base, "http_status": 429}
+    ledger.write_text(json.dumps(blocked_row) + "\n")
+    assert launch_kilo_exact.qualification_allows_launch(model, state) == (
+        False,
+        "capacity_rate_limited",
+    )
+
+
 def test_latest_qualification_wins(tmp_path):
     state = tmp_path / "state" / "live.jsonl"
     model = "brand/latest-wins:free"

@@ -202,6 +202,29 @@ def latest_qualification(
     return matches[-1]
 
 
+def _qualification_capacity_state(record: dict[str, Any]) -> str | None:
+    explicit = record.get("capacity_state")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+
+    # Backward compatibility for strict v1 qualification records written
+    # before capacity_state was added. Do not infer usability from catalog
+    # claims alone: the record must be qualified and the live canary HTTP
+    # status must be 200.
+    try:
+        status = int(record.get("http_status"))
+    except (TypeError, ValueError):
+        status = 0
+    if record.get("qualified") is True and status == 200:
+        return "usable"
+    return {
+        401: "auth_error",
+        402: "payment_required",
+        429: "rate_limited",
+        503: "provider_overloaded",
+    }.get(status)
+
+
 def qualification_allows_launch(
     model_id: str,
     state_path: pathlib.Path | None = None,
@@ -224,8 +247,9 @@ def qualification_allows_launch(
         return False, "not_qualified"
     if record.get("model_identity_complete") is not True:
         return False, "incomplete_model_identity"
-    if record.get("capacity_state") != "usable":
-        return False, f"capacity_{record.get('capacity_state') or 'unknown'}"
+    capacity_state = _qualification_capacity_state(record)
+    if capacity_state != "usable":
+        return False, f"capacity_{capacity_state or 'unknown'}"
     if record.get("requested_model") != model_id:
         return False, "requested_model_mismatch"
     if record.get("response_model") != model_id:
