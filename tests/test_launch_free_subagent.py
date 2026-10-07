@@ -137,3 +137,67 @@ def test_launch_selected_passes_projection_tier_budget_to_exact_launcher(tmp_pat
 def test_no_candidates_fails_closed():
     with pytest.raises(ValueError, match="no eligible"):
         selector.select_model(projection())
+
+
+
+def test_diagnostic_fitness_bypass_is_canary_only_and_explicit():
+    model = "dots-studio/dots-3-note-preview:free"
+    data = projection()
+    data["kilo"]["diagnostic_exact_models"] = [model]
+
+    with pytest.raises(ValueError, match="not eligible"):
+        selector.select_model(data, preferred_model=model)
+    with pytest.raises(ValueError, match="--task-family canary"):
+        selector.select_model(
+            data, allow_diagnostic=True, preferred_model=model,
+            task_family="coding",
+        )
+    with pytest.raises(ValueError, match="--preferred-model"):
+        selector.select_model(data, allow_diagnostic=True, task_family="canary")
+
+    selected = selector.select_model(
+        data, allow_diagnostic=True, preferred_model=model, task_family="canary",
+    )
+    assert selected["model"] == model
+    assert selected["tier"] == "diagnostic"
+    assert selected["budget"]["max_tool_calls"] == 2
+    assert selected["budget"]["max_input_tokens"] == 12_000
+    assert selected["budget"]["max_wall_seconds"] == 60.0
+    assert selected["budget"]["max_no_progress_input_tokens"] == 0
+
+
+def test_diagnostic_canary_delegates_with_small_budget_and_no_git_requirement(
+    tmp_path, monkeypatch
+):
+    model = "inclusionai/ling-3.1-flash"
+    data = projection()
+    data["kilo"]["diagnostic_exact_models"] = [model]
+    projection_path = write_projection(tmp_path, data)
+
+    class FakeLauncher:
+        @staticmethod
+        def opencode_db_default():
+            return tmp_path / "opencode.db"
+
+        @staticmethod
+        def launch(**kwargs):
+            return {"success": True, "received": kwargs}
+
+    monkeypatch.setattr(selector, "_load_launcher", lambda: FakeLauncher)
+    result = selector.launch_selected(
+        projection_path=projection_path,
+        objective="Read-only canary; no repository modifications",
+        worktree=tmp_path,
+        state_root=tmp_path / "state",
+        task_family="canary",
+        allow_diagnostic=True,
+        preferred_model=model,
+        max_projection_age_seconds=0,
+    )
+    args = result["received"]
+    assert result["selection_tier"] == "diagnostic"
+    assert args["model_id"] == model
+    assert args["require_git_head_change"] is False
+    assert args["task_family"] == "canary"
+    assert args["max_total_tokens"] == 24_000
+    assert args["max_tool_calls"] == 2

@@ -57,6 +57,7 @@ FAILURE_STATES = frozenset(
     {
         "rate_limited",
         "provider_overloaded",
+        "provider_unavailable",
         "quota_exhausted",
         "payment_required",
         "auth_error",
@@ -443,6 +444,17 @@ def build_projection(
         for model in recommended
         if model.get("recommendation_tier") == "trial"
     ]
+    # Diagnostic eligibility is distinct from coding fitness. It permits only
+    # explicitly opted-in canary runs for currently available exact models that
+    # passed the structured-tool qualification gate. The launcher separately
+    # rechecks the latest zero-cost qualification evidence before execution.
+    diagnostic = sorted(
+        model["id"]
+        for model in models
+        if model.get("supports_tools")
+        and model.get("capability_qualified")
+        and model.get("capacity_state") == "usable"
+    )
     blocked_low_fitness = [
         model["id"]
         for model in models
@@ -472,6 +484,7 @@ def build_projection(
             "recommended_exact_models": [model["id"] for model in recommended],
             "proven_exact_models": proven,
             "trial_exact_models": trial,
+            "diagnostic_exact_models": diagnostic,
             "blocked_low_fitness_exact_models": blocked_low_fitness,
             "fitness_policy": {
                 "proven_min_fitness": proven_min_fitness,

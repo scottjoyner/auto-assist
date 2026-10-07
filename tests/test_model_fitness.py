@@ -58,6 +58,20 @@ def test_provider_failures_do_not_count_as_model_quality_failures():
     assert agg["model_failures"] == 0
 
 
+def test_nvidia_worker_resource_exhaustion_is_provider_failure_not_model_failure():
+    row = rec(
+        model="nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        status="failed",
+        failure="provider_unavailable",
+        tokens={"input": 0, "output": 0},
+    )
+    assert classify_outcome(row) == "provider_failure"
+    fitness = aggregate_fitness([row])
+    assert fitness["provider_failures"] == 1
+    assert fitness["model_failures"] == 0
+    assert fitness["quality_scored_runs"] == 0
+
+
 def test_stalled_healthy_provider_is_no_progress_model_signal():
     row = rec(status="stalled_abandoned", tools={"read": 8})
     assert classify_outcome(row) == "no_progress"

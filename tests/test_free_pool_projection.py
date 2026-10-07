@@ -300,3 +300,61 @@ def test_explicit_task_family_overrides_objective_keywords():
         "task_family": "canary",
     }
     assert projection._task_family(record) == "canary"
+
+
+
+def test_latest_provider_unavailable_blocks_all_recommendation_tiers():
+    model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+    failed = state_record(
+        model,
+        status="failed",
+        failure="provider_unavailable",
+        patches=0,
+        updated="2026-10-06T22:10:00Z",
+    )
+    result = projection.build_projection(
+        catalog_records=[catalog_record(model)],
+        qualification_records=[qualification(model)],
+        state_records=[failed],
+        credential_presence={},
+    )
+    row = result["kilo"]["models"][0]
+    assert row["capacity_state"] == "provider_unavailable"
+    assert row["capability_qualified"] is True
+    assert row["eligible_for_recommendation"] is False
+    assert result["kilo"]["diagnostic_exact_models"] == []
+
+
+def test_poor_coding_fitness_allows_only_explicit_diagnostic_tier():
+    model = "dots-studio/dots-3-note-preview:free"
+    bad_coding = state_record(
+        model,
+        status="stalled_abandoned",
+        title="dots-coding",
+        patches=0,
+    )
+    result = projection.build_projection(
+        catalog_records=[catalog_record(model)],
+        qualification_records=[qualification(model)],
+        state_records=[bad_coding],
+        credential_presence={},
+    )
+    row = result["kilo"]["models"][0]
+    assert row["recommendation_tier"] == "blocked_low_fitness"
+    assert row["eligible_for_recommendation"] is False
+    assert result["kilo"]["proven_exact_models"] == []
+    assert result["kilo"]["trial_exact_models"] == []
+    assert result["kilo"]["diagnostic_exact_models"] == [model]
+
+
+def test_busy_qualified_model_is_not_diagnostic_eligible():
+    model = "inclusionai/ling-3.1-flash"
+    busy = state_record(model, status="running", updated="2026-10-06T22:10:00Z")
+    result = projection.build_projection(
+        catalog_records=[catalog_record(model)],
+        qualification_records=[qualification(model)],
+        state_records=[busy],
+        process_alive=lambda _record: True,
+        credential_presence={},
+    )
+    assert result["kilo"]["diagnostic_exact_models"] == []

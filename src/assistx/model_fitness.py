@@ -17,6 +17,7 @@ PROVIDER_FAILURE_CLASSES = frozenset(
     {
         "rate_limited",
         "provider_overloaded",
+        "provider_unavailable",
         "quota_exhausted",
         "payment_required",
         "auth_error",

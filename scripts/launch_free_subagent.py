@@ -60,6 +60,17 @@ BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "max_total_tokens": 250_000,
         "budget_poll_seconds": 1.0,
     },
+    "diagnostic": {
+        "max_wall_seconds": 60.0,
+        "max_input_tokens": 12_000,
+        "max_reasoning_tokens": 6_000,
+        "max_tool_calls": 2,
+        # Read-only canaries deliberately produce no Git changes. Rely on
+        # wall/input/total/tool ceilings rather than coding-progress signals.
+        "max_no_progress_input_tokens": 0,
+        "max_total_tokens": 24_000,
+        "budget_poll_seconds": 1.0,
+    },
 }
 
 
@@ -99,14 +110,30 @@ def select_model(
     *,
     allow_trial: bool = False,
     preferred_model: str | None = None,
+    allow_diagnostic: bool = False,
+    task_family: str = "coding",
 ) -> dict[str, Any]:
     kilo = projection.get("kilo") or {}
     proven = [str(x) for x in kilo.get("proven_exact_models") or [] if str(x)]
     trial = [str(x) for x in kilo.get("trial_exact_models") or [] if str(x)]
+    diagnostic = [
+        str(x) for x in kilo.get("diagnostic_exact_models") or [] if str(x)
+    ]
+
+    if allow_diagnostic and task_family != "canary":
+        raise ValueError("--allow-diagnostic requires --task-family canary")
+    if allow_diagnostic and not preferred_model:
+        raise ValueError("--allow-diagnostic requires --preferred-model (exact model)")
 
     allowed: list[tuple[str, str]] = [(model, "proven") for model in proven]
     if allow_trial:
         allowed.extend((model, "trial") for model in trial)
+    if allow_diagnostic:
+        # Canary-only: no coding/implementation admission from this tier.
+        seen = {model for model, _ in allowed}
+        allowed.extend(
+            (model, "diagnostic") for model in diagnostic if model not in seen
+        )
 
     if preferred_model:
         for model, tier in allowed:
@@ -144,6 +171,7 @@ def launch_selected(
     state_root: pathlib.Path,
     allow_trial: bool = False,
     preferred_model: str | None = None,
+    allow_diagnostic: bool = False,
     max_projection_age_seconds: float = 600.0,
     title: str | None = None,
     task_family: str = "coding",
@@ -159,6 +187,8 @@ def launch_selected(
         projection,
         allow_trial=allow_trial,
         preferred_model=preferred_model,
+        allow_diagnostic=allow_diagnostic,
+        task_family=task_family,
     )
     launcher = _load_launcher()
     budget = selection["budget"]
@@ -191,6 +221,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--projection", type=pathlib.Path)
     parser.add_argument("--preferred-model")
     parser.add_argument("--allow-trial", action="store_true")
+    parser.add_argument(
+        "--allow-diagnostic", action="store_true",
+        help="Canary-only: opt into bounded exact-model probes that do not meet coding fitness",
+    )
     parser.add_argument("--max-projection-age-seconds", type=float, default=600.0)
     parser.add_argument("--title")
     parser.add_argument("--task-family", choices=("coding", "review", "test", "canary", "analysis"), default="coding")
@@ -210,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         state_root=state_root,
         allow_trial=args.allow_trial,
         preferred_model=args.preferred_model,
+        allow_diagnostic=args.allow_diagnostic,
         max_projection_age_seconds=args.max_projection_age_seconds,
         title=args.title,
         task_family=args.task_family,
