@@ -616,6 +616,7 @@ def _session_budget_metrics(
         "output_tokens": 0,
         "reasoning_tokens": 0,
         "cache_read_tokens": 0,
+        "total_token_proxy": 0,
         "tool_calls": 0,
         "mutation_tool_calls": 0,
         "patch_parts": 0,
@@ -667,6 +668,12 @@ def _session_budget_metrics(
                     "patch_parts": patch_parts,
                 }
             )
+            metrics["total_token_proxy"] = int(
+                metrics["input_tokens"]
+                + metrics["output_tokens"]
+                + metrics["reasoning_tokens"]
+                + metrics["cache_read_tokens"]
+            )
         finally:
             con.close()
     except sqlite3.Error:
@@ -713,6 +720,7 @@ def _wait_with_budgets(
     max_reasoning_tokens: int,
     max_tool_calls: int,
     max_no_progress_input_tokens: int,
+    max_total_tokens: int = 0,
     poll_seconds: float = 1.0,
 ) -> tuple[int, str | None, dict[str, Any]]:
     """Wait for a run while enforcing deterministic resource budgets."""
@@ -732,6 +740,11 @@ def _wait_with_budgets(
             and not progress
         ):
             reason = "budget_no_progress"
+        elif (
+            max_total_tokens > 0
+            and int(last_metrics.get("total_token_proxy") or 0) >= max_total_tokens
+        ):
+            reason = "budget_total_tokens"
         elif max_input_tokens > 0 and last_metrics["input_tokens"] >= max_input_tokens:
             reason = "budget_input_tokens"
         elif (
@@ -758,6 +771,43 @@ def _wait_with_budgets(
     return int(proc.returncode or 0), None, last_metrics
 
 
+def _classify_terminal_status(
+    *,
+    returncode: int,
+    budget_reason: str | None,
+    stderr_text: str,
+    stdout_text: str,
+    final_trace: dict[str, Any] | None,
+    launch_git: dict[str, Any],
+    require_git_head_change: bool,
+) -> tuple[str, str | None]:
+    if budget_reason == "budget_no_progress":
+        return "no_progress", budget_reason
+    if budget_reason:
+        return "budget_exhausted", budget_reason
+    if returncode != 0:
+        return "failed", classify_failure(stderr_text + "\n" + stdout_text)
+
+    final_finish_reason = (
+        str(final_trace.get("last_finish_reason") or "").lower()
+        if final_trace
+        else ""
+    )
+    if final_finish_reason in {"length", "max_tokens"}:
+        return "failed", "model_output_length"
+
+    final_git = (final_trace or {}).get("git") or {}
+    if (
+        require_git_head_change
+        and launch_git.get("is_git")
+        and final_git.get("is_git")
+        and launch_git.get("head") == final_git.get("head")
+    ):
+        return "failed", "acceptance_no_commit"
+
+    return "completed", None
+
+
 def launch(
     *,
     model_id: str,
@@ -775,7 +825,9 @@ def launch(
     max_reasoning_tokens: int = 200_000,
     max_tool_calls: int = 80,
     max_no_progress_input_tokens: int = 75_000,
+    max_total_tokens: int = 1_000_000,
     budget_poll_seconds: float = 1.0,
+    require_git_head_change: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     validate_model(model_id, state_path)
@@ -791,6 +843,7 @@ def launch(
         "max_reasoning_tokens": max_reasoning_tokens,
         "max_tool_calls": max_tool_calls,
         "max_no_progress_input_tokens": max_no_progress_input_tokens,
+        "max_total_tokens": max_total_tokens,
         "poll_seconds": budget_poll_seconds,
     }
 
@@ -807,6 +860,7 @@ def launch(
             "command": cmd,
             "stdin": "/dev/null",
             "budget_limits": budget_limits,
+            "require_git_head_change": require_git_head_change,
         }
 
     _ensure_private_dir(trace_dir)
@@ -885,25 +939,22 @@ def launch(
             max_reasoning_tokens=max_reasoning_tokens,
             max_tool_calls=max_tool_calls,
             max_no_progress_input_tokens=max_no_progress_input_tokens,
+            max_total_tokens=max_total_tokens,
             poll_seconds=budget_poll_seconds,
         )
 
     stderr_text = stderr_path.read_text(errors="replace")
     stdout_text = stdout_path.read_text(errors="replace")
     final_trace = _final_session_trace(exporter_path, db_path, session_id)
-    if budget_reason == "budget_no_progress":
-        status = "no_progress"
-        failure_class = budget_reason
-    elif budget_reason:
-        status = "budget_exhausted"
-        failure_class = budget_reason
-    else:
-        failure_class = (
-            None
-            if returncode == 0
-            else classify_failure(stderr_text + "\n" + stdout_text)
-        )
-        status = "completed" if returncode == 0 else "failed"
+    status, failure_class = _classify_terminal_status(
+        returncode=returncode,
+        budget_reason=budget_reason,
+        stderr_text=stderr_text,
+        stdout_text=stdout_text,
+        final_trace=final_trace,
+        launch_git=launch_git,
+        require_git_head_change=require_git_head_change,
+    )
     budget_result = {
         "termination_reason": budget_reason,
         "metrics": budget_metrics,
@@ -918,6 +969,7 @@ def launch(
         extra_updates={
             "budget_limits": budget_limits,
             "budget_result": budget_result,
+            "acceptance_require_git_head_change": require_git_head_change,
         },
     )
     _secure_file(state_path)
@@ -958,6 +1010,7 @@ def launch(
         "failure_class": failure_class,
         "budget_limits": budget_limits,
         "budget_result": budget_result,
+        "require_git_head_change": require_git_head_change,
         "final_trace": final_trace,
     }
 
@@ -986,7 +1039,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-reasoning-tokens", type=int, default=200_000)
     parser.add_argument("--max-tool-calls", type=int, default=80)
     parser.add_argument("--max-no-progress-input-tokens", type=int, default=75_000)
+    parser.add_argument("--max-total-tokens", type=int, default=1_000_000)
     parser.add_argument("--budget-poll-seconds", type=float, default=1.0)
+    parser.add_argument("--require-git-head-change", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--list-qualified", action="store_true")
     args = parser.parse_args(argv)
@@ -1013,7 +1068,9 @@ def main(argv: list[str] | None = None) -> int:
         max_reasoning_tokens=args.max_reasoning_tokens,
         max_tool_calls=args.max_tool_calls,
         max_no_progress_input_tokens=args.max_no_progress_input_tokens,
+        max_total_tokens=args.max_total_tokens,
         budget_poll_seconds=args.budget_poll_seconds,
+        require_git_head_change=args.require_git_head_change,
         dry_run=args.dry_run,
     )
     print(json.dumps(result, sort_keys=True, indent=2))

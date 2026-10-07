@@ -48,6 +48,7 @@ BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "max_reasoning_tokens": 100_000,
         "max_tool_calls": 60,
         "max_no_progress_input_tokens": 50_000,
+        "max_total_tokens": 750_000,
         "budget_poll_seconds": 1.0,
     },
     "trial": {
@@ -56,6 +57,7 @@ BUDGET_PROFILES: dict[str, dict[str, Any]] = {
         "max_reasoning_tokens": 40_000,
         "max_tool_calls": 30,
         "max_no_progress_input_tokens": 25_000,
+        "max_total_tokens": 250_000,
         "budget_poll_seconds": 1.0,
     },
 }
@@ -169,6 +171,7 @@ def launch_selected(
         supervisor_path=pathlib.Path(__file__).with_name("free_subagent_supervisor.py"),
         exporter_path=pathlib.Path(__file__).with_name("export_opencode_session_traces.py"),
         title=title,
+        require_git_head_change=True,
         dry_run=dry_run,
         **budget,
     )

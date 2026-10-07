@@ -39,6 +39,8 @@ NO_PROGRESS_STATUSES = frozenset(
     }
 )
 
+MODEL_FAILURE_FINISH_REASONS = frozenset({"length", "max_tokens"})
+
 
 @dataclass(frozen=True)
 class SubagentTraceRecord:
@@ -97,11 +99,17 @@ def classify_outcome(record: SubagentTraceRecord) -> str:
     if (record.failure_class or "") in PROVIDER_FAILURE_CLASSES:
         return "provider_failure"
 
+    finish_reason = (record.last_finish_reason or "").lower()
+    if finish_reason in MODEL_FAILURE_FINISH_REASONS:
+        return "model_failure"
+
     status = (record.terminal_status or "").lower()
     if status in NO_PROGRESS_STATUSES:
         return "no_progress"
 
     if status == "completed":
+        if record.task_family == "coding" and not _has_progress(record):
+            return "no_progress"
         return "success"
 
     if status in {"failed", "error", "aborted"}:

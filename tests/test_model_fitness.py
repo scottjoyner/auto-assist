@@ -22,6 +22,7 @@ def rec(
     identity=True,
     route_kind="exact",
     tests_passed=None,
+    finish_reason=None,
 ):
     return SubagentTraceRecord(
         provider=provider,
@@ -32,6 +33,7 @@ def rec(
         terminal_status=status,
         task_family=family,
         failure_class=failure,
+        last_finish_reason=finish_reason,
         assistant_error_count=0,
         tool_counts=tools or {},
         patch_parts=patches,
@@ -146,3 +148,18 @@ def test_orchestration_failures_do_not_reduce_model_quality():
         result = compute_fitness_record(row)
         assert result["provider_failure"] is True
         assert result["model_failed"] is False
+
+
+def test_truncated_completed_run_is_model_failure():
+    row = rec(status="completed", patches=3, final="b", finish_reason="length")
+    assert classify_outcome(row) == "model_failure"
+
+
+def test_completed_coding_run_without_repository_progress_is_no_progress():
+    row = rec(status="completed", patches=0, launch="a", final="a", tools={"read": 10})
+    assert classify_outcome(row) == "no_progress"
+
+
+def test_completed_canary_does_not_require_repository_progress():
+    row = rec(status="completed", family="canary", patches=0, launch="a", final="a", tools={"bash": 1})
+    assert classify_outcome(row) == "success"
