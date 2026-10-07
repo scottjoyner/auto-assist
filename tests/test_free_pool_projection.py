@@ -303,6 +303,12 @@ def test_explicit_task_family_overrides_objective_keywords():
 
 
 
+def test_http_502_504_are_classified_as_provider_unavailable():
+    assert projection._event_state({"http_status": 502}) == "provider_unavailable"
+    assert projection._event_state({"http_status": 504}) == "provider_unavailable"
+    assert projection._event_state({"http_status": 503}) == "provider_overloaded"
+
+
 def test_latest_provider_unavailable_blocks_all_recommendation_tiers():
     model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
     failed = state_record(

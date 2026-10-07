@@ -177,6 +177,8 @@ def _event_state(
         return "rate_limited"
     if http_status == 503:
         return "provider_overloaded"
+    if http_status in {502, 504}:
+        return "provider_unavailable"
     if http_status == 402:
         return "payment_required"
     if http_status in {401, 403}:

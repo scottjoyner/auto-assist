@@ -107,6 +107,40 @@ def test_failure_state_is_sanitized():
     }
 
 
+def test_gateway_errors_are_provider_unavailable_not_model_quality():
+    for http_status in (502, 504):
+        state, meta = qualifier._failure_state(
+            http_status,
+            {"error": {"code": http_status}},
+        )
+        assert state == "provider_unavailable"
+        assert meta == {"provider_code": http_status}
+
+
+def test_missing_cost_is_never_assumed_free():
+    model = "vendor/tool-model:free"
+    result = qualifier.evaluate_success(
+        model,
+        200,
+        {
+            "model": model,
+            "choices": [
+                {"message": {"tool_calls": [
+                    {"type": "function", "function": {
+                        "name": "echo_value",
+                        "arguments": '{"value":"QUALIFIED_OK"}',
+                    }}
+                ]}}
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 5},
+        },
+    )
+    assert result["structured_tool_call"] is True
+    assert result["model_identity_complete"] is True
+    assert result["cost"] is None
+    assert result["qualified"] is False
+
+
 def test_private_ledger_append(tmp_path):
     root = tmp_path / "state"
     ledger = root / "provider-qualification.jsonl"

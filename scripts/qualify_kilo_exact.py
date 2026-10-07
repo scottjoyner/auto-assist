@@ -112,6 +112,8 @@ def _failure_state(status: int, body: dict[str, Any]) -> tuple[str, dict[str, An
     mapping = {
         429: "rate_limited",
         503: "provider_overloaded",
+        502: "provider_unavailable",
+        504: "provider_unavailable",
         402: "payment_required",
         401: "auth_error",
         403: "auth_error",
@@ -155,10 +157,13 @@ def evaluate_success(
 
     structured = bool(tool_calls and "echo_value" in names)
     model_match = response_model == model_id
+    # Missing cost evidence is not evidence of free billing. A zero-cost
+    # catalog entry alone must never qualify an unpriced live response.
+    billed_cost = usage.get("cost")
     try:
-        cost = float(usage.get("cost") or 0.0)
+        cost = float(billed_cost) if billed_cost is not None else None
     except (TypeError, ValueError):
-        cost = -1.0
+        cost = None
     upstream_value = cost_details.get("upstream_inference_cost")
     try:
         upstream_cost = (

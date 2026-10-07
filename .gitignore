@@ -39,6 +39,9 @@ venv/
 __pycache__/
 *.pyc
 
+# SQLite/JSONL test fixtures may leave advisory lock files behind.
+tests/fixtures/*.jsonl.lock
+
 *.assistx_cache.sqlite
 .assistx_cache.sqlite
 
