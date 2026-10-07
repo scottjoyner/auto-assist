@@ -114,6 +114,7 @@ def test_dynamic_qualification_rejects_stale_failed_and_mismatched(tmp_path):
     launch_kilo_exact.validate_model(model, state)
 
 
+<<<<<<< HEAD
 def test_legacy_v1_qualification_without_capacity_state_is_accepted_only_on_http_200(tmp_path):
     state = tmp_path / "state" / "live.jsonl"
     ledger = state.parent / "provider-qualification.jsonl"
@@ -146,6 +147,8 @@ def test_legacy_v1_qualification_without_capacity_state_is_accepted_only_on_http
     )
 
 
+=======
+>>>>>>> ca112bb3 (feat: gate anonymous launches on fresh qualification evidence)
 def test_latest_qualification_wins(tmp_path):
     state = tmp_path / "state" / "live.jsonl"
     model = "brand/latest-wins:free"
