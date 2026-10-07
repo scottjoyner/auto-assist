@@ -724,3 +724,105 @@ def test_wait_with_budgets_allows_normal_completion(monkeypatch, tmp_path):
     assert code == 0
     assert reason is None
     assert metrics["worktree_progress"] is True
+
+
+
+def test_wait_with_budgets_stops_total_token_proxy(monkeypatch, tmp_path):
+    class FakeProc:
+        returncode = None
+        def poll(self):
+            return self.returncode
+        def terminate(self):
+            self.returncode = -15
+        def wait(self, timeout=None):
+            return self.returncode
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(
+        launch_kilo_exact,
+        "_session_budget_metrics",
+        lambda *_args, **_kwargs: {
+            "input_tokens": 40_000,
+            "output_tokens": 5_000,
+            "reasoning_tokens": 10_000,
+            "cache_read_tokens": 700_000,
+            "total_token_proxy": 755_000,
+            "tool_calls": 30,
+            "mutation_tool_calls": 3,
+            "patch_parts": 2,
+        },
+    )
+    monkeypatch.setattr(
+        launch_kilo_exact,
+        "_has_worktree_progress",
+        lambda *_a, **_k: True,
+    )
+    code, reason, metrics = launch_kilo_exact._wait_with_budgets(
+        FakeProc(),
+        db_path=tmp_path / "db",
+        session_id="ses",
+        worktree=tmp_path,
+        launch_git={"is_git": False},
+        max_wall_seconds=600,
+        max_input_tokens=500_000,
+        max_reasoning_tokens=200_000,
+        max_tool_calls=80,
+        max_no_progress_input_tokens=75_000,
+        max_total_tokens=750_000,
+        poll_seconds=0.01,
+    )
+    assert code == -15
+    assert reason == "budget_total_tokens"
+    assert metrics["total_token_proxy"] == 755_000
+
+
+def test_terminal_acceptance_rejects_truncated_output():
+    status, failure = launch_kilo_exact._classify_terminal_status(
+        returncode=0,
+        budget_reason=None,
+        stderr_text="",
+        stdout_text="",
+        final_trace={
+            "last_finish_reason": "length",
+            "git": {"is_git": True, "head": "b"},
+        },
+        launch_git={"is_git": True, "head": "a"},
+        require_git_head_change=True,
+    )
+    assert status == "failed"
+    assert failure == "model_output_length"
+
+
+def test_terminal_acceptance_requires_commit_when_enabled():
+    status, failure = launch_kilo_exact._classify_terminal_status(
+        returncode=0,
+        budget_reason=None,
+        stderr_text="",
+        stdout_text="",
+        final_trace={
+            "last_finish_reason": "stop",
+            "git": {"is_git": True, "head": "a", "dirty_paths": 2},
+        },
+        launch_git={"is_git": True, "head": "a"},
+        require_git_head_change=True,
+    )
+    assert status == "failed"
+    assert failure == "acceptance_no_commit"
+
+
+def test_terminal_acceptance_allows_committed_success():
+    status, failure = launch_kilo_exact._classify_terminal_status(
+        returncode=0,
+        budget_reason=None,
+        stderr_text="",
+        stdout_text="",
+        final_trace={
+            "last_finish_reason": "stop",
+            "git": {"is_git": True, "head": "b", "dirty_paths": 0},
+        },
+        launch_git={"is_git": True, "head": "a"},
+        require_git_head_change=True,
+    )
+    assert status == "completed"
+    assert failure is None

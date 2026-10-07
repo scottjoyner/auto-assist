@@ -91,6 +91,7 @@ def test_trial_budget_is_stricter_than_proven():
     assert trial["max_reasoning_tokens"] < proven["max_reasoning_tokens"]
     assert trial["max_tool_calls"] < proven["max_tool_calls"]
     assert trial["max_no_progress_input_tokens"] < proven["max_no_progress_input_tokens"]
+    assert trial["max_total_tokens"] < proven["max_total_tokens"]
 
 
 def test_launch_selected_passes_projection_tier_budget_to_exact_launcher(tmp_path, monkeypatch):
@@ -126,6 +127,8 @@ def test_launch_selected_passes_projection_tier_budget_to_exact_launcher(tmp_pat
     received = result["received"]
     assert received["max_input_tokens"] == selector.BUDGET_PROFILES["proven"]["max_input_tokens"]
     assert received["max_no_progress_input_tokens"] == selector.BUDGET_PROFILES["proven"]["max_no_progress_input_tokens"]
+    assert received["max_total_tokens"] == selector.BUDGET_PROFILES["proven"]["max_total_tokens"]
+    assert received["require_git_head_change"] is True
     assert received["state_path"] == state_root / "live.jsonl"
     assert received["trace_dir"] == state_root / "traces"
 
