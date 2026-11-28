@@ -72,3 +72,32 @@ def test_question_mark_triggers_query():
 
 def test_query_takes_precedence_over_task():
     assert classify_text("how do I fix the server?") == CLASSIFICATION_QUERY
+
+
+def test_cancel_takes_precedence_over_query_memory_and_task():
+    assert classify_text("cancel my question about how this works?") == CLASSIFICATION_CANCEL
+    assert classify_text("stop that, then create a new user account") == CLASSIFICATION_CANCEL
+    assert classify_text("forget it, please remember my favorite color") == CLASSIFICATION_CANCEL
+    assert classify_text("disregard that note") == CLASSIFICATION_CANCEL
+
+
+def test_query_takes_precedence_over_memory_and_task():
+    assert classify_text("what do I remember about coffee?") == CLASSIFICATION_QUERY
+    assert classify_text("how do I fix the server and update the schema?") == CLASSIFICATION_QUERY
+    assert classify_text("can you remember to create a new user?") == CLASSIFICATION_QUERY
+
+
+def test_memory_takes_precedence_over_task():
+    assert classify_text("remember to create a new user account") == CLASSIFICATION_MEMORY
+    assert classify_text("I prefer dark mode, please set it up") == CLASSIFICATION_MEMORY
+
+
+def test_short_text_fallback_applies_only_when_no_pattern_matches():
+    assert classify_text("okay") == CLASSIFICATION_MEMORY
+    assert classify_text("let us proceed with the ordinary Tuesday afternoon plan") == CLASSIFICATION_TASK
+
+
+def test_precedence_is_case_and_whitespace_insensitive():
+    assert classify_text("  CANCEL That  ") == CLASSIFICATION_CANCEL
+    assert classify_text("  WHAT time is it?  ") == CLASSIFICATION_QUERY
+    assert classify_text("  REMEMBER to fix the bug  ") == CLASSIFICATION_MEMORY
