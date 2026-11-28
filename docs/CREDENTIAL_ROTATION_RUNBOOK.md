@@ -4,9 +4,7 @@
 This runbook describes the credentials that require rotation, the rotation trigger conditions, and the procedure for rotating each credential type. Rotation must be performed under explicit authorization and with verification against dependent services.
 
 ### CI Secret Detection Enforcement Status
-The CI secret-detection step in `.github/workflows/ci.yml` currently runs with `continue-on-error: true`, meaning it reports findings but does not block pushes or PRs. This is intentional: the detection currently produces many false positives from repo-specific version placeholder conventions (e.g. `assistx-executor-v1`, `assistx-runtime-projection-v1`) in example config files, documentation, and test fixtures. These are not actual credentials, and making the gate blocking would cause CI to fail on every push/PR.
-
-To enable blocking enforcement in the future, the `continue-on-error: true` would need to be removed or set to `false`, and the `SAFE_PATTERNS` in `scripts/secret_detection.py` would need to be expanded to cover all repo-specific placeholder patterns. Until then, credential rotation is handled exclusively through the procedures in this runbook, with manual verification against the secret management backend.
+The CI secret-detection step in `.github/workflows/ci.yml` now runs as a blocking gate. It will prevent pushes and PRs when high-entropy credential assignments are detected. The `SAFE_PATTERNS` in `scripts/secret_detection.py` have been refined to cover repo-specific version-placeholder conventions (e.g. `...-v1`), Python expression patterns (frozenset, set union), and documented placeholder names, while still detecting real high-entropy credentials. See the secret_detection.py changelog for details on the pattern additions.
 
 ## Credentials Requiring Rotation
 

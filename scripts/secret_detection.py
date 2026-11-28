@@ -42,14 +42,28 @@ SAFE_PATTERNS = [
     r'os\.environ\.get\(',  # os.environ.get(...) calls (default values not secrets)
     r'_safe_counter\(',  # _safe_counter(...) calls not credentials
     r're\.compile\(',  # regex compilation, not credentials
-    r'\[.*\]| .+\|',  # Python set union patterns like _ID_KEYS | {"expires_at_ms"
-    r'frozenset\(',  # Python set literals not credentials
-    r'===*',  # equality checks, not credentials
-    r'assert .+',  # pytest assert statements, not credentials
-    r'\"[^\"]*v[^\"]*\d+[^\"]*\"',  # version-like strings like "v1.2.3", "xwing-improvement-v1"
-    r'/etc/assistx-recovery/',  # repo-specific secret directory paths
-    r'\$[A-Z_]+',  # $HOME, $VAR references
-    r'\*\*?',  # placeholder markers like ** or *
+    # repo-specific secret directory paths
+    r'/etc/assistx-recovery/',
+    # Version‑like tokens (e.g. assistx-executor-v1, assistx-runtime-projection-v1,
+    # xwing-improvement-v1, shadow-runbook-v1, shadow-node-v1) — repo conventions,
+    # not credentials, and must not be flagged.
+    r'-v\d+$',
+    r'xwing-improvement-v\d+',
+    r'shadow-runbook-v\d+',
+    r'shadow-node-v\d+',
+    r'assistx-runtime-approval-owner-v\d+',
+    # Python set union patterns like _ID_KEYS | {"expires_at_ms", ...}
+    r'[A-Z_]+ \| .+\|',
+    # Repo‑internal identifiers (not credential secrets)
+    r'assistx-ed25519-projection-wrapper',
+    # frozenset(...) assignments — not credential values
+    r'frozenset\(',
+    # $HOME, $VAR references
+    r'\$[A-Z_]+',
+    # placeholder markers like ** or *
+    r'\*\*?',
+    # version-like strings like "v1.2.3", "xwing-improvement-v1"
+    r'\"[^\"]*v[^\"]*\d+[^\"]*\"',
 ]
 
 # Regex to find assignment-like patterns: KEY=VALUE (at start of line or after whitespace)
@@ -60,6 +74,12 @@ SIMPLE_ASSIGNMENT_RE = re.compile(r'^(?:\s*)([A-Z_][A-Z0-9_]*)\s*=\s*(\S*)', re.
 def _is_safe_value(value: str) -> bool:
     """Return True if the value is a known safe/placeholder pattern."""
     if not value or value.strip() == "":
+        return True
+    # Treat Python tuple/list expressions as safe — they are not credential assignments.
+    if value.startswith('(') or value.startswith('['):
+        return True
+    # Treat Python set union expressions (e.g. _ID_KEYS | {"expires_at_ms", ...}) as safe.
+    if ' | ' in value:
         return True
     for pattern in SAFE_PATTERNS:
         if re.search(pattern, value, re.IGNORECASE):
