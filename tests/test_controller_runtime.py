@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import threading
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from assistx import controller_runtime as runtime_module
 from assistx.controller_runtime import DurableController
 
 
@@ -148,3 +153,92 @@ def test_failed_work_is_durably_checkpointed_and_can_retry():
     assert failed["checkpointed"] is True
     assert store.checkpoint["status"] == "SUCCEEDED"
     assert retried["ok"] is True
+
+
+class _StopLoop(BaseException):
+    """Escapes the arbiter loop without masking an exception under test."""
+
+
+def test_durable_controller_loop_contains_run_tick_failure_and_retries(monkeypatch):
+    """A failing tick must be logged, not escape the arbiter thread target.
+
+    The loop body is executed synchronously against fake dependencies: no real
+    thread, database, socket, or network is involved. The first tick fails the
+    way a missing-Neo4j-config store construction does; the second succeeds.
+    """
+    controller_id = "arbiter-exception-test"
+    ticks: list[tuple[str, Any]] = []
+    sleeps: list[int] = []
+    logged: list[tuple[str, tuple[Any, ...]]] = []
+
+    class FakeController:
+        def __init__(self) -> None:
+            self.controller_id = controller_id
+
+        def clock(self) -> float:
+            return 100.0
+
+        def run_tick(self, tick_key: str, work: Any) -> None:
+            ticks.append((tick_key, work))
+            if len(ticks) == 1:
+                raise ValueError("Neo4jClient requires uri, user, and password")
+
+    class CapturingThread:
+        def __init__(self, *, target, name, daemon):
+            self.target = target
+            self.name = name
+            self.daemon = daemon
+            self.started = False
+
+        def start(self) -> None:
+            self.started = True
+
+    class FakeLogger:
+        def exception(self, message: str, *args: Any) -> None:
+            logged.append((message, args))
+
+    def fake_sleep(seconds: int) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise _StopLoop()
+
+    monkeypatch.setattr(runtime_module, "_threads", {})
+    monkeypatch.setattr(
+        runtime_module,
+        "threading",
+        SimpleNamespace(
+            Thread=CapturingThread, Event=threading.Event, Lock=threading.Lock
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "time",
+        SimpleNamespace(time=lambda: 100.0, sleep=fake_sleep),
+    )
+    monkeypatch.setattr(runtime_module, "logger", FakeLogger())
+
+    work = lambda: {}
+    runtime_module.start_durable_controller_loop(
+        FakeController(), work, interval_seconds=10
+    )
+
+    thread = runtime_module._threads[controller_id]
+    assert thread.started is True
+    assert thread.name == f"controller:{controller_id}"
+    assert thread.daemon is True
+
+    with pytest.raises(_StopLoop):
+        thread.target()
+
+    assert [key for key, _ in ticks] == [
+        f"{controller_id}:10",
+        f"{controller_id}:10",
+    ]
+    assert all(seen_work is work for _, seen_work in ticks)
+    assert sleeps == [10, 10]
+    assert logged == [
+        (
+            "controller %s tick failed; retrying next interval",
+            (controller_id,),
+        )
+    ]
