@@ -266,29 +266,53 @@ def classify_free_model(record: dict[str, Any]) -> str:
     return "rate-limited"
 
 
-def enumerate_free_models(fixture_path: pathlib.Path | None = None) -> list[dict[str, Any]]:
+def _load_fixture_free_models(fixture: pathlib.Path) -> list[dict[str, Any]]:
+    """Read free-capable models from an explicit JSONL fixture (read-only)."""
+    models: list[dict[str, Any]] = []
+    if not fixture.exists():
+        return models
+    with fixture.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("id") and _is_clearly_free_model(obj):
+                obj["free_model_type"] = classify_free_model(obj)
+                models.append(obj)
+    return models
+
+
+def _dedupe_free_models(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return models with duplicate ids removed, preserving first occurrence."""
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for model in models:
+        model_id = model.get("id")
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            deduped.append(model)
+    return deduped
+
+
+def enumerate_free_models(
+    fixture_path: pathlib.Path | None = None,
+    *,
+    fixture_is_authoritative: bool = True,
+) -> list[dict[str, Any]]:
+    """Enumerate free models without spending or mutating routing state.
+
+    An explicitly supplied, existing fixture is the caller's chosen source of
+    truth: a live catalog must not silently mask it. When no fixture is named,
+    prefer the live catalog and fall back to the packaged fixture offline.
+    """
+    fixture = fixture_path or DEFAULT_FIXTURE_PATH
+    if fixture_path is not None and fixture.exists() and fixture_is_authoritative:
+        return _dedupe_free_models(_load_fixture_free_models(fixture))
     results: list[dict[str, Any]] = []
-    if fixture_path is not None and fixture_path.exists():
-        with fixture_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict) and obj.get("id") and _is_clearly_free_model(obj):
-                        obj["free_model_type"] = classify_free_model(obj)
-                        results.append(obj)
-                except json.JSONDecodeError:
-                    pass
-        seen = set()
-        deduped = []
-        for r in results:
-            rid = r.get("id")
-            if rid and rid not in seen:
-                seen.add(rid)
-                deduped.append(r)
-        return deduped
     try:
         proc = subprocess.run(
             [_opencode_binary(), "models"],
@@ -319,21 +343,8 @@ def enumerate_free_models(fixture_path: pathlib.Path | None = None) -> list[dict
                         obj = {"id": line, "provider": matched_provider, "tags": ["free"]}
                         obj["free_model_type"] = classify_free_model(obj)
                         results.append(obj)
-            seen = set()
-            deduped = []
-            for r in results:
-                rid = r.get("id")
-                if rid and rid not in seen:
-                    seen.add(rid)
-                    deduped.append(r)
-            return deduped
+            return _dedupe_free_models(results)
     except Exception:
-        pass
-    seen = set()
-    deduped = []
-    for r in results:
-        rid = r.get("id")
-        if rid and rid not in seen:
-            seen.add(rid)
-            deduped.append(r)
-    return deduped
+        pass  # fall through to the packaged offline fixture
+    results.extend(_load_fixture_free_models(fixture))
+    return _dedupe_free_models(results)

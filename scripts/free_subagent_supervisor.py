@@ -89,7 +89,6 @@ from free_subagent_actions import (
     terminate_subagent,
 )
 from free_subagent_state import (
-    DEFAULT_FIXTURE_PATH,
     DEFAULT_PROVIDER_POOLS_FIXTURE_PATH,
     DEFAULT_STATE_PATH,
     credential_present,
@@ -122,8 +121,8 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-reserve", action="store_true", help="Explicitly request reserve-only pools (e.g. Z.AI)"
     )
     parser.add_argument("--trace", type=pathlib.Path, default=None, help="Use trace exporter for projection (read-only)")
-    parser.add_argument("--fixture", type=str, default=str(DEFAULT_FIXTURE_PATH), help="Fixture path")
-    parser.add_argument("--pools-fixture", type=str, default=str(DEFAULT_PROVIDER_POOLS_FIXTURE_PATH), help="Provider-pools fixture path")
+    parser.add_argument("--fixture", type=str, default="", help="Explicit fixture path (empty = live catalog first)")
+    parser.add_argument("--pools-fixture", type=str, default="", help="Explicit provider-pools fixture path (empty = live catalog first)")
     parser.add_argument("--state", type=str, default=str(DEFAULT_STATE_PATH), help="State file path")
     args = parser.parse_args(argv)
 
@@ -178,8 +177,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.provider_pools:
-        pools_path = pathlib.Path(args.pools_fixture) if args.pools_fixture else None
-        models = enumerate_free_models(pools_path)
+        # An explicitly requested pools fixture is authoritative; without one,
+        # prefer the live catalog and fall back to the packaged pools fixture.
+        pools_path = (
+            pathlib.Path(args.pools_fixture)
+            if args.pools_fixture
+            else DEFAULT_PROVIDER_POOLS_FIXTURE_PATH
+        )
+        models = enumerate_free_models(
+            pools_path,
+            fixture_is_authoritative=bool(args.pools_fixture),
+        )
         qualified = qualify_provider_pools(models, allow_reserve=args.allow_reserve)
         print(
             json.dumps(

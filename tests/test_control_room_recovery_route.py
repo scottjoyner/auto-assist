@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from assistx.control_room_recovery import build_recovery_router
+from fastapi_route_compat import effective_routes
 
 
 def _client() -> TestClient:
@@ -30,7 +31,7 @@ def test_island_heartbeat_route_is_registered_and_token_gated(monkeypatch) -> No
     monkeypatch.setenv("CONTROL_ROOM_ISLAND_TOKEN", "unit-test-token")
     client = _client()
 
-    paths = {route.path for route in client.app.routes}
+    paths = {route.path for route in effective_routes(client.app)}
     assert "/api/control-room/island-heartbeat" in paths
     assert "/api/control-room/recovery" in paths
 

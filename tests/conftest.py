@@ -72,6 +72,24 @@ def _wait_for_neo4j(uri: str, timeout: int = 60) -> None:
 
 @pytest.fixture(scope="session")
 def neo4j_container():
+    # Offline by default, like the health integration harness: graph-backed
+    # tests run against an explicitly provisioned TEST_NEO4J_URI, or against a
+    # throwaway container when TEST_NEO4J_USE_DOCKER=1 is requested. In either
+    # case the tests keep their real assertions; with no graph configured they
+    # are skipped rather than reported as setup errors.
+    external_uri = os.getenv("TEST_NEO4J_URI", "").strip()
+    if not external_uri and os.getenv("TEST_NEO4J_USE_DOCKER", "").strip().lower() not in {
+        "1", "true", "yes", "on"
+    }:
+        pytest.skip("Neo4j-backed tests are offline: set TEST_NEO4J_URI or TEST_NEO4J_USE_DOCKER=1")
+    if external_uri:
+        try:
+            _wait_for_neo4j(external_uri)
+        except RuntimeError as exc:
+            pytest.skip(f"configured Neo4j is unavailable: {exc}")
+        yield {"uri": external_uri, "user": NEO4J_USER, "password": NEO4J_PASSWORD}
+        return
+
     if shutil.which("docker") is None:
         pytest.skip("Docker is required to run ephemeral Neo4j tests")
 
@@ -92,12 +110,21 @@ def neo4j_container():
         container_name,
         NEO4J_IMAGE,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        pytest.skip(f"cannot start ephemeral Neo4j container: {exc}")
     container_id = result.stdout.strip()
     uri = f"bolt://127.0.0.1:{port}"
 
     try:
-        _wait_for_neo4j(uri)
+        try:
+            _wait_for_neo4j(uri)
+        except RuntimeError as exc:
+            # No service is available in this environment; skip the tests that
+            # genuinely require Neo4j rather than report setup errors or
+            # weakening their assertions with a mock graph.
+            pytest.skip(f"ephemeral Neo4j is unavailable: {exc}")
         yield {"uri": uri, "user": NEO4J_USER, "password": NEO4J_PASSWORD}
     finally:
         subprocess.run(["docker", "rm", "-f", container_id], capture_output=True, text=True)

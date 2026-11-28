@@ -16,6 +16,7 @@ from assistx.executor_security import (
     ExecutorTokenError,
     build_executor_security_router,
 )
+from fastapi_route_compat import effective_routes
 
 
 class _Result:
@@ -149,7 +150,7 @@ def test_claim_status_operation_ids_are_unique_across_both_routers():
 
     status_routes = [
         route
-        for route in app.routes
+        for route in effective_routes(app)
         if getattr(route, "path", None) == "/api/executor/claims/{task_id}/status"
     ]
     assert len(status_routes) == 2
