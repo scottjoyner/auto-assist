@@ -35,7 +35,6 @@ from .loadout_control import LoadoutControlPlane, Neo4jLoadoutStore
 from .capacity_forecast import build_capacity_forecast
 from .allocation_engine import build_allocation_plan
 from .diagnosis_engine import diagnose_incident
-from .dashboard_readonly import derive_dashboard_health
 from .diagnostic_probes import execute_diagnostic_probes
 from .execution_control import ExecutionControlPlane, start_execution_reconciler
 from .improvement_cycle import (
@@ -2406,6 +2405,100 @@ def api_recovery_evidence_bundle(proposal_id: str, user: str = Depends(auth)):
         neo.close()
 
 
+def _dashboard_health_fields(
+    source_status: dict[str, Any],
+    nodes: list[dict[str, Any]],
+    diagnoses: list[dict[str, Any]],
+    self_healing_status: dict[str, Any],
+    benchmark_status: dict[str, Any],
+    inference_state: dict[str, Any],
+) -> dict[str, Any]:
+    """Derive the enhanced dashboard health summary from this snapshot only.
+
+    No historical series is stored for these metrics, so directions are reported
+    as stable rather than inventing a delta between unrelated snapshots.
+    """
+    components: list[dict[str, Any]] = []
+
+    def add(name: str, status: str, score: int, issues: list[str] | None = None) -> None:
+        components.append({
+            "name": name,
+            "status": status,
+            "score": max(0, min(100, int(score))),
+            "issues": list(issues or []),
+        })
+
+    errors = list(source_status.get("errors") or [])
+    if not source_status.get("router_configured"):
+        add("auto-router", "unknown", 50, ["router not configured"])
+    elif errors:
+        add("auto-router", "warning", 60, errors)
+    elif not source_status.get("router_ok"):
+        add("auto-router", "warning", 60, ["router projection unavailable"])
+    else:
+        add("auto-router", "healthy", 100)
+
+    down_nodes = [str(n.get("hostname")) for n in nodes if not n.get("service_ok")]
+    if not nodes:
+        add("fleet-nodes", "unknown", 50, ["no nodes observed"])
+    elif down_nodes:
+        add("fleet-nodes", "warning", 60, [f"offline: {name}" for name in down_nodes])
+    else:
+        add("fleet-nodes", "healthy", 100)
+
+    add(
+        "self-healing",
+        "healthy" if self_healing_status.get("automatic_quarantine") else "unknown",
+        100 if self_healing_status.get("automatic_quarantine") else 50,
+        [] if self_healing_status.get("automatic_quarantine") else ["automatic quarantine not enabled"],
+    )
+    add(
+        "benchmark-controller",
+        "healthy" if benchmark_status.get("enabled") else "unknown",
+        100 if benchmark_status.get("enabled") else 50,
+        [] if benchmark_status.get("enabled") else ["controller not enabled"],
+    )
+    session_count = int(inference_state.get("session_count") or 0)
+    add(
+        "inference",
+        "healthy" if session_count else "unknown",
+        100 if session_count else 50,
+        [] if session_count else ["no active inference sessions"],
+    )
+
+    critical_alerts = [
+        {"name": c["name"], "reason": issue}
+        for c in components if c["status"] == "critical"
+        for issue in c["issues"]
+    ]
+    for diagnosis in diagnoses:
+        if not isinstance(diagnosis, dict):
+            continue
+        if str(diagnosis.get("severity") or "").lower() == "critical":
+            critical_alerts.append({
+                "name": str(diagnosis.get("incident") or diagnosis.get("kind") or "incident"),
+                "reason": str(diagnosis.get("summary") or diagnosis.get("reason") or "critical incident"),
+            })
+
+    healthy_nodes = sum(1 for n in nodes if n.get("service_ok"))
+    trend_rows = (
+        ("nodes_online", healthy_nodes),
+        ("inflight_tasks", sum(int(n.get("inflight_tasks") or 0) for n in nodes)),
+        ("models_loaded", sum(len(n.get("loaded_models") or []) for n in nodes)),
+    )
+    trend_data = [
+        {"metric": metric, "current": value, "trend": "stable", "severity": "stable"}
+        for metric, value in trend_rows
+    ]
+    return {
+        "component_health": components,
+        "health_score": round(sum(c["score"] for c in components) / len(components)),
+        "critical_alerts": critical_alerts,
+        "trend_data": trend_data,
+        "export_available": True,
+    }
+
+
 @app.get("/api/fleet/dashboard")
 def api_fleet_dashboard(user: str = Depends(auth)):
     """Unified fleet view: live router reports plus AssistX execution state."""
@@ -2736,18 +2829,24 @@ def api_fleet_dashboard(user: str = Depends(auth)):
 
     task_distribution = dict(executor._node_inflight)
     total_inflight = sum(task_distribution.values())
-    dashboard_health = derive_dashboard_health(nodes)
+    source_status = {
+        "router_configured": bool(base_url),
+        "router_ok": bool(network_map),
+        "projection_status": network_map.get("projection_status", "missing"),
+        "live_tailnet_status": live_tailnet.get("status", "unavailable"),
+        "live_tailnet_nodes": len(live_tailnet.get("nodes") or []),
+        "errors": router_errors,
+    }
+    self_healing_status = _self_healing.status()
+    benchmark_status = _benchmark_controller.status()
+    inference_state = {
+        "active_sessions": llm_client.get_inference_sessions(only_active=True),
+        "models_active": llm_client.get_active_inference_models(),
+        "session_count": len(llm_client.get_inference_sessions(only_active=True)),
+    }
     return {
         "timestamp": _now_ts(),
-        **dashboard_health,
-        "source_status": {
-            "router_configured": bool(base_url),
-            "router_ok": bool(network_map),
-            "projection_status": network_map.get("projection_status", "missing"),
-            "live_tailnet_status": live_tailnet.get("status", "unavailable"),
-            "live_tailnet_nodes": len(live_tailnet.get("nodes") or []),
-            "errors": router_errors,
-        },
+        "source_status": source_status,
         "summary": {
             "total_nodes": len(nodes),
             "healthy_nodes": sum(1 for n in nodes if n["service_ok"]),
@@ -2760,7 +2859,7 @@ def api_fleet_dashboard(user: str = Depends(auth)):
         "models": models,
         "value_matrix": value_matrix,
         "benchmark_plan": benchmark_plan,
-        "benchmark_controller": _benchmark_controller.status(),
+        "benchmark_controller": benchmark_status,
         "controllers": controllers,
         "routing_regret": routing_regret,
         "loadout_simulation": loadout_simulation,
@@ -2770,12 +2869,11 @@ def api_fleet_dashboard(user: str = Depends(auth)):
         "kv_cache": kv_cache,
         "health_plan": health_plan,
         "diagnoses": diagnoses,
-        "self_healing": {**_self_healing.status(), "controls": controls},
-        "inference_state": {
-            "active_sessions": llm_client.get_inference_sessions(only_active=True),
-            "models_active": llm_client.get_active_inference_models(),
-            "session_count": len(llm_client.get_inference_sessions(only_active=True)),
-        },
+        "self_healing": {**self_healing_status, "controls": controls},
+        "inference_state": inference_state,
+        **_dashboard_health_fields(
+            source_status, nodes, diagnoses, self_healing_status, benchmark_status, inference_state
+        ),
         "task_distribution": task_distribution,
         "task_summary": {
             "ready_llm": None,
