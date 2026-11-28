@@ -11,12 +11,15 @@ CANONICAL = ROOT / "scripts" / "fleet-unification-report.sh"
 INSTALLED = Path.home() / ".hermes" / "scripts" / "fleet-unification-report.sh"
 
 
-@pytest.mark.skipif(
-    not INSTALLED.is_file(),
-    reason="managed-host invariant: the installed script only exists on the managed host",
-)
 def test_installed_transition_script_matches_managed_source() -> None:
     assert CANONICAL.is_file()
+    if not INSTALLED.is_file():
+        # The installed copy is a managed-host invariant, not a repository-runner
+        # prerequisite. GitHub-hosted CI has a fresh HOME by design, and a local
+        # checkout need not be the managed host either. When there is no installed
+        # copy there is nothing to compare; still verify the canonical script in
+        # the second test below.
+        pytest.skip(f"managed-host script is not installed at {INSTALLED}")
     assert hashlib.sha256(CANONICAL.read_bytes()).hexdigest() == hashlib.sha256(INSTALLED.read_bytes()).hexdigest()
 
 

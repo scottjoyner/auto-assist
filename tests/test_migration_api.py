@@ -8,6 +8,34 @@ from fastapi.testclient import TestClient
 from assistx.api_router import app
 
 
+def _router_integration_route_objects():
+    """Top-level app routes that provide ``/api/router/`` endpoints.
+
+    FastAPI 0.115 (pinned) flattens included routers into ``app.router.routes``;
+    newer versions keep a lazy ``_IncludedRouter`` wrapper instead. Return the
+    object that actually has to be removed from ``app.router.routes`` in either
+    case so the test can re-register the router against the fixture.
+    """
+    prefix = "/api/router/"
+    try:
+        from fastapi.routing import _IncludedRouter
+    except ImportError:
+        return [
+            route
+            for route in app.router.routes
+            if getattr(route, "path", "").startswith(prefix)
+        ]
+    stale = []
+    for route in app.router.routes:
+        if isinstance(route, _IncludedRouter):
+            paths = [ctx.path for ctx in route.effective_route_contexts()]
+            if any((path or "").startswith(prefix) for path in paths):
+                stale.append(route)
+        elif getattr(route, "path", "").startswith(prefix):
+            stale.append(route)
+    return stale
+
+
 @pytest.fixture(autouse=True)
 def _isolate_routers_from_production_neo4j(neo4j_client, seeded_neo4j, monkeypatch):
     """Route EVERY ``_neo`` binding to the ephemeral test database.
@@ -1040,25 +1068,19 @@ def test_routing_overlay_page_and_status(seeded_neo4j, monkeypatch, request):
     neo = seeded_neo4j
     monkeypatch.setattr("assistx.api._neo", lambda: neo)
     monkeypatch.setattr("assistx.api_router._neo", lambda: neo)
-    # Newer FastAPI keeps included routers lazy, so a route registered at import
-    # time still calls the original Neo4jClient() factory. Give that factory the
-    # fixture's connection details as well, independent of route registration.
-    monkeypatch.setenv("NEO4J_URI", neo.uri)
-    monkeypatch.setenv("NEO4J_USER", neo.user)
-    monkeypatch.setenv("NEO4J_PASSWORD", neo.password)
     # build_router_integration_router closes over the factory it was handed at import
     # time, so patching any module attribute cannot redirect it and the graph read hits
     # the live Neo4j. Re-register that one router against the fixture, then drop the
     # stale routes it added.
     from assistx import router_integration as router_module
 
-    stale = [r for r in app.routes if getattr(r, "path", "").startswith("/api/router/")]
+    stale = _router_integration_route_objects()
     for route in stale:
         app.router.routes.remove(route)
     app.include_router(router_module.build_router_integration_router(lambda: neo))
 
     def _restore() -> None:
-        for route in [r for r in app.routes if getattr(r, "path", "").startswith("/api/router/")]:
+        for route in _router_integration_route_objects():
             app.router.routes.remove(route)
         for route in stale:
             app.router.routes.append(route)

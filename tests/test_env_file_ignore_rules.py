@@ -34,8 +34,14 @@ ENV_VARIANTS = (
     ".env.pre-kipnerter-gateway.20260909T120543Z",
 )
 
-#: Documented templates that must remain addable.
-ENV_TEMPLATES = (".env.example", ".env.kipnerter-gateway.example", ".env.reconciliation.example")
+#: Documented templates that must remain addable. `.env.reconciliation.example`
+#: is an explicitly tracked template (not a live snapshot) per the PR 194 env
+#: custody cleanup, so it is named here rather than left to the catch-all rule.
+ENV_TEMPLATES = (
+    ".env.example",
+    ".env.kipnerter-gateway.example",
+    ".env.reconciliation.example",
+)
 
 #: Tracked by name, but not a live environment. Archived after a
 #: secret-removal incident; it holds placeholder values, not real ones, and it
