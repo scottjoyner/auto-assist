@@ -3,6 +3,8 @@ from __future__ import annotations
 from unittest.mock import patch
 from uuid import UUID
 
+import pytest
+
 from assistx import auto_ingest_client as client
 
 
@@ -114,6 +116,75 @@ def test_malformed_correlation_id_is_replaced_for_context_event() -> None:
     assert UUID(body["correlation_id"])
     assert body["correlation_id"] != "not-a-uuid"
     assert body["idempotency_key"].endswith(f":{body['correlation_id']}")
+
+
+@pytest.mark.parametrize(
+    "bad_correlation_id",
+    [None, "", "  \t\n ", "not-a-uuid", "12345678-1234-4234-8234", "  not-a-uuid  "],
+)
+def test_unusable_correlation_ids_mint_fresh_contract_uuids(
+    bad_correlation_id: str | None,
+) -> None:
+    """Blank and non-UUID values must be replaced, never forwarded verbatim.
+
+    The canonical EventEnvelope requires correlation_id to parse as a UUID;
+    forwarding a blank/malformed value earns a 422 and a dead-letter retry.
+    """
+    minted = {client._contract_correlation_id(bad_correlation_id) for _ in range(3)}
+    assert len(minted) == 3  # fresh per event, not a single sticky fallback
+    for cid in minted:
+        assert str(UUID(cid)) == cid
+
+
+@pytest.mark.parametrize(
+    "correlation_id",
+    [
+        "12345678-1234-4234-8234-123456789abc",
+        "  12345678-1234-4234-8234-123456789abc\t",
+    ],
+)
+def test_valid_correlation_id_is_preserved_after_stripping(correlation_id: str) -> None:
+    """A usable caller-supplied UUID stays authoritative (only padded whitespace goes)."""
+    assert client._contract_correlation_id(correlation_id) == correlation_id.strip()
+
+
+def test_unusable_correlation_ids_mint_distinct_uuids_on_both_notify_paths() -> None:
+    """Both emitters must mint a sink-valid id and use it in the idempotency key."""
+    from assistx.contracts.event_envelope import EventEnvelope
+
+    emitters = (
+        (
+            lambda cid: client.notify_evidence_linked(
+                node_id="n-1", evidence_ref="e-1", correlation_id=cid
+            ),
+            "ingest.evidence.linked",
+        ),
+        (
+            lambda cid: client.notify_context_available(
+                context_packet_id="c-1", correlation_id=cid
+            ),
+            "context.available",
+        ),
+    )
+    for emit, event_type in emitters:
+        with patch.object(client._outbox, "enqueue") as enqueue:
+            for bad in ("  ", "not-a-uuid"):
+                assert emit(bad) is True
+
+        bodies = [call.args[0] for call in enqueue.call_args_list]
+        assert len(bodies) == 2
+        assert len({body["correlation_id"] for body in bodies}) == 2
+        for body in bodies:
+            cid = body["correlation_id"]
+            assert body["event_type"] == event_type
+            assert str(UUID(cid)) == cid
+            assert body["idempotency_key"] == f"{event_type}:{cid}"
+            EventEnvelope(
+                schema_version=body["schema_version"],
+                source_repo=body["source_repo"],
+                event_type=body["event_type"],
+                correlation_id=cid,
+            )
 
 
 def test_emitted_events_pass_sink_envelope_validation() -> None:
