@@ -1033,6 +1033,12 @@ def test_routing_overlay_page_and_status(seeded_neo4j, monkeypatch, request):
     neo = seeded_neo4j
     monkeypatch.setattr("assistx.api._neo", lambda: neo)
     monkeypatch.setattr("assistx.api_router._neo", lambda: neo)
+    # Newer FastAPI keeps included routers lazy, so a route registered at import
+    # time still calls the original Neo4jClient() factory. Give that factory the
+    # fixture's connection details as well, independent of route registration.
+    monkeypatch.setenv("NEO4J_URI", neo.uri)
+    monkeypatch.setenv("NEO4J_USER", neo.user)
+    monkeypatch.setenv("NEO4J_PASSWORD", neo.password)
     # build_router_integration_router closes over the factory it was handed at import
     # time, so patching any module attribute cannot redirect it and the graph read hits
     # the live Neo4j. Re-register that one router against the fixture, then drop the
