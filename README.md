@@ -161,17 +161,23 @@ The dated [`docs/STATUS.md`](docs/STATUS.md) is retained as a historical cutover
 
 ## Test
 
-Run the full unit suite:
+Install the runtime and test dependencies into the interpreter that will run the suite:
 
 ```bash
-PYTHONPATH=src .venv/bin/pytest -q -m "not integration" \
+python3 -m pip install -r requirements.txt -r requirements-dev.txt
+```
+
+Run the full unit suite with that interpreter (no `.venv` path is assumed):
+
+```bash
+PYTHONPATH=src python3 -m pytest -q -m "not integration" \
   --ignore=tests/integration
 ```
 
 Run the real-Neo4j lifecycle canary when the integration service is available:
 
 ```bash
-PYTHONPATH=src .venv/bin/pytest -q tests/test_recovery_canary.py
+PYTHONPATH=src python3 -m pytest -q tests/test_recovery_canary.py
 ```
 
 The canary covers signed recovery, allocation fencing, migration fencing, bounded improvement, repair proposal creation, and promotion serialization.
