@@ -37,6 +37,9 @@ from assistx.neo4j_client import Neo4jClient
 NEO4J_IMAGE = os.getenv("TEST_NEO4J_IMAGE", "neo4j:5.26-enterprise")
 NEO4J_USER = os.getenv("TEST_NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("TEST_NEO4J_PASSWORD", "redacted-rotate-credentials")
+# Override the container network mode (e.g. TEST_NEO4J_NETWORK=host on hosts where
+# Docker cannot create bridge veth pairs). Defaults to the original bridge port map.
+NEO4J_NETWORK = os.getenv("TEST_NEO4J_NETWORK", "bridge")
 NEO4J_FIXTURES = {"neo4j_container", "neo4j_client", "seeded_neo4j"}
 
 
@@ -82,8 +85,16 @@ def neo4j_container():
         "run",
         "--rm",
         "-d",
-        "-p",
-        f"{port}:7687",
+    ]
+    if NEO4J_NETWORK == "host":
+        # Host networking exposes bolt on the host's own 7687; -p is incompatible
+        # with --network host, so skip the port map and use the default bolt port.
+        cmd += ["--network", "host"]
+        bolt_port = 7687
+    else:
+        cmd += ["-p", f"{port}:7687"]
+        bolt_port = port
+    cmd += [
         "-e",
         f"NEO4J_AUTH={NEO4J_USER}/{NEO4J_PASSWORD}",
         "-e",
@@ -94,7 +105,7 @@ def neo4j_container():
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     container_id = result.stdout.strip()
-    uri = f"bolt://127.0.0.1:{port}"
+    uri = f"bolt://127.0.0.1:{bolt_port}"
 
     try:
         _wait_for_neo4j(uri)
