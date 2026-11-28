@@ -149,20 +149,15 @@ jobs:
           mypy src/assistx --ignore-missing-imports --no-error-summary || true
 
       - name: Run secret detection (CI)
-        continue-on-error: true
         run: |
           python scripts/secret_detection.py
         env:
           # Ensure the script can find git ls-files even when not in a git repo context
           CI: "true"
-        # Note: detection is kept non-blocking (continue-on-error=true) because
-        # the current tree has many known false positives from version placeholder
-        # conventions (e.g. assistx-executor-v1, assistx-runtime-projection-v1) in
-        # example config files, documentation, and test fixtures. These are not
-        # actual credentials. Making the gate blocking would CI-fail on every push/PR.
-        # To enable blocking enforcement, the SAFE_PATTERNS in scripts/secret_detection.py
-        # would need to be updated to cover all repo-specific placeholder conventions,
-        # and all actual secret values would need to be removed from tracked files.
+        # Detection is now blocking: SAFE_PATTERNS have been refined to cover
+        # repo-specific version-placeholder conventions (e.g. ...-v1), Python
+        # expression patterns (frozenset, set union), and documented placeholder
+        # names. The script still detects real high-entropy credentials.
 
       - name: Run tests
         env:

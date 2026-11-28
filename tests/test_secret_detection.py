@@ -127,3 +127,42 @@ def test_secret_detection_fails_on_fake_secret():
         )
         # Verify the fake secret was detected
         assert "FAKE_API_KEY" in result.stderr, f"Expected 'FAKE_API_KEY' in detection output, got: {result.stderr[:200]}"
+
+def test_version_like_tokens_are_safe():
+    """Version‑like tokens (e.g. …-v1) should NOT be flagged as credentials."""
+    # Repo‑convention version suffixes
+    assert _is_safe_value('assistx-executor-v1')
+    assert _is_safe_value('assistx-runtime-projection-v1')
+    assert _is_safe_value('xwing-improvement-v1')
+    assert _is_safe_value('shadow-runbook-v1')
+    assert _is_safe_value('shadow-node-v1')
+    assert _is_safe_value('assistx-runtime-approval-owner-v1')
+
+
+def test_python_expression_patterns_are_safe():
+    """Python tuple/set expressions should NOT be flagged as credentials."""
+    assert _is_safe_value('("_EMBED_KEYWORDS", "other")')
+    assert _is_safe_value('_ID_KEYS | {"expires_at_ms", "provider_count"}')
+    assert _is_safe_value('_ROUTER_KEYS | {"admission", "admission_count"}')
+    assert _is_safe_value('frozenset({"free", "auto", "router"})')
+
+
+def test_real_high_entropy_credentials_are_not_safe():
+    """Genuine high‑entropy credential values should NOT be considered safe."""
+    assert not _is_safe_value('real-api-key-12345-abcde-fghij')
+    assert not _is_safe_value('sk-live-abc123def456ghi789jkl012')
+    assert not _is_safe_value('hmsc_hmac_key_super_secret_value')
+
+
+def test_secret_detection_passes_on_current_tree():
+    """The script must pass (exit 0) on the current working tree with only conventions."""
+    result = subprocess.run(
+        ["python3", "scripts/secret_detection.py"],
+        cwd="/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127",
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, (
+        f"Expected exit code 0 on current tree, got {result.returncode}. "
+        f"Stdout: {result.stdout[:200]}, Stderr: {result.stderr[:200]}"
+    )
