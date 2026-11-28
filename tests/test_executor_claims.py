@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import warnings
 
 import pytest
 from fastapi import FastAPI
@@ -11,7 +12,10 @@ from assistx.executor_claims import (
     build_executor_claim_router,
     read_claim_state,
 )
-from assistx.executor_security import ExecutorTokenError
+from assistx.executor_security import (
+    ExecutorTokenError,
+    build_executor_security_router,
+)
 
 
 class _Result:
@@ -118,3 +122,47 @@ def test_claim_status_endpoint_requires_router_service_token(monkeypatch):
     )
     assert response.status_code == 200
     assert response.json()["active"] is True
+
+
+def test_claim_status_operation_ids_are_unique_across_both_routers():
+    """The security and live-claim status routes must not share an operation ID.
+
+    FastAPI warns on duplicate operation IDs while generating OpenAPI. Both
+    routers are built with a fake factory here: no database or network is used.
+    """
+    def factory():
+        return _Neo(_active_row())
+    app = FastAPI()
+    app.include_router(build_executor_security_router(factory))
+    app.include_router(build_executor_claim_router(factory))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        schema = app.openapi()
+
+    duplicates = [
+        str(w.message)
+        for w in caught
+        if "Duplicate Operation ID" in str(w.message)
+    ]
+    assert duplicates == []
+
+    status_routes = [
+        route
+        for route in app.routes
+        if getattr(route, "path", None) == "/api/executor/claims/{task_id}/status"
+    ]
+    assert len(status_routes) == 2
+    assert len({route.unique_id for route in status_routes}) == 2
+    live = next(
+        route
+        for route in status_routes
+        if route.endpoint.__module__ == "assistx.executor_claims"
+    )
+    assert live.operation_id == "live_executor_claim_status_get"
+    assert (
+        schema["paths"]["/api/executor/claims/{task_id}/status"]["get"][
+            "operationId"
+        ]
+        == "live_executor_claim_status_get"
+    )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import threading
@@ -8,6 +9,8 @@ import time
 import uuid
 from collections.abc import Callable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def controller_instance_id() -> str:
@@ -359,7 +362,13 @@ def start_durable_controller_loop(
         def loop() -> None:
             while True:
                 bucket = int(controller.clock()) // interval_seconds
-                controller.run_tick(f"{controller.controller_id}:{bucket}", work)
+                try:
+                    controller.run_tick(f"{controller.controller_id}:{bucket}", work)
+                except Exception:
+                    logger.exception(
+                        "controller %s tick failed; retrying next interval",
+                        controller.controller_id,
+                    )
                 time.sleep(interval_seconds)
 
         thread = threading.Thread(

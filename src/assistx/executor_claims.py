@@ -179,7 +179,10 @@ class LiveExecutorClaimMiddleware:
 def build_executor_claim_router(neo_factory: Callable[[], Any]) -> APIRouter:
     router = APIRouter(prefix="/api/executor", tags=["executor-security"])
 
-    @router.get("/claims/{task_id}/status")
+    @router.get(
+        "/claims/{task_id}/status",
+        operation_id="live_executor_claim_status_get",
+    )
     def claim_status(
         task_id: str,
         authorization: str | None = Header(default=None),
