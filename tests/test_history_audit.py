@@ -6,7 +6,10 @@ import os
 from pathlib import Path
 
 
-history_audit = "/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127/scripts/history_audit.py"
+# Derive the repository root from this file so the suite is hermetic and does not
+# depend on a developer-specific worktree path that does not exist in CI.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+history_audit = str(REPO_ROOT / "scripts" / "history_audit.py")
 
 
 def _git_init_repo(tmpdir, initial_commit=True):
@@ -137,7 +140,7 @@ def test_no_changes_returns_zero():
 
 def test_script_is_executable():
     """Test that the script file exists and is executable."""
-    script_path = "/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127/scripts/history_audit.py"
+    script_path = history_audit
     assert os.path.exists(script_path), f"Script not found at {script_path}"
     assert os.access(script_path, os.X_OK), f"Script not executable"
 
@@ -145,7 +148,7 @@ def test_script_is_executable():
 def test_sensitive_patterns_covered():
     """Test that the _is_env_path function covers the repo's .gitignore patterns."""
     import sys
-    sys.path.insert(0, "/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127/scripts")
+    sys.path.insert(0, str(REPO_ROOT))
     # Import the _is_env_path function directly
     import importlib.util
     spec = importlib.util.spec_from_file_location(
