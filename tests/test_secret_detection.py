@@ -3,10 +3,20 @@
 import subprocess
 import tempfile
 import os
-import sys
+import importlib.util
+from pathlib import Path
 
-sys.path.insert(0, "/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127/scripts")
-from scripts.secret_detection import _is_safe_value, main
+# Derive the repository root from this file so the suite is hermetic and does not
+# depend on a developer-specific worktree path that does not exist in CI. Load the
+# script by path so an unrelated installed ``scripts`` package cannot shadow this
+# repo's namespace package.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_DETECTOR_PATH = REPO_ROOT / "scripts" / "secret_detection.py"
+_spec = importlib.util.spec_from_file_location("secret_detection", _DETECTOR_PATH)
+secret_detection = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(secret_detection)
+_is_safe_value = secret_detection._is_safe_value
+main = secret_detection.main
 
 
 def test_fake_secret_is_not_safe():
@@ -81,7 +91,7 @@ def test_secret_detection_passes_on_clean_tree():
         subprocess.run(["git", "commit", "-m", "add .env with placeholders"], cwd=tmpdir, capture_output=True)
         # Run the script
         result = subprocess.run(
-            ["python3", "/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127/scripts/secret_detection.py"],
+            ["python3", str(REPO_ROOT / "scripts" / "secret_detection.py")],
             cwd=tmpdir,
             capture_output=True,
             text=True,
@@ -116,7 +126,7 @@ def test_secret_detection_fails_on_fake_secret():
         subprocess.run(["git", "commit", "-m", "add .env with fake secret"], cwd=tmpdir, capture_output=True)
         # Run the script
         result = subprocess.run(
-            ["python3", "/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127/scripts/secret_detection.py"],
+            ["python3", str(REPO_ROOT / "scripts" / "secret_detection.py")],
             cwd=tmpdir,
             capture_output=True,
             text=True,
@@ -158,7 +168,7 @@ def test_secret_detection_passes_on_current_tree():
     """The script must pass (exit 0) on the current working tree with only conventions."""
     result = subprocess.run(
         ["python3", "scripts/secret_detection.py"],
-        cwd="/media/scott/data/git/.worktrees/audit-parallel-auto-assist-20261127",
+        cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
     )
