@@ -405,7 +405,43 @@ def classify_free_model(record: dict[str, Any]) -> str:
     return "rate-limited"
 
 
-def enumerate_free_models(fixture_path: pathlib.Path | None = None) -> list[dict[str, Any]]:
+def _load_fixture_free_models(fixture: pathlib.Path) -> list[dict[str, Any]]:
+    """Read free-capable models from an explicit JSONL fixture (read-only)."""
+    models: list[dict[str, Any]] = []
+    if not fixture.exists():
+        return models
+    with fixture.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("id") and _is_clearly_free_model(obj):
+                obj["free_model_type"] = classify_free_model(obj)
+                models.append(obj)
+    return models
+
+
+def _dedupe_free_models(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return models with duplicate ids removed, preserving first occurrence."""
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for model in models:
+        model_id = model.get("id")
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            deduped.append(model)
+    return deduped
+
+
+def enumerate_free_models(
+    fixture_path: pathlib.Path | None = None,
+    *,
+    fixture_is_authoritative: bool = True,
+) -> list[dict[str, Any]]:
     """Return models that are explicitly free or zero-cost in both directions.
 
     Each returned model includes a 'free_model_type' field classifying:
@@ -417,6 +453,12 @@ def enumerate_free_models(fixture_path: pathlib.Path | None = None) -> list[dict
     - unknown-free
     - rate-limited
     """
+    fixture = fixture_path or DEFAULT_FIXTURE_PATH
+    if fixture_path is not None and fixture.exists() and fixture_is_authoritative:
+        # An explicitly supplied, existing fixture is the caller's chosen
+        # source of truth. A live `opencode models` catalog must not mask it.
+        return _dedupe_free_models(_load_fixture_free_models(fixture))
+
     results: list[dict[str, Any]] = []
     # Try authoritative command first; if unavailable/offline, fall back.
     try:
@@ -465,41 +507,12 @@ def enumerate_free_models(fixture_path: pathlib.Path | None = None) -> list[dict
                         }
                         obj["free_model_type"] = classify_free_model(obj)
                         results.append(obj)
-            # Deduplicate by id
-            seen = set()
-            deduped = []
-            for r in results:
-                rid = r.get("id")
-                if rid and rid not in seen:
-                    seen.add(rid)
-                    deduped.append(r)
-            return deduped
+            return _dedupe_free_models(results)
     except Exception:
         pass  # fall through to fixture
     # Fixture fallback
-    fixture = fixture_path or DEFAULT_FIXTURE_PATH
-    if fixture.exists():
-        with fixture.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if isinstance(obj, dict) and obj.get("id") and _is_clearly_free_model(obj):
-                        obj["free_model_type"] = classify_free_model(obj)
-                        results.append(obj)
-                except json.JSONDecodeError:
-                    continue
-    # Deduplicate
-    seen = set()
-    deduped = []
-    for r in results:
-        rid = r.get("id")
-        if rid and rid not in seen:
-            seen.add(rid)
-            deduped.append(r)
-    return deduped
+    results.extend(_load_fixture_free_models(fixture))
+    return _dedupe_free_models(results)
 
 
 def credential_present() -> bool:
@@ -993,12 +1006,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--trace", type=pathlib.Path, default=None, help="Use trace exporter for projection (read-only)"
     )
-    parser.add_argument("--fixture", type=str, default=str(DEFAULT_FIXTURE_PATH), help="Fixture path")
+    parser.add_argument("--fixture", type=str, default="", help="Explicit fixture path (empty = live catalog first)")
     parser.add_argument(
         "--pools-fixture",
         type=str,
-        default=str(DEFAULT_PROVIDER_POOLS_FIXTURE_PATH),
-        help="Provider-pools fixture path",
+        default="",
+        help="Explicit provider-pools fixture path (empty = live catalog first)",
     )
     parser.add_argument("--state", type=str, default=str(DEFAULT_STATE_PATH), help="State file path")
     args = parser.parse_args(argv)
@@ -1055,8 +1068,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.provider_pools:
-        pools_path = pathlib.Path(args.pools_fixture) if args.pools_fixture else None
-        models = enumerate_free_models(pools_path)
+        # An explicitly requested pools fixture is authoritative; without one,
+        # prefer the live catalog and fall back to the packaged pools fixture.
+        pools_path = (
+            pathlib.Path(args.pools_fixture)
+            if args.pools_fixture
+            else DEFAULT_PROVIDER_POOLS_FIXTURE_PATH
+        )
+        models = enumerate_free_models(
+            pools_path,
+            fixture_is_authoritative=bool(args.pools_fixture),
+        )
         qualified = qualify_provider_pools(models, allow_reserve=args.allow_reserve)
         print(
             json.dumps(
