@@ -1,6 +1,8 @@
 """Read-only dashboard evidence and restored template inheritance contracts."""
 import pytest
 from fastapi.testclient import TestClient
+
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 import assistx.api as api
 from assistx.dashboard_readonly import derive_dashboard_health
 

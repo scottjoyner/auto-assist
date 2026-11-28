@@ -6,6 +6,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 from assistx.api import app
 from assistx.swarm_core import (
     EventConflictError,

@@ -176,6 +176,7 @@ def test_failed_attempt_creates_narrower_review_first_repair():
 
 
 def test_completion_api_downgrades_unverified_done_to_failed(monkeypatch):
+    pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
     from assistx import api
 
     managed_task = {
@@ -238,6 +239,7 @@ def test_completion_api_downgrades_unverified_done_to_failed(monkeypatch):
 
 
 def test_promotion_api_requires_exact_fingerprint_and_records_operator(monkeypatch):
+    pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
     from assistx import api
 
     fingerprint = "b" * 64
