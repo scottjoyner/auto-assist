@@ -148,6 +148,14 @@ jobs:
         run: |
           mypy src/assistx --ignore-missing-imports --no-error-summary || true
 
+      - name: Run secret detection (CI)
+        continue-on-error: true
+        run: |
+          python scripts/secret_detection.py
+        env:
+          # Ensure the script can find git ls-files even when not in a git repo context
+          CI: "true"
+
       - name: Run tests
         env:
           BASIC_AUTH_USER: neo4j
