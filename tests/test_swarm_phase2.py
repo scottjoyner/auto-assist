@@ -566,7 +566,9 @@ def test_custom_lease_seconds_on_heartbeat(seeded_neo4j):
     claimed = seeded_neo4j.claim_task(task["id"], agent_id="agent-heartbeatlease", capabilities=[])
     assert claimed["claimed"] is True
 
-    hb = seeded_neo4j.heartbeat_task(task["id"], agent_id="agent-heartbeatlease", status="RUNNING", lease_seconds=30)
+    hb = seeded_neo4j.heartbeat_task(
+        task["id"], agent_id="agent-heartbeatlease", status="RUNNING",
+        lease_seconds=30, claim_id=claimed["claim_id"])
     assert hb["status"] == "RUNNING"
     assert hb.get("lease_seconds") == 30
     now_ms = int(time.time() * 1000)
@@ -574,7 +576,9 @@ def test_custom_lease_seconds_on_heartbeat(seeded_neo4j):
     assert expires > now_ms
     assert expires < now_ms + 60_000
 
-    hb_default = seeded_neo4j.heartbeat_task(task["id"], agent_id="agent-heartbeatlease", status="RUNNING")
+    hb_default = seeded_neo4j.heartbeat_task(
+        task["id"], agent_id="agent-heartbeatlease", status="RUNNING",
+        claim_id=claimed["claim_id"])
     assert hb_default.get("lease_seconds") == 30
     assert hb_default.get("lease_expires_at_ts", 0) > now_ms
 
