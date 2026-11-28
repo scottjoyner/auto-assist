@@ -181,7 +181,8 @@ def test_task_claim_heartbeat_complete_fail_and_lease_release(seeded_neo4j):
     assert claimed_task["status"] == "CLAIMED"
     assert claimed_task.get("lease_expires_at_ts") is not None
 
-    heartbeated = seeded_neo4j.heartbeat_task(task["id"], agent_id="agent-1", status="RUNNING")
+    heartbeated = seeded_neo4j.heartbeat_task(
+        task["id"], agent_id="agent-1", status="RUNNING", claim_id=claimed["claim_id"])
     assert heartbeated["status"] == "RUNNING"
     assert heartbeated.get("lease_expires_at_ts") is not None
 
@@ -206,6 +207,7 @@ def test_task_claim_heartbeat_complete_fail_and_lease_release(seeded_neo4j):
         status="DONE",
         summary="completed by phase2 test",
         result={"ok": True},
+        claim_id=claimed_complete["claim_id"],
     )
     assert completed["status"] == "DONE"
     assert completed["run_id"]
