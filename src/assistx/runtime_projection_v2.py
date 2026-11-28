@@ -134,7 +134,7 @@ def _apply_benchmark_routing(
     for provider in document.get("providers", []):
         node_id = str(provider.get("node_id") or "")
         policy = policy_by_node.get(node_id) or {}
-        restrictive = {
+        restrictive: dict[str, Any] = {
             "routing_roles": (
                 policy.get("routing_roles")
                 if isinstance(policy.get("routing_roles"), list)
