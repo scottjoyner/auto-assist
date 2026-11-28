@@ -1,6 +1,7 @@
 import os, json, time, threading, requests
 from typing import Optional, Dict, Any, List, Generator
 from dotenv import load_dotenv
+from assistx.llm import output_integrity
 load_dotenv()
 
 # Import Neo4jClient at module top-level (NOT lazily inside functions).  Lazy
@@ -965,11 +966,19 @@ def chat(messages: List[Dict[str, str]], model: Optional[str] = None, json_mode:
                     pass
                 except Exception:
                     pass
-                _cb_on_success(candidate)
+                # A syntactically valid HTTP 200 is not necessarily a usable
+                # answer.  Empty/null/non-text/mojibake content is still returned
+                # verbatim to the caller, but it must not be mistaken for a
+                # healthy response: clearing the breaker, resetting the
+                # (model, node) pair, appending a success, or nudging
+                # quality_score toward 1.0 would hide a broken provider.
+                # Routing/penalties are deliberately left untouched.
                 _track_node_latency(base_url, elapsed)
-                _track_node_result(base_url, True)
-                _mark_pair_ok(candidate, base_url)
-                _record_perf(candidate, base_url, tps, elapsed, True)
+                if output_integrity.is_usable(output_integrity.classify_text(out)):
+                    _cb_on_success(candidate)
+                    _track_node_result(base_url, True)
+                    _mark_pair_ok(candidate, base_url)
+                    _record_perf(candidate, base_url, tps, elapsed, True)
                 return out
             except Exception as e:
                 elapsed = time.time() - t0
@@ -1118,6 +1127,11 @@ def _stream_openai(
     try:
         with requests.post(url, json=payload, headers=headers, stream=True, timeout=(5, 600)) as r:
             r.raise_for_status()
+            # text/event-stream often arrives without a charset.  requests then
+            # decodes it as ISO-8859-1 and UTF-8 model output becomes mojibake.
+            # Pin UTF-8 before the first iter_lines(); an explicitly declared
+            # charset is authoritative and left alone.
+            output_integrity.pin_stream_encoding(r)
             yield {"event": "model", "data": {"model": model}}
             for raw in r.iter_lines(decode_unicode=True):
                 if not raw:
@@ -1160,6 +1174,11 @@ def _stream_openai_fleet(
     try:
         with requests.post(url, json=payload, headers=headers, stream=True, timeout=(5, 600)) as r:
             r.raise_for_status()
+            # text/event-stream often arrives without a charset.  requests then
+            # decodes it as ISO-8859-1 and UTF-8 model output becomes mojibake.
+            # Pin UTF-8 before the first iter_lines(); an explicitly declared
+            # charset is authoritative and left alone.
+            output_integrity.pin_stream_encoding(r)
             yield {"event": "model", "data": {"model": model}}
             for raw in r.iter_lines(decode_unicode=True):
                 if not raw:
