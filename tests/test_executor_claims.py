@@ -130,7 +130,8 @@ def test_claim_status_operation_ids_are_unique_across_both_routers():
     FastAPI warns on duplicate operation IDs while generating OpenAPI. Both
     routers are built with a fake factory here: no database or network is used.
     """
-    factory = lambda: _Neo(_active_row())
+    def factory():
+        return _Neo(_active_row())
     app = FastAPI()
     app.include_router(build_executor_security_router(factory))
     app.include_router(build_executor_claim_router(factory))
