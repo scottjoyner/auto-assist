@@ -7,6 +7,7 @@ import pytest
 
 pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 from assistx.api_router import app
+from fastapi_route_compat import effective_routes
 
 ROOT = Path(__file__).resolve().parents[1]
 # Use the test runner's configured operator credentials rather than a
@@ -28,7 +29,7 @@ def test_production_asgi_exposes_mobile_agent_contract_before_operator_use():
     }
     for path, method in expected.items():
         matches = [
-            route for route in app.routes
+            route for route in effective_routes(app)
             if getattr(route, "path", None) == path
             and method in (getattr(route, "methods", None) or set())
         ]
