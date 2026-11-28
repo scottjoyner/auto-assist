@@ -14,7 +14,7 @@ from ..neo_schema import fetch_schema
 from ..agents.executor import execute_with_repairs
 from ..agents.analyst import generate_analysis_code, run_user_code
 from ..agents.llm import chat
-from ..llm_client import embed as _llm_embed
+from .. import llm
 from ..metrics import QA_DURATION, QA_CYPHER_ATTEMPTS
 
 # ---- cache config ----
@@ -56,7 +56,7 @@ def _sim_entry_key(entry_id: str) -> bytes:
 
 
 def _embed_text(text: str) -> Optional[list[float]]:
-    return _llm_embed(text)
+    return llm.get_llm_client().embed(text)
 
 
 def _cosine(a: list[float], b: list[float]) -> float:

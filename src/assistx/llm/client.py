@@ -1013,8 +1013,8 @@ def chat(messages: List[Dict[str, str]], model: Optional[str] = None, json_mode:
         "(fleet-only routing; host endpoint excluded)."
     )
 
-def tool_json(messages: List[Dict[str, str]]) -> Dict[str, Any]:
-    raw = chat(messages, json_mode=True)
+def tool_json(messages: List[Dict[str, str]], model: Optional[str] = None) -> Dict[str, Any]:
+    raw = chat(messages, model=model, json_mode=True)
     try:
         return json.loads(raw)
     except Exception:

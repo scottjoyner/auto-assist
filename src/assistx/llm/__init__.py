@@ -1,13 +1,15 @@
 """Unified LLM client facade (W-23).
 
-Consolidation point for the previously duplicated LLM clients
-(``llm/client.py`` (was ``llm_client.py``), ``agents/llm.py``, ``ollama_llm.py``,
-``draft_model.py``). New code should call ``get_llm_client()`` and use the
-returned client; the old module-level functions are re-exported for backward
-compatibility but are slated for removal once callers migrate.
+Canonical LLM client for the repo.  All internal callers (``agents/llm.py``,
+``ollama_llm.py``, ``pipeline/qa_pipeline.py`` and the streaming API route)
+go through ``get_llm_client()``; ``assistx.llm_client`` remains as a
+backward-compatible wrapper for external imports.  ``draft_model.py`` is not a
+second chat client: it targets a separately configured draft endpoint.
 
-TODO(W-23): migrate ``agents/llm.py``, ``ollama_llm.py``, ``draft_model.py``
-onto this facade so there is exactly one LLM client in the repo.
+The HTTP state (circuit breakers, fleet routing, session/circuit state) lives
+in :mod:`assistx.llm.client`; :class:`LLMClient` is the object facade over it.
+The module-level functions are re-exported so the compatibility wrapper keeps
+working.
 """
 
 from __future__ import annotations
@@ -35,8 +37,8 @@ logger = logging.getLogger(__name__)
 class LLMClient:
     """Thin object facade over the module-level chat/embed functions.
 
-    TODO(W-23): make this the single owner of HTTP sessions / circuit-breaker
-    state so the duplicate clients can be deleted.
+    State stays in :mod:`assistx.llm.client` (it is shared process-wide); this
+    class is the single entry point callers use to reach it.
     """
 
     def __init__(self, model: Optional[str] = None, backend: Optional[str] = None):
@@ -52,7 +54,7 @@ class LLMClient:
         return chat(messages, model=model or self.model, json_mode=json_mode)
 
     def tool_json(self, messages: List[Dict[str, str]], model: Optional[str] = None) -> Dict[str, Any]:
-        return tool_json(messages)
+        return tool_json(messages, model=model)
 
     def embed(self, text: str) -> Optional[List[float]]:
         return embed(text)
@@ -70,10 +72,10 @@ _FACADE: Optional[LLMClient] = None
 
 
 def get_llm_client(model: Optional[str] = None, backend: Optional[str] = None) -> LLMClient:
-    """Return a shared ``LLMClient`` facade (lazy singleton).
+    """Return the shared ``LLMClient`` facade (lazy singleton).
 
-    Centralizes LLM access so the duplicate clients (agents/llm.py,
-    ollama_llm.py, draft_model.py) can later be deleted.
+    Centralizes LLM access for all internal callers; keep using this rather
+    than importing the ``assistx.llm_client`` compatibility wrapper.
     """
     global _FACADE
     if _FACADE is None:
