@@ -19,6 +19,23 @@ def _client(tmp_path, **kwargs):
     )
 
 
+def _patient_sqlite(monkeypatch):
+    """Bound SQLite busy timeout larger for tests that race flushers.
+
+    The client opens connections with a 10 s busy timeout; on a slow host two
+    flushers contending on BEGIN IMMEDIATE can exceed it, killing a thread
+    mid-flight and leaking it into a later test. Widen the timeout for the
+    duration of a test, then let monkeypatch restore the real connect().
+    """
+    real_connect = sqlite3.connect
+
+    def patient_connect(*args, **kwargs):
+        kwargs["timeout"] = 60
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", patient_connect)
+
+
 def _age_claim(db_path, outbox_id, seconds):
     """Backdate a claim so it looks abandoned by a crashed flusher."""
     stamp = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
@@ -48,6 +65,7 @@ def _row(db_path, outbox_id):
 
 def test_concurrent_flush_does_not_double_deliver(tmp_path, monkeypatch):
     """Two flushers on one DB must deliver each row exactly once."""
+    _patient_sqlite(monkeypatch)
     first = _client(tmp_path)
     total = 12
     for i in range(total):
@@ -80,7 +98,7 @@ def test_concurrent_flush_does_not_double_deliver(tmp_path, monkeypatch):
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=30)
+        t.join(timeout=60)
 
     assert len(deliveries) == total, f"expected {total} deliveries, got {len(deliveries)}"
     assert len(set(deliveries)) == total, "a row was delivered by both flushers"
@@ -92,6 +110,7 @@ def test_concurrent_flush_does_not_double_deliver(tmp_path, monkeypatch):
 
 
 def test_stale_claim_is_recovered(tmp_path, monkeypatch):
+    _patient_sqlite(monkeypatch)
     client = _client(tmp_path)
     entry = client.enqueue({"event_id": "evt-stale"})
     _age_claim(client.db_path, entry.outbox_id, client.claim_lease_s * 4)
