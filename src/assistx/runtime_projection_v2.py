@@ -134,7 +134,7 @@ def _apply_benchmark_routing(
         node_id = str(provider.get("node_id") or "")
         policy = policy_by_node.get(node_id) or {}
         # Policy might be incomplete or stale: missing controls must deny.
-        restrictive = {
+        restrictive: dict[str, Any] = {
             "routing_roles": policy.get("routing_roles") if isinstance(
                 policy.get("routing_roles"), list) else [],
             "worker_mode": str(policy.get("worker_mode") or "observer_only"),
