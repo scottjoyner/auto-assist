@@ -210,3 +210,5 @@ python3 -m unittest tests/test_assistx_doctor.py -v
 
 Applying the versioned copy to the live runner remains a separate operator gate
 even after these checks pass (§7).
+
+**2026-11-28 pointer:** Dated AssistX PR/CI status transcription (evidence-only, NOT a live check; current CI NO_DATA): `docs/ASSISTX_PR_STATUS_20261128.md`.
