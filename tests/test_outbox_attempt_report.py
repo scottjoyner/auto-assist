@@ -125,5 +125,59 @@ class OutboxAttemptReport(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
 
 
+    def test_empty_outbox_table_invariant_holds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._make_db(tmp, [], secret="TOP-SECRET-DO-NOT-EMIT")
+            before = hashlib.sha256(Path(db).read_bytes()).hexdigest()
+            proc = _run(db)
+            after = hashlib.sha256(Path(db).read_bytes()).hexdigest()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["total"], 0)
+            self.assertEqual(set(report["attempt_buckets"].values()), {0})
+            self.assertTrue(report["invariant"]["buckets_sum_equals_total"])
+            self.assertEqual(report["invariant"]["unknown_buckets"], [])
+            self.assertTrue(report["invariant"]["fail_closed"])
+            self.assertNotIn("TOP-SECRET-DO-NOT-EMIT", proc.stdout)
+            self.assertEqual(before, after)
+
+    def test_all_rows_in_one_bucket_invariant_holds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [("pending", 0)] * 7
+            db = self._make_db(tmp, rows, secret="TOP-SECRET-DO-NOT-EMIT")
+            proc = _run(db)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["total"], len(rows))
+            buckets = report["attempt_buckets"]
+            self.assertEqual(buckets["pending"], len(rows))
+            for name, count in buckets.items():
+                if name != "pending":
+                    self.assertEqual(count, 0, name)
+            self.assertTrue(report["invariant"]["buckets_sum_equals_total"])
+            self.assertEqual(report["invariant"]["unknown_buckets"], [])
+            self.assertTrue(report["invariant"]["fail_closed"])
+            self.assertNotIn("TOP-SECRET-DO-NOT-EMIT", proc.stdout)
+
+    def test_unknown_status_row_is_invalid_invariant_holds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [("never-seen-status", 3)]
+            db = self._make_db(tmp, rows, secret="TOP-SECRET-DO-NOT-EMIT")
+            proc = _run(db)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["total"], len(rows))
+            buckets = report["attempt_buckets"]
+            self.assertEqual(buckets["invalid"], 1)
+            for name, count in buckets.items():
+                if name != "invalid":
+                    self.assertEqual(count, 0, name)
+            self.assertTrue(report["invariant"]["buckets_sum_equals_total"])
+            self.assertEqual(report["invariant"]["unknown_buckets"], [])
+            self.assertTrue(report["invariant"]["fail_closed"])
+            self.assertNotIn("TOP-SECRET-DO-NOT-EMIT", proc.stdout)
+            self.assertNotIn("never-seen-status", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
