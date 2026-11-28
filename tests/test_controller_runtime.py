@@ -217,7 +217,8 @@ def test_durable_controller_loop_contains_run_tick_failure_and_retries(monkeypat
     )
     monkeypatch.setattr(runtime_module, "logger", FakeLogger())
 
-    work = lambda: {}
+    def work():
+        return {}
     runtime_module.start_durable_controller_loop(
         FakeController(), work, interval_seconds=10
     )
