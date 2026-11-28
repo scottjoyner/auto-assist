@@ -9,14 +9,17 @@ changes no gate.
 
 | Repo | Branch | HEAD | Status |
 |---|---|---|---|
-| `~/git/auto-ingest` | `integration/round7-auto-ingest-20261126` | `bd0f5b25` | clean; past head `f24b2646` |
-| `~/assistx-fleet-evidence` | `feature/fleet-hardware-inspection-receipts-20261010` | `9bc6e63` | clean; security(traces) receipts commits |
-| `~/git/trace-dashboard-ui` | `agent/opp-status-chip-a11y-20261128` | `49f9637` | clean; built on `f8b371f` |
-| `/media/scott/SSD_4TB/knowledge` | `main` | `8f0c8c4b7` | clean; regenerated mappings committed |
+| `~/git/auto-ingest` | `integration/round7-auto-ingest-20261126` | `05f9f213` | clean; pushed (past heads `bd0f5b25`, `2085c5ad`) |
+| `~/assistx-fleet-evidence` | `feature/fleet-hardware-inspection-receipts-20261010` | `eb0a0f9` | clean; pushed (past head `89de64f`) |
+| `~/git/trace-dashboard-ui` | `master` | `a6a1041` | clean; no git remote, cannot be pushed |
+| `/media/scott/SSD_4TB/knowledge` | `main` | `cf94fdff1` | clean; pushed (past head `caaaa6e4c`) |
+| `~/git/trace-viewer` | `main` | `965640b` | clean; pushed to `github/main` |
+
+Table refreshed 2026-11-28T14:06Z from exact-path `git -C <repo>` queries.
 
 ## CI / test evidence
 
-- **NO_DATA** for hosted exact-head CI of `bd0f5b25`, `9bc6e63`, and `49f9637`.
+- **NO_DATA** for hosted exact-head CI of `05f9f213`, `eb0a0f9`, `a6a1041`, `cf94fdff1` and `965640b`.
   No local result artifact; no run was attempted under the resource HOLD.
 - Workflow exists: `.github/workflows/ci.yml` in auto-ingest (ruff, two pytest
   suites, `moviepy==1.0.3` venv). BOM regression tests present in
