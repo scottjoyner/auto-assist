@@ -5770,7 +5770,7 @@ def llm_stream(body: LLMStreamIn, user: str = Depends(auth)):
     Supports both Ollama and OpenAI-compatible (LM Studio) backends
     based on the LLM_BACKEND env var.
     """
-    from .llm_client import stream_chat, LLM_MODEL as _default_model
+    from .llm import get_llm_client, LLM_MODEL as _default_model
 
     model = body.model or _default_model
     if not model:
@@ -5790,7 +5790,7 @@ def llm_stream(body: LLMStreamIn, user: str = Depends(auth)):
 
     def gen():
         yield _sse("model", {"model": model})
-        for ev in stream_chat(msgs, model=model, options=body.options):
+        for ev in get_llm_client().stream_chat(msgs, model=model, options=body.options):
             ev_type = ev.get("event", "")
             ev_data = ev.get("data", "")
             yield _sse(ev_type, ev_data)
