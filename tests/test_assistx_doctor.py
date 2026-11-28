@@ -56,7 +56,8 @@ class EnvDerivedPathsTest(unittest.TestCase):
 
     def test_cli_project_overrides_env_name(self):
         doctor = _load_doctor()
-        with mock.patch.dict(os.environ, {doctor.COMPOSE_DIR_ENV: "/opt/hermetic/root"}, clear=True):
+        with mock.patch.dict(os.environ, {doctor.COMPOSE_DIR_ENV: "/opt/hermetic/root"}, clear=True), \
+             mock.patch.object(doctor.Path, "is_file", return_value=False):
             name, root, files = doctor.compose_sources("cli-project")
         self.assertEqual(name, "cli-project")
         self.assertTrue(all(str(f).startswith(str(root)) for f in files))
@@ -70,9 +71,10 @@ class EnvDerivedPathsTest(unittest.TestCase):
             _name, root, files = doctor.compose_sources()
         self.assertEqual(root, expected_root)
         self.assertEqual(files, [expected_root / "docker-compose.yml"])
-        for p in files:
-            self.assertNotIn("auto-assist", str(p))
-            self.assertNotIn("auto-assign", str(p))
+        # Deliberately do NOT assert on checkout directory names: the canonical
+        # checkout is /home/scott/git/auto-assist, so a name-based ban would
+        # fail there and pass only in a scratch worktree. The equality above
+        # is the real repo-relative guarantee.
 
 
 class SrcDirEnvTest(unittest.TestCase):
@@ -204,15 +206,20 @@ class HermeticityTest(unittest.TestCase):
              mock.patch.object(doctor.subprocess, "run", side_effect=_tripwire), \
              mock.patch.object(doctor.urllib.request, "urlopen", side_effect=_tripwire), \
              mock.patch.object(doctor.Path, "home", side_effect=_tripwire), \
-             mock.patch.object(doctor.Path, "is_file", return_value=False), \
+             mock.patch.object(doctor.Path, "is_file", return_value=True), \
              mock.patch.object(doctor.Path, "write_text", side_effect=_tripwire), \
              mock.patch.object(doctor.Path, "write_bytes", side_effect=_tripwire), \
              mock.patch.object(doctor.Path, "mkdir", side_effect=_tripwire):
-            out = doctor.compose_findings(runner=mock.Mock())
+            runner = mock.Mock()
+            out = doctor.compose_findings(runner=runner)
 
-        self.assertEqual([f["status"] for f in out], ["fail"])
-        self.assertNotIn("bin", out[0]["check"])
-        self.assertNotIn("/home/", out[0]["detail"])
+        # With files present the render path actually runs: the injected
+        # runner is reached, so the tripwires had a real chance to fire and
+        # the "no live IO" assertions below are not vacuous.
+        runner.assert_called_once()
+        self.assertEqual([f["status"] for f in out], ["healthy", "healthy"])
+        self.assertTrue(all("bin" not in f["check"] for f in out))
+        self.assertTrue(all("/home/" not in f["detail"] for f in out))
 
 
 if __name__ == "__main__":
