@@ -10,11 +10,34 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .outbox_client import OutboxClient
 
 logger = logging.getLogger(__name__)
+
+
+def _contract_correlation_id(correlation_id: str | None) -> str:
+    """Return a correlation id the canonical EventEnvelope accepts.
+
+    The canonical ``EventEnvelope`` requires ``correlation_id`` to parse as a
+    UUID (see ``assistx.contracts.event_envelope``). A blank or malformed value
+    forwarded to the sink would be rejected at the boundary (422), after which
+    the outbox can only retry it into the dead-letter state. Treat a blank or
+    malformed caller value like a missing one and mint a fresh UUID instead.
+    """
+    candidate = str(correlation_id or "").strip()
+    if candidate:
+        try:
+            UUID(candidate)
+        except (ValueError, AttributeError, TypeError):
+            logger.warning(
+                "replacing malformed correlation_id %r with a fresh UUID", correlation_id
+            )
+        else:
+            return candidate
+    return str(uuid4())
+
 
 _outbox = OutboxClient(
     db_path=os.getenv("ASSISTX_OUTBOX_DB", os.path.expanduser("~/.assistx_outbox.db")),
@@ -26,17 +49,37 @@ _outbox = OutboxClient(
 )
 
 
+def _clean_id(value: object) -> str:
+    """Stringify an identifier and strip surrounding whitespace for emission."""
+    return str(value or "").strip()
+
+
 def _enqueue(event_type: str, payload: dict, correlation_id: str | None = None) -> bool:
-    cid = correlation_id or str(uuid4())
+    cid = _contract_correlation_id(correlation_id)
     event_id = f"evt_{uuid4().hex}"
-    node_id = str(payload.get("node_id") or os.getenv("ASSISTX_NODE_ID", "auto-ingest"))
+    # The notify_* guards validate identifiers with ``.strip()`` but previously
+    # emitted the raw padded values. Normalize each identifier once so the
+    # envelope's node_id, every link target_id, and the payload all carry the
+    # same value the guard actually accepted.
+    raw_node_id = _clean_id(payload.get("node_id"))
+    node_id = raw_node_id or _clean_id(os.getenv("ASSISTX_NODE_ID", "auto-ingest"))
+    evidence_ref = _clean_id(payload.get("evidence_ref"))
+    context_packet_id = _clean_id(payload.get("context_packet_id"))
+    emitted_payload = dict(payload)
+    for key, clean in (
+        ("node_id", node_id),
+        ("evidence_ref", evidence_ref),
+        ("context_packet_id", context_packet_id),
+    ):
+        if key in emitted_payload:
+            emitted_payload[key] = clean
     links = []
-    if payload.get("node_id"):
-        links.append({"rel": "FOR_NODE", "target_type": "Node", "target_id": str(payload["node_id"])})
-    if payload.get("evidence_ref"):
-        links.append({"rel": "REFERENCES", "target_type": "Evidence", "target_id": str(payload["evidence_ref"])})
-    if payload.get("context_packet_id"):
-        links.append({"rel": "REFERENCES", "target_type": "ContextPacket", "target_id": str(payload["context_packet_id"])})
+    if raw_node_id:
+        links.append({"rel": "FOR_NODE", "target_type": "Node", "target_id": raw_node_id})
+    if evidence_ref:
+        links.append({"rel": "REFERENCES", "target_type": "Evidence", "target_id": evidence_ref})
+    if context_packet_id:
+        links.append({"rel": "REFERENCES", "target_type": "ContextPacket", "target_id": context_packet_id})
     body = {
         "event_id": event_id,
         "event_type": event_type,
@@ -45,9 +88,13 @@ def _enqueue(event_type: str, payload: dict, correlation_id: str | None = None) 
         "node_id": node_id,
         "occurred_at": datetime.now(timezone.utc).isoformat(),
         "idempotency_key": f"{event_type}:{cid}",
-        "schema_version": "2026-08.v1",
+        # The sink persists via record_event() -> validate_event_envelope(),
+        # which rejects any schema_version outside SUPPORTED_SCHEMA_VERSIONS
+        # with HTTP 400. Emit the supported canonical version so these events
+        # are accepted instead of retrying into the outbox dead-letter state.
+        "schema_version": "2026-06-08.v1",
         "subject": {"kind": "event", "id": event_id},
-        "payload": payload,
+        "payload": emitted_payload,
         "artifact_refs": [],
         "metadata": {},
         "privacy": {"pii": False, "privacy_class": "internal", "retention_class": "keep"},
@@ -70,6 +117,12 @@ def notify_evidence_linked(
     correlation_id: str | None = None,
 ) -> bool:
     """Emit ``ingest.evidence.linked`` — auto-ingest linked evidence to a graph node."""
+    # Both endpoints are the event's only identity links. Without them _enqueue
+    # would build a body with an empty `links` list and a fabricated fallback
+    # node_id from the environment — a "linked" event that points at nothing.
+    if not str(node_id or "").strip() or not str(evidence_ref or "").strip():
+        logger.warning("refusing ingest.evidence.linked without a node_id and evidence_ref")
+        return False
     return _enqueue(
         "ingest.evidence.linked",
         {
@@ -87,6 +140,11 @@ def notify_context_available(
     correlation_id: str | None = None,
 ) -> bool:
     """Emit ``context.available`` — a new enrichment/context packet is ready for consumers."""
+    # The context packet is the event's only REFERENCES link. Emitting without
+    # it would leave consumers with no way to find the packet being announced.
+    if not str(context_packet_id or "").strip():
+        logger.warning("refusing context.available without a context_packet_id")
+        return False
     return _enqueue(
         "context.available",
         {
