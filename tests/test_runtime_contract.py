@@ -1,5 +1,8 @@
 from fastapi.testclient import TestClient
 
+import pytest
+
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 from assistx import runtime as runtime_mod
 from assistx.api import app
 

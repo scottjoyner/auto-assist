@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).parents[1]
@@ -10,13 +11,12 @@ CANONICAL = ROOT / "scripts" / "fleet-unification-report.sh"
 INSTALLED = Path.home() / ".hermes" / "scripts" / "fleet-unification-report.sh"
 
 
+@pytest.mark.skipif(
+    not INSTALLED.is_file(),
+    reason="managed-host invariant: the installed script only exists on the managed host",
+)
 def test_installed_transition_script_matches_managed_source() -> None:
     assert CANONICAL.is_file()
-    if not INSTALLED.is_file():
-        # The installed copy is a managed-host invariant, not a repository-runner
-        # prerequisite. GitHub-hosted CI has a fresh HOME by design.
-        assert os.getenv("GITHUB_ACTIONS", "").lower() == "true"
-        return
     assert hashlib.sha256(CANONICAL.read_bytes()).hexdigest() == hashlib.sha256(INSTALLED.read_bytes()).hexdigest()
 
 

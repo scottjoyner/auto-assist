@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 from assistx.api_router import app
 
 

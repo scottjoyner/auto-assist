@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import time
 
@@ -11,6 +12,13 @@ from assistx.executor_security import (
     ExecutorAuthMiddleware,
     ExecutorTokenCodec,
     ExecutorTokenError,
+)
+
+# The async middleware tests are skipped only when pytest-asyncio is missing;
+# the synchronous tests in this module always run.
+requires_async_plugin = pytest.mark.skipif(
+    importlib.util.find_spec("pytest_asyncio") is None,
+    reason="pytest-asyncio is required for the async middleware tests",
 )
 
 
@@ -103,6 +111,7 @@ async def _invoke(app, *, method: str, path: str, headers=None, body=b""):
     return sent
 
 
+@requires_async_plugin
 @pytest.mark.asyncio
 async def test_bootstrap_token_is_limited_to_poll_and_claim(monkeypatch):
     monkeypatch.setenv("ASSISTX_EXECUTOR_BOOTSTRAP_TOKEN", "bootstrap-secret")
@@ -129,6 +138,7 @@ async def test_bootstrap_token_is_limited_to_poll_and_claim(monkeypatch):
     assert denied[0]["status"] == 401
 
 
+@requires_async_plugin
 @pytest.mark.asyncio
 async def test_task_token_is_fenced_to_task_and_scope(monkeypatch):
     private, public_pem = _keys()

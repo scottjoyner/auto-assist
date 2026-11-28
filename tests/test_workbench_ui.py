@@ -3,6 +3,9 @@ import os
 
 from fastapi.testclient import TestClient
 
+import pytest
+
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 from assistx.api_router import app
 
 ROOT = Path(__file__).resolve().parents[1]

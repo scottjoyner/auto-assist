@@ -2,6 +2,8 @@ import os
 
 import pytest
 from fastapi.testclient import TestClient
+
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 # Import the fully-assembled app (``assistx.api_router:app`` is the deployed
 # entrypoint per the Dockerfile), which registers the router-integration,
 # overlay, and passive routers on top of the base ``assistx.api`` app.
