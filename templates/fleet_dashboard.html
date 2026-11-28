@@ -192,6 +192,26 @@
     </div>
     <div id="hardware-table" class="table-wrap mt-3">Loading…</div>
   </section>
+
+  <section class="card half" id="component-health">
+    <div class="section-header">
+      <div>
+        <h3>Component Health</h3>
+        <p class="kicker">Read-only health score per subsystem, derived from the same dashboard snapshot.</p>
+      </div>
+    </div>
+    <div id="component-health-list" class="stack-sm mt-3">Loading…</div>
+  </section>
+
+  <section class="card half" id="trend-analysis">
+    <div class="section-header">
+      <div>
+        <h3>Trend Analysis</h3>
+        <p class="kicker">Current fleet metrics with their observed direction and severity.</p>
+      </div>
+    </div>
+    <div id="trend-analysis-list" class="stack-sm mt-3">Loading…</div>
+  </section>
 </div>
 {% endblock %}
 
@@ -698,10 +718,39 @@
     wrap.innerHTML = html;
   }
 
+  function renderComponentHealth(data) {
+    const wrap = document.getElementById('component-health-list');
+    const components = data.component_health || [];
+    wrap.innerHTML = components.length
+      ? components.map((c) => `
+        <div class="summary-line component-health-item">
+          <span class="component-name">${esc(c.name)}</span>
+          <span class="badge component-status ${esc(c.status)}">${esc(c.status)}</span>
+          <span class="muted component-score">${esc(c.score)}/100</span>
+          ${(c.issues || []).length ? `<span class="muted">${esc(c.issues.join(', '))}</span>` : ''}
+        </div>`).join('')
+      : '<div class="empty">No component health data</div>';
+  }
+
+  function renderTrendAnalysis(data) {
+    const wrap = document.getElementById('trend-analysis-list');
+    const trends = data.trend_data || [];
+    wrap.innerHTML = trends.length
+      ? trends.map((t) => `
+        <div class="summary-line trend-item">
+          <span class="trend-metric">${esc(t.metric)}</span>
+          <span class="trend-value">${esc(t.current)}</span>
+          <span class="trend-change ${esc(t.severity)}">${esc(t.trend)}</span>
+        </div>`).join('')
+      : '<div class="empty">No trend data</div>';
+  }
+
   async function refresh() {
     const [data, controlRoom] = await Promise.all([loadDashboard(), loadControlRoom()]);
     renderServiceHealth(controlRoom);
     if (data) {
+      renderComponentHealth(data);
+      renderTrendAnalysis(data);
       renderSummary(data);
       renderNodes(data);
       renderModelMatrix(data);
