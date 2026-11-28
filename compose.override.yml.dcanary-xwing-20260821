@@ -1,0 +1,31 @@
+# compose.override.yml.dcanary-xwing-20260821
+# Canary override for xwing branch — uses placeholder values only.
+# NEO4J_URI must be set via environment or .env; no hardcoded default.
+services:
+  api:
+    environment:
+      - NEO4J_URI=${NEO4J_URI:-bolt://host.docker.internal:7688}
+      - NEO4J_DATABASE=assistx
+      - ASSISTX_EXECUTOR_CLAIM_STATUS_TOKEN=${ASSISTX_EXECUTOR_CLAIM_STATUS_TOKEN}
+      - ASSISTX_INTERNAL_SERVICE_TOKEN=${AUTO_ROUTER_INTERNAL_SERVICE_TOKEN}
+      - ASSISTX_EXECUTOR_MAX_OUTPUT_TOKENS=${ASSISTX_EXECUTOR_MAX_OUTPUT_TOKENS}
+      - ASSISTX_EXECUTOR_DEFAULT_MODEL_ALIASES=${ASSISTX_EXECUTOR_DEFAULT_MODEL_ALIASES}
+      - LLM_BACKEND=openai
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-http://host.docker.internal:1234/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-not-needed}
+      - LLM_MODEL=${LLM_MODEL:-llama3.1:8b}
+      - ASSISTX_PASS-placeholder=${BASIC_AUTH_PASS}
+
+  worker:
+    environment:
+      - LLM_BACKEND=openai
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-http://host.docker.internal:1234/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-not-needed}
+      - LLM_MODEL=${LLM_MODEL:-llama3.1:8b}
+      - NEO4J_URI=${NEO4J_URI:-bolt://host.docker.internal:7688}
+      - NEO4J_DATABASE=assistx
+      - ASSISTX_EXECUTOR_CLAIM_STATUS_TOKEN=${ASSISTX_EXECUTOR_CLAIM_STATUS_TOKEN}
+      - ASSISTX_INTERNAL_SERVICE_TOKEN=${AUTO_ROUTER_INTERNAL_SERVICE_TOKEN}
+      - ASSISTX_EXECUTOR_MAX_OUTPUT_TOKENS=${ASSISTX_EXECUTOR_MAX_OUTPUT_TOKENS}
+      - ASSISTX_EXECUTOR_DEFAULT_MODEL_ALIASES=${ASSISTX_EXECUTOR_DEFAULT_MODEL_ALIASES}
+      - ASSISTX_PASS-placeholder=${BASIC_AUTH_PASS}
