@@ -17,6 +17,11 @@ def _opencode_db_uri() -> str:
 
 def discover_live_sessions(query_only: bool = True) -> list[dict[str, Any]]:
     db_uri = _opencode_db_uri()
+    db_path = pathlib.Path(db_uri.removeprefix("file:").split("?", 1)[0])
+    # Clean CI/container hosts have no OpenCode database. Discovery is advisory
+    # and read-only, so an absent database simply means no live sessions.
+    if not db_path.exists():
+        return []
     conn = sqlite3.connect(db_uri, uri=True, check_same_thread=False)
     try:
         conn.execute("PRAGMA query_only = ON")

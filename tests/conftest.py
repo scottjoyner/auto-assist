@@ -11,8 +11,11 @@ os.environ["ASSISTX_DEPENDENCY_MODE"] = "compat"
 # came to fail on a clean checkout.
 _TEST_AUTH_USER = "neo4j"
 _TEST_AUTH_PASS = "redacted-rotate-credentials"
-os.environ.setdefault("BASIC_AUTH_USER", _TEST_AUTH_USER)
-os.environ.setdefault("BASIC_AUTH_PASS", _TEST_AUTH_PASS)
+# Pin unconditionally: CI exports a different BASIC_AUTH_PASS, and a setdefault
+# here left the suite using that value while individual tests authenticate with
+# _TEST_AUTH_PASS (e.g. test_workbench_ui), yielding spurious 401s.
+os.environ["BASIC_AUTH_USER"] = _TEST_AUTH_USER
+os.environ["BASIC_AUTH_PASS"] = _TEST_AUTH_PASS
 
 # Ensure the ``src`` layout is importable from subprocesses spawned by the code
 # under test. Most subprocesses import AssistX modules; the analysis sandbox
