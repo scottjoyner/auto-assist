@@ -43,6 +43,20 @@ def assert_graph_preview_read_only(payload: dict[str, Any]) -> None:
         raise ValueError(f"graph preview exposes write surface: {', '.join(exposed)}")
 
 
+def load_graph_preview_artifact(path: str | Path) -> dict[str, Any]:
+    """Load a graph artifact from disk, re-checking the read-only boundary.
+
+    ``extract_code`` guards artifacts at emit time, but a preview/metadata file
+    may be replaced on disk after emission or produced by another tool. Any
+    consumer handing the artifact to the graph/MCP surface must load it through
+    this function so a tampered payload cannot cross as a canonical or writable
+    graph.
+    """
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert_graph_preview_read_only(payload)
+    return payload
+
+
 @dataclass(frozen=True)
 class GraphifyBinary:
     path: str

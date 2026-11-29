@@ -8,6 +8,7 @@ import pytest
 from assistx.graphify_adapter import (
     GraphifyAdapter,
     assert_graph_preview_read_only,
+    load_graph_preview_artifact,
     normalize_graphify_graph,
 )
 
@@ -176,3 +177,49 @@ def test_read_only_guard_rejects_write_surface(tampered):
 def test_read_only_guard_rejects_non_object():
     with pytest.raises(ValueError, match="must be an object"):
         assert_graph_preview_read_only(["preview-only", False])
+
+
+def _emitted_metadata(tmp_path: Path) -> Path:
+    binary = _fake_graphify(tmp_path)
+    repo = _git_repo(tmp_path)
+    preview = GraphifyAdapter(str(binary)).extract_code(
+        str(repo), artifact_dir=str(tmp_path / "artifacts")
+    )
+    return Path(preview.metadata_path)
+
+
+@pytest.mark.parametrize("artifact", ["preview_path", "metadata_path"])
+def test_legitimate_artifact_loads_through_read_only_boundary(tmp_path, artifact):
+    """The on-disk load path must accept genuine emitted artifacts."""
+    binary = _fake_graphify(tmp_path)
+    repo = _git_repo(tmp_path)
+    preview = GraphifyAdapter(str(binary)).extract_code(
+        str(repo), artifact_dir=str(tmp_path / "artifacts")
+    )
+    payload = load_graph_preview_artifact(getattr(preview, artifact))
+    assert payload["authority"] == "preview-only"
+    assert payload["neo4j_write_allowed"] is False
+
+
+@pytest.mark.parametrize("tampered", [
+    {"authority": "canonical"},
+    {"neo4j_write_allowed": True},
+    {"neo4j_push": True},
+    {"graph_write_allowed": True},
+])
+def test_tampered_metadata_is_rejected_on_load(tmp_path, tampered):
+    """Emit a valid artifact, tamper it on disk, and fail closed when loaded."""
+    metadata_path = _emitted_metadata(tmp_path)
+    payload = json.loads(metadata_path.read_text())
+    payload.update(tampered)
+    metadata_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_graph_preview_artifact(metadata_path)
+
+
+def test_non_object_metadata_is_rejected_on_load(tmp_path):
+    metadata_path = _emitted_metadata(tmp_path)
+    metadata_path.write_text('["preview-only", false]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="must be an object"):
+        load_graph_preview_artifact(metadata_path)
