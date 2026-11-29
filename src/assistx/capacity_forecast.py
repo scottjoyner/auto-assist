@@ -1,8 +1,45 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from typing import Any, Iterable
+
+
+def _finite_int(value: Any) -> int | None:
+    """Only finite, integral, non-boolean numbers are usable integer counts.
+
+    ``bool`` is an ``int`` subclass, and coercing a fractional or non-finite
+    float with ``int()`` either silently rewrites malformed telemetry (``0.5``
+    becomes ``0``) or raises ``OverflowError``/``ValueError``. Unusable values
+    return ``None`` so the caller can fall back instead of crashing the
+    capacity summary or admitting bogus evidence.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value.is_integer() else None
+    return None
+
+
+def _finite_rate(value: Any) -> float | None:
+    """Parse a positive, finite tokens-per-second reading, or reject it."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        rate = float(value)
+    elif isinstance(value, str):
+        try:
+            rate = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(rate) or rate <= 0:
+        return None
+    return rate
 
 
 def task_family(task: dict[str, Any]) -> str:
@@ -42,17 +79,30 @@ def build_capacity_forecast(
     running = [task for task in task_rows if task.get("status") in {"CLAIMED", "RUNNING"}]
     ready_by_family = Counter(task_family(task) for task in ready)
     ready_by_class = Counter(queue_class(task) for task in ready)
+
+    def _node_capacity(node: dict[str, Any]) -> int:
+        for field in ("max_concurrent", "weight"):
+            raw = node.get(field)
+            if not raw:  # keep the original "first truthy field wins" behaviour
+                continue
+            count = _finite_int(raw)
+            if count is not None:
+                return max(1, count)
+        return 1
+
     online_capacity = sum(
-        max(1, int(node.get("max_concurrent") or node.get("weight") or 1))
+        _node_capacity(node)
         for node in node_rows if node.get("online") or node.get("service_ok")
     )
-    tps_values = [
-        float(row["tokens_per_second"])
-        for row in value_matrix.get("entries") or []
-        if row.get("loaded") and row.get("online") and row.get("tokens_per_second")
-    ]
+    tps_values = []
+    for row in value_matrix.get("entries") or []:
+        if not row.get("loaded") or not row.get("online"):
+            continue
+        rate = _finite_rate(row.get("tokens_per_second"))
+        if rate is not None:
+            tps_values.append(rate)
     aggregate_tps = sum(tps_values)
-    tasks_per_hour = aggregate_tps * 3600.0 / max(target_tokens, 1)
+    tasks_per_hour = aggregate_tps * 3600.0 / max(1, _finite_int(target_tokens) or 1)
     queue_hours = len(ready) / tasks_per_hour if tasks_per_hour > 0 else None
     available_slots = max(0, online_capacity - len(running))
 
@@ -61,7 +111,7 @@ def build_capacity_forecast(
     if urgent_waiting > available_slots:
         candidates = sorted(
             (task for task in running if queue_class(task) == "batch"),
-            key=lambda task: int(task.get("created_at_ts") or 0),
+            key=lambda task: (_finite_int(task.get("created_at_ts")) or 0),
             reverse=True,
         )
         for task in candidates[: urgent_waiting - available_slots]:
