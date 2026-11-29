@@ -203,6 +203,13 @@ def test_discover_live_sessions_readonly_query_only(tmp_path, monkeypatch):
         conn.close()
 
 
+def test_discover_live_sessions_absent_db_returns_empty(tmp_path, monkeypatch):
+    # Clean CI/container hosts have no OpenCode database. Discovery is advisory
+    # and read-only; an absent database means no live sessions, not an error.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert supervisor.discover_live_sessions(query_only=True) == []
+
+
 def test_projection_with_trace_exporter_integration(tmp_path, monkeypatch):
     from free_subagent_supervisor import emit_projection
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -219,6 +226,9 @@ def test_projection_with_trace_exporter_integration(tmp_path, monkeypatch):
     assert proj["trace_records_status"] == "source_unavailable"
     assert proj["trace_records_sample"] == []
     assert proj["trace_provider_summary"] == {}
+    assert proj["trace_route_kind_summary"] == {}
+    assert proj["trace_model_attribution_summary"] == {}
+    assert proj["trace_unresolved_router_aliases"] == []
     assert "trace_exporter_error" not in proj
 
 
