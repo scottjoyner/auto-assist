@@ -119,6 +119,10 @@ The MCP source check can be pointed at another reviewed copy with `R22_SG_COORD_
 that cross-check if the file is absent. This is a specification-contract test, not a capacity
 measurement and not a claim that the bridge is deployed.
 
+`tests/test_sensorgraph_bridge_replay_w10.py` extends this with an executable, offline replay
+against the reviewed claim-protocol `OutboxClient` loaded from committed history (r23,
+`73ab5a57`); see §9.
+
 ## 7. Provenance
 
 - `docs/multi-agent-coordination-semantics-r21.md` — outbox claim semantics, quarantine, 90 s
@@ -141,3 +145,23 @@ facts in §1–§3: `sg_status`, `sg_watermark`, `sg_read_slice`, `sg_query`, `s
 data for correlation only — never as authority to claim, release or mutate the AssistX outbox.
 The outbox `claim_owner` token remains the sole release fence; the MCP session label and any
 x1-370 hardware identity are correlation metadata, not principals.
+
+## 9. Offline bridge replay contract (enhancement, w10)
+
+`tests/test_sensorgraph_bridge_replay_w10.py` makes the §2/§8 boundary executable and
+verifiable without a deployed bridge. It reads the reviewed claim-protocol source from pinned
+committed history (r23, `73ab5a57`; overridable with `ASSISTX_CLAIM_SRC`) into an isolated
+module, constructs a real `OutboxClient` on a tmp-path SQLite file with no destination, and
+asserts:
+
+- a stale `sess-<32 hex>` claim is recovered with a **fresh** `claim_owner` token, so an MCP
+  session label is correlation only and never the fence (§2 step 3, §8);
+- a release presenting any wrong token — including the session label, a zero token, an empty
+  token or a one-character mutation — is fenced out (`False`) and leaves the row `claimed`,
+  while only the exact token releases and clears the fence (§3, §8);
+- a `quarantine:`-labelled row stays a hold (never claimable) even after its nominal lease has
+  expired, while an unheld pending row is claimable (§1);
+- the whole replay opens no socket and no DB outside `tmp_path` (offline, no production change).
+
+This is a contract/replay check on reviewed code, not a capacity measurement, not evidence of a
+deployed bridge, and not a claim that live x1-370 authority was exercised.
