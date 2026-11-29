@@ -4,6 +4,37 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+MCP_ENDPOINT_PROBE = "mcp_endpoint"
+
+
+def probe_mcp_endpoint(
+    endpoint: str | None,
+    *,
+    http_probe: Callable[[str], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed health verdict for a configured MCP endpoint.
+
+    Generic by design: the caller supplies the configured endpoint URL and an
+    injected ``http_probe``. This module never starts, registers, discovers or
+    otherwise enables an MCP server, and makes no network call of its own. A
+    missing endpoint, missing adapter, failed probe or raised error always
+    yields ``status="fail"``; only an explicit successful probe can yield
+    ``"healthy"``.
+    """
+    target = "" if endpoint is None else str(endpoint).strip()
+    base: dict[str, Any] = {"probe": MCP_ENDPOINT_PROBE, "endpoint": endpoint}
+    if not target:
+        return {**base, "status": "fail", "ok": False, "reason": "mcp_endpoint_not_configured"}
+    if http_probe is None:
+        return {**base, "status": "fail", "ok": False, "reason": "mcp_endpoint_probe_unavailable"}
+    try:
+        ok, detail = http_probe(target)
+        ok = bool(ok)
+    except Exception as exc:
+        ok, detail = False, f"mcp_endpoint_probe_error: {exc}"
+    reason = "" if ok else (str(detail).strip() or "mcp_endpoint_unreachable")
+    return {**base, "status": "healthy" if ok else "fail", "ok": ok, "reason": reason}
+
 
 def execute_diagnostic_probes(
     diagnosis: dict[str, Any],
@@ -11,6 +42,8 @@ def execute_diagnostic_probes(
     *,
     service_probe: Callable[[dict[str, Any]], dict[str, Any]],
     canary_probe: Callable[[dict[str, Any], str | None], dict[str, Any]] | None = None,
+    mcp_endpoint: str | None = None,
+    mcp_probe: Callable[[str], tuple[bool, str]] | None = None,
     deadline_seconds: float = 20.0,
 ) -> dict[str, Any]:
     """Execute only the diagnosis-declared probe allowlist within a deadline."""
@@ -84,13 +117,19 @@ def execute_diagnostic_probes(
             }
         elif probe == "canary_inference" and canary_probe:
             result = canary_probe(node, diagnosis.get("model_id"))
+        elif probe == MCP_ENDPOINT_PROBE:
+            result = probe_mcp_endpoint(mcp_endpoint, http_probe=mcp_probe)
         else:
             result = {"ok": False, "reason": "probe_adapter_unavailable"}
         results.append({"probe": probe, **result})
 
     # A skipped adapter or a deadline skip never executed a probe; neither may
     # inflate evidence coverage or turn the verdict into "measured".
-    incomplete = {"probe_adapter_unavailable", "diagnostic_deadline_exceeded"}
+    incomplete = {
+        "probe_adapter_unavailable",
+        "diagnostic_deadline_exceeded",
+        "mcp_endpoint_probe_unavailable",
+    }
     completed = [row for row in results if row.get("reason") not in incomplete]
     successes = sum(1 for row in completed if row.get("ok"))
     evidence_coverage = len(completed) / max(len(results), 1)
