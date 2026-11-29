@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import tempfile
+from datetime import UTC, datetime, timedelta
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "scripts"))
 
@@ -12,6 +13,15 @@ import free_subagent_supervisor as supervisor
 
 FIXTURE_MODELS = pathlib.Path(__file__).parent / "fixtures" / "openrouter_models_sample.jsonl"
 FIXTURE_STATE = pathlib.Path(__file__).parent / "fixtures" / "subagent_state_sample.jsonl"
+
+
+def _stale_updated_at() -> str:
+    """Return a timestamp unambiguously older than any stale-age threshold.
+
+    Using today's midnight makes the test flaky during the first minutes of the
+    UTC day, when midnight is still younger than ``max_age_minutes``.
+    """
+    return (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def test_enumerate_free_models_from_fixture():
@@ -915,13 +925,10 @@ def test_terminate_subagent_already_gone():
 
 
 def test_cleanup_stale_identifies_old_records():
-    from datetime import UTC, datetime
-
     with tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False) as tf:
         path = pathlib.Path(tf.name)
     try:
-        old_ts = datetime.now(UTC).replace(hour=0, minute=0, second=0).strftime("%Y-%m-%dT00:00:00Z")
-        rec = {
+        stale_rec = {
             "title": "stale-test",
             "objective": "o",
             "model": "openrouter/anthropic/claude-3.5-sonnet",
@@ -929,13 +936,23 @@ def test_cleanup_stale_identifies_old_records():
             "pid": 4242,
             "session": "stale-sess",
             "status": "active",
-            "updated_at": old_ts,
+            "updated_at": _stale_updated_at(),
         }
-        path.write_text(json.dumps(rec, sort_keys=True) + "\n")
+        fresh_rec = dict(
+            stale_rec,
+            title="fresh-test",
+            worktree="/tmp/wt-fresh",
+            pid=4243,
+            session="fresh-sess",
+            updated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        path.write_text(
+            json.dumps(stale_rec, sort_keys=True) + "\n"
+            + json.dumps(fresh_rec, sort_keys=True) + "\n"
+        )
         recs = supervisor.inspect_subagents(path)
         targets = supervisor.cleanup_stale(recs, max_age_minutes=10)
-        assert len(targets) == 1
-        assert targets[0]["pid"] == 4242
+        assert [target["pid"] for target in targets] == [4242]
         assert targets[0]["reason"] == "stale"
     finally:
         path.unlink(missing_ok=True)
@@ -996,16 +1013,13 @@ def test_admit_subagent_registers_record():
 
 
 def test_supervise_hold_terminates_stale_dry_run():
-    from datetime import UTC, datetime
-
     with tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False) as tf:
         path = pathlib.Path(tf.name)
     try:
-        old_ts = datetime.now(UTC).replace(hour=0, minute=0, second=0).strftime("%Y-%m-%dT00:00:00Z")
         rec = {
             "title": "stale-supervise", "objective": "o", "model": "openrouter/anthropic/claude-3.5-sonnet",
             "worktree": "/tmp/wt-supervise", "pid": 5555, "session": "supervise-stale",
-            "status": "active", "updated_at": old_ts,
+            "status": "active", "updated_at": _stale_updated_at(),
         }
         path.write_text(json.dumps(rec, sort_keys=True) + "\n")
         proj = supervisor.emit_projection(
