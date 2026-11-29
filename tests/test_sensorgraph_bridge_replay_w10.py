@@ -13,13 +13,16 @@ It pins the doc's authority boundary with executable assertions:
 * a release presenting any wrong token (including the session label) is
   fenced out, and only the exact ``claim_owner`` token can release (§3, §8);
 * an at-least-once replay of an ``event_id`` is dropped by ``enqueue()``, so a
-  repeated x1-370 observation never mints a second claimable row (§2 step 5).
+  repeated x1-370 observation never mints a second claimable row (§2 step 5);
+* dedup is keyed on ``event_id`` alone -- two genuinely distinct observations
+  with otherwise identical payloads both stay claimable (§2 step 5).
 
 Set ``ASSISTX_CLAIM_SRC`` to point at another reviewed copy of the claim
 source; otherwise the pinned historical object is read via ``git show``. The
 source check skips cleanly when neither is available.
 """
 
+import json
 import os
 import sqlite3
 import subprocess
@@ -295,6 +298,48 @@ def test_replayed_event_id_is_dropped_without_a_second_claimable_row(client):
     entry = client._claim_next()
     assert entry is not None
     assert entry.outbox_id == first.outbox_id
+    assert client._claim_next() is None
+
+
+def test_distinct_event_ids_with_identical_payload_are_not_deduped(client):
+    """Dedup is keyed on ``event_id``, never on the observation payload.
+
+    §2 step 5 requires the destination to be at-least-once and idempotent *by
+    event_id*. The complement of the replay guard matters just as much: two
+    genuinely distinct x1-370 observations that happen to carry the same body
+    (same ``source``/``seq``) must both be enqueued. A payload-hash dedup would
+    silently drop the second event and leave a real observation unclaimable.
+    The reviewed ``enqueue()`` dedups only on ``event_id`` under BEGIN IMMEDIATE,
+    so each distinct id keeps its own authority row.
+    """
+    first = client.enqueue({"event_id": "evt-distinct-A", "source": "x1-370", "seq": 7})
+    second = client.enqueue({"event_id": "evt-distinct-B", "source": "x1-370", "seq": 7})
+
+    # The observation bodies are byte-for-byte identical once the correlation
+    # id is removed -- only ``event_id`` differs between the two enqueues.
+    payload_a = json.loads(first.payload_json)
+    payload_b = json.loads(second.payload_json)
+    assert payload_a != payload_b  # they differ in event_id
+    payload_a.pop("event_id")
+    payload_b.pop("event_id")
+    assert payload_a == payload_b  # otherwise identical observations
+
+    # Two distinct event_ids => two distinct rows, neither collapsed.
+    assert second.outbox_id != first.outbox_id
+    assert first.event_id == "evt-distinct-A"
+    assert second.event_id == "evt-distinct-B"
+    with sqlite3.connect(client.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, event_id, status, claim_owner FROM outbox "
+            "WHERE event_id IN ('evt-distinct-A', 'evt-distinct-B')"
+        ).fetchall()
+    assert len(rows) == 2
+    assert {r[1] for r in rows} == {"evt-distinct-A", "evt-distinct-B"}
+    assert all(r[2] == "pending" and r[3] is None for r in rows)
+
+    # Both authority records remain claimable; there is no phantom third row.
+    claimed_ids = {client._claim_next().outbox_id for _ in range(2)}
+    assert claimed_ids == {first.outbox_id, second.outbox_id}
     assert client._claim_next() is None
 
 
