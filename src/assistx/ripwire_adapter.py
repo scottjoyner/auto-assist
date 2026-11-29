@@ -39,6 +39,7 @@ class RipwireEvidence:
     binary: RipwireBinary
     status: str
     payload: Any | None
+    reason: str | None = None
 
 
 class RipwireAdapter:
@@ -136,10 +137,24 @@ class RipwireAdapter:
         metadata_path = prefix.with_suffix(".json")
         stdout_path.write_bytes(stdout)
         stderr_path.write_bytes(stderr)
-        try:
-            payload: Any | None = json.loads(stdout.decode("utf-8")) if stdout else None
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            payload = None
+        # A successful exit code is not sufficient: unusable stdout must never
+        # be advertised as a successful (or findings-bearing) result.
+        payload: Any | None = None
+        reason: str | None = None
+        if not stdout:
+            reason = "empty stdout"
+        else:
+            try:
+                decoded = json.loads(stdout.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                reason = f"stdout is not valid UTF-8 JSON: {exc}"
+            else:
+                if isinstance(decoded, dict):
+                    payload = decoded
+                else:
+                    reason = "stdout JSON is not an object"
+        if reason and status in {"ok", "findings"}:
+            status = "error"
         record = RipwireEvidence(
             operation=operation, repository=str(repo), command=tuple(command),
             exit_code=exit_code, duration_ms=duration_ms,
@@ -147,7 +162,7 @@ class RipwireAdapter:
             stderr_sha256=hashlib.sha256(stderr).hexdigest(),
             stdout_path=str(stdout_path), stderr_path=str(stderr_path),
             metadata_path=str(metadata_path), binary=binary,
-            status=status, payload=payload,
+            status=status, payload=payload, reason=reason,
         )
         metadata_path.write_text(
             json.dumps(asdict(record), indent=2, sort_keys=True, default=str) + "\n",
