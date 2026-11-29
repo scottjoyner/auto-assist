@@ -110,8 +110,9 @@ def test_agents_llm_routes_through_facade(recording_client):
     messages = [{"role": "user", "content": "hi"}]
     assert agents_llm.chat(messages, model="agent-model", json_mode=True) == "stub-chat"
     assert agents_llm.tool_json(messages) == {"ok": True}
+    assert agents_llm.tool_json(messages, model="agent-model") == {"ok": True}
     assert recording_client.chat_calls == [(messages, "agent-model", True)]
-    assert recording_client.tool_json_calls == [(messages, None)]
+    assert recording_client.tool_json_calls == [(messages, None), (messages, "agent-model")]
 
 
 def test_ollama_llm_routes_through_facade(recording_client, monkeypatch):
