@@ -4,6 +4,36 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
+_DEFAULT_MAX_COMPLETION_TOKENS = 700
+_MAX_COMPLETION_TOKENS_CEILING = 32768
+
+
+def _safe_max_completion_tokens(value: Any) -> int:
+    """Return a usable token budget, failing closed to a conservative default.
+
+    ``int(value or 700)`` used to raise ValueError/TypeError on non-numeric
+    strings, containers, booleans, and non-finite floats. That took down event
+    and task-candidate metadata assembly on malformed input instead of producing
+    safe metadata. Only a clean positive integer (or its decimal-string form)
+    within the supported ceiling is trusted; everything else -- including
+    oversized budgets -- falls back to the small default rather than granting an
+    unbounded budget from unusable data.
+    """
+    if value is None or isinstance(value, bool):
+        return _DEFAULT_MAX_COMPLETION_TOKENS
+    if isinstance(value, int):
+        candidate = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text.isdigit():
+            return _DEFAULT_MAX_COMPLETION_TOKENS
+        candidate = int(text)
+    else:
+        return _DEFAULT_MAX_COMPLETION_TOKENS
+    if candidate < 1 or candidate > _MAX_COMPLETION_TOKENS_CEILING:
+        return _DEFAULT_MAX_COMPLETION_TOKENS
+    return candidate
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -100,7 +130,9 @@ def build_task_candidate_request_metadata(task: Mapping[str, Any]) -> dict[str, 
         "allow_cloud": _clean_bool(task.get("allow_cloud")),
         "sensitive": _clean_bool(task.get("sensitive")),
         "status": _clean_str(task.get("status"), "unknown"),
-        "max_completion_tokens": int(task.get("max_completion_tokens") or 700),
+        "max_completion_tokens": _safe_max_completion_tokens(
+            task.get("max_completion_tokens")
+        ),
     }
 
 
@@ -115,7 +147,9 @@ def build_task_candidate_task_metadata(task: Mapping[str, Any]) -> dict[str, Any
         "local_only": _clean_bool(task.get("local_only")),
         "allow_cloud": _clean_bool(task.get("allow_cloud")),
         "sensitive": _clean_bool(task.get("sensitive")),
-        "max_completion_tokens": int(task.get("max_completion_tokens") or 700),
+        "max_completion_tokens": _safe_max_completion_tokens(
+            task.get("max_completion_tokens")
+        ),
         "status": _clean_str(task.get("status"), "unknown"),
         "queue": _clean_str(task.get("queue"), "background"),
         "privacy": _clean_str(task.get("privacy"), "unknown"),
