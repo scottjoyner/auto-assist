@@ -16,6 +16,32 @@ from typing import Any
 
 _VERSION_RE = re.compile(r"\bgraphify\s+(?P<version>\d+\.\d+\.\d+)\b")
 
+# Read-only surface contract for the Graphify -> graph/MCP bridge. Every
+# projection produced by this adapter is a preview; it must never be mistaken
+# for the canonical repository graph or handed to a Neo4j writer.
+PREVIEW_AUTHORITY = "preview-only"
+_WRITE_SURFACE_KEYS = frozenset(
+    {"neo4j_push", "graph_write_allowed", "write_allowed", "mutate"}
+)
+
+
+def assert_graph_preview_read_only(payload: dict[str, Any]) -> None:
+    """Fail closed unless a graph artifact declares the non-writing contract.
+
+    This is the guard at the boundary where a Graphify projection would cross
+    into the graph/MCP surface: authority must be preview-only, Neo4j writes
+    must be denied, and no write-enabling key may be exposed.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("graph preview payload must be an object")
+    if payload.get("authority") != PREVIEW_AUTHORITY:
+        raise ValueError("graph preview must declare authority=preview-only")
+    if payload.get("neo4j_write_allowed") is not False:
+        raise ValueError("graph preview must set neo4j_write_allowed=false")
+    exposed = sorted(_WRITE_SURFACE_KEYS.intersection(payload))
+    if exposed:
+        raise ValueError(f"graph preview exposes write surface: {', '.join(exposed)}")
+
 
 @dataclass(frozen=True)
 class GraphifyBinary:
@@ -210,11 +236,12 @@ class GraphifyAdapter:
             "repository": str(repo),
             "commit_sha": commit_sha,
             "dirty": dirty,
-            "authority": "preview-only",
+            "authority": PREVIEW_AUTHORITY,
             "neo4j_write_allowed": False,
             "nodes": list(projection.nodes),
             "edges": list(projection.edges),
         }
+        assert_graph_preview_read_only(preview_payload)
         preview_path.write_text(
             json.dumps(preview_payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -227,12 +254,16 @@ class GraphifyAdapter:
             edge_count=len(projection.edges), extracted_edges=extracted,
             inferred_edges=inferred, binary=binary, status="ok",
         )
+        metadata_payload = {
+            **asdict(preview),
+            "authority": PREVIEW_AUTHORITY,
+            "neo4j_write_allowed": False,
+            "duration_ms": duration_ms,
+            "graph_sha256": hashlib.sha256(graph_path.read_bytes()).hexdigest(),
+        }
+        assert_graph_preview_read_only(metadata_payload)
         metadata_path.write_text(
-            json.dumps(
-                {**asdict(preview), "duration_ms": duration_ms,
-                 "graph_sha256": hashlib.sha256(graph_path.read_bytes()).hexdigest()},
-                indent=2, sort_keys=True, default=str,
-            ) + "\n",
+            json.dumps(metadata_payload, indent=2, sort_keys=True, default=str) + "\n",
             encoding="utf-8",
         )
         return preview

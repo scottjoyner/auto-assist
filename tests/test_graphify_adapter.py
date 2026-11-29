@@ -5,7 +5,11 @@ import subprocess
 
 import pytest
 
-from assistx.graphify_adapter import GraphifyAdapter, normalize_graphify_graph
+from assistx.graphify_adapter import (
+    GraphifyAdapter,
+    assert_graph_preview_read_only,
+    normalize_graphify_graph,
+)
 
 
 def _fake_graphify(tmp_path: Path) -> Path:
@@ -132,3 +136,43 @@ def test_normalizer_rejects_non_numeric_confidence_score():
     }
     with pytest.raises(ValueError, match="must be a number"):
         normalize_graphify_graph(graph, repository="repo", commit_sha="abc")
+
+
+def test_emitted_preview_and_metadata_pass_read_only_guard(tmp_path):
+    """Both emitted artifacts must carry the preview-only, non-writing proof."""
+    binary = _fake_graphify(tmp_path)
+    repo = _git_repo(tmp_path)
+    preview = GraphifyAdapter(str(binary)).extract_code(
+        str(repo), artifact_dir=str(tmp_path / "artifacts")
+    )
+
+    payload = json.loads(Path(preview.preview_path).read_text())
+    metadata = json.loads(Path(preview.metadata_path).read_text())
+    assert_graph_preview_read_only(payload)
+    assert_graph_preview_read_only(metadata)
+    assert metadata["authority"] == "preview-only"
+    assert metadata["neo4j_write_allowed"] is False
+
+
+@pytest.mark.parametrize("tampered", [
+    {"authority": "canonical"},
+    {"authority": None},
+    {"neo4j_write_allowed": True},
+    {"neo4j_push": True},
+    {"graph_write_allowed": True},
+    {"write_allowed": True},
+    {"mutate": True},
+])
+def test_read_only_guard_rejects_write_surface(tampered):
+    payload = {
+        "authority": "preview-only", "neo4j_write_allowed": False,
+        "nodes": [], "edges": [],
+    }
+    payload.update(tampered)
+    with pytest.raises(ValueError):
+        assert_graph_preview_read_only(payload)
+
+
+def test_read_only_guard_rejects_non_object():
+    with pytest.raises(ValueError, match="must be an object"):
+        assert_graph_preview_read_only(["preview-only", False])
