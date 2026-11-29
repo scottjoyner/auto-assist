@@ -7,8 +7,11 @@ import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "scripts"))
 
+import free_subagent_discover as discover
 import free_subagent_supervisor as supervisor
 
 FIXTURE_MODELS = pathlib.Path(__file__).parent / "fixtures" / "openrouter_models_sample.jsonl"
@@ -206,7 +209,6 @@ def test_discover_live_sessions_readonly_query_only(tmp_path, monkeypatch):
     conn = sqlite3.connect(db_uri, uri=True)
     conn.execute("PRAGMA query_only = ON")
     try:
-        import pytest
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("CREATE TEMP TABLE _assert_write_fail (id INTEGER)")
     finally:
@@ -956,6 +958,59 @@ def test_cleanup_stale_identifies_old_records():
         assert targets[0]["reason"] == "stale"
     finally:
         path.unlink(missing_ok=True)
+
+
+_FROZEN_NOW = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+
+
+def _freeze_discover_clock(monkeypatch, now: datetime = _FROZEN_NOW) -> None:
+    """Pin the discovery module's clock so stale thresholds are exact, not wall-clock dependent."""
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(discover, "datetime", FrozenDatetime)
+
+
+@pytest.mark.parametrize(
+    ("session", "fields", "expected_stale"),
+    [
+        ("at-threshold", {"updated_at": "2026-11-28T11:50:00Z"}, False),
+        ("just-past-threshold", {"updated_at": "2026-11-28T11:49:59Z"}, True),
+        ("future-timestamp", {"updated_at": "2026-11-28T12:05:00Z"}, False),
+        ("created-at-fallback", {"created_at": "2026-11-28T11:00:00Z"}, True),
+        ("malformed-timestamp", {"updated_at": "not-a-timestamp"}, False),
+        ("missing-timestamp", {}, False),
+    ],
+)
+def test_detect_stale_records_respects_threshold_with_frozen_clock(
+    monkeypatch, session, fields, expected_stale
+):
+    _freeze_discover_clock(monkeypatch)
+    record = {"session": session, "worktree": f"/tmp/wt-{session}", **fields}
+
+    stale = discover.detect_stale_records([record], max_age_minutes=10)
+
+    assert bool(stale) is expected_stale
+    if expected_stale:
+        assert stale[0]["session"] == session
+        assert stale[0]["age_minutes"] > 10
+
+
+def test_detect_stale_records_deduplicates_same_session_and_worktree(monkeypatch):
+    _freeze_discover_clock(monkeypatch)
+    record = {
+        "session": "dup-stale",
+        "worktree": "/tmp/wt-dup-stale",
+        "updated_at": "2026-11-28T11:00:00Z",
+    }
+
+    stale = discover.detect_stale_records([record, dict(record)], max_age_minutes=10)
+
+    assert len(stale) == 1
+    assert stale[0]["session"] == "dup-stale"
 
 
 def test_cleanup_duplicates_identifies_conflicts():
