@@ -16,6 +16,46 @@ from typing import Any
 
 _VERSION_RE = re.compile(r"\bgraphify\s+(?P<version>\d+\.\d+\.\d+)\b")
 
+# Read-only surface contract for the Graphify -> graph/MCP bridge. Every
+# projection produced by this adapter is a preview; it must never be mistaken
+# for the canonical repository graph or handed to a Neo4j writer.
+PREVIEW_AUTHORITY = "preview-only"
+_WRITE_SURFACE_KEYS = frozenset(
+    {"neo4j_push", "graph_write_allowed", "write_allowed", "mutate"}
+)
+
+
+def assert_graph_preview_read_only(payload: dict[str, Any]) -> None:
+    """Fail closed unless a graph artifact declares the non-writing contract.
+
+    This is the guard at the boundary where a Graphify projection would cross
+    into the graph/MCP surface: authority must be preview-only, Neo4j writes
+    must be denied, and no write-enabling key may be exposed.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("graph preview payload must be an object")
+    if payload.get("authority") != PREVIEW_AUTHORITY:
+        raise ValueError("graph preview must declare authority=preview-only")
+    if payload.get("neo4j_write_allowed") is not False:
+        raise ValueError("graph preview must set neo4j_write_allowed=false")
+    exposed = sorted(_WRITE_SURFACE_KEYS.intersection(payload))
+    if exposed:
+        raise ValueError(f"graph preview exposes write surface: {', '.join(exposed)}")
+
+
+def load_graph_preview_artifact(path: str | Path) -> dict[str, Any]:
+    """Load a graph artifact from disk, re-checking the read-only boundary.
+
+    ``extract_code`` guards artifacts at emit time, but a preview/metadata file
+    may be replaced on disk after emission or produced by another tool. Any
+    consumer handing the artifact to the graph/MCP surface must load it through
+    this function so a tampered payload cannot cross as a canonical or writable
+    graph.
+    """
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert_graph_preview_read_only(payload)
+    return payload
+
 
 @dataclass(frozen=True)
 class GraphifyBinary:
@@ -52,6 +92,18 @@ def _require_text(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string")
     return value
+
+
+def _normalize_confidence_score(value: Any, *, index: int) -> float | None:
+    """Coerce an optional graph edge confidence score to a float in [0, 1]."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"graph.edges[{index}].confidence_score must be a number")
+    score = float(value)
+    if not 0.0 <= score <= 1.0:
+        raise ValueError(f"graph.edges[{index}].confidence_score must be between 0 and 1")
+    return score
 
 
 def normalize_graphify_graph(
@@ -103,13 +155,16 @@ def normalize_graphify_graph(
         confidence = str(edge.get("confidence") or "EXTRACTED").upper()
         if confidence not in {"EXTRACTED", "INFERRED", "AMBIGUOUS"}:
             raise ValueError(f"unsupported edge confidence: {confidence}")
+        confidence_score = _normalize_confidence_score(
+            edge.get("confidence_score"), index=index
+        )
         edges.append(
             {
                 "source": f"{namespace}:{source}",
                 "target": f"{namespace}:{target}",
                 "relation": str(edge.get("relation") or "related_to"),
                 "confidence": confidence,
-                "confidence_score": edge.get("confidence_score"),
+                "confidence_score": confidence_score,
                 "source_file": edge.get("source_file"),
                 "repository": repository,
                 "commit_sha": commit_sha,
@@ -195,11 +250,12 @@ class GraphifyAdapter:
             "repository": str(repo),
             "commit_sha": commit_sha,
             "dirty": dirty,
-            "authority": "preview-only",
+            "authority": PREVIEW_AUTHORITY,
             "neo4j_write_allowed": False,
             "nodes": list(projection.nodes),
             "edges": list(projection.edges),
         }
+        assert_graph_preview_read_only(preview_payload)
         preview_path.write_text(
             json.dumps(preview_payload, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -212,12 +268,16 @@ class GraphifyAdapter:
             edge_count=len(projection.edges), extracted_edges=extracted,
             inferred_edges=inferred, binary=binary, status="ok",
         )
+        metadata_payload = {
+            **asdict(preview),
+            "authority": PREVIEW_AUTHORITY,
+            "neo4j_write_allowed": False,
+            "duration_ms": duration_ms,
+            "graph_sha256": hashlib.sha256(graph_path.read_bytes()).hexdigest(),
+        }
+        assert_graph_preview_read_only(metadata_payload)
         metadata_path.write_text(
-            json.dumps(
-                {**asdict(preview), "duration_ms": duration_ms,
-                 "graph_sha256": hashlib.sha256(graph_path.read_bytes()).hexdigest()},
-                indent=2, sort_keys=True, default=str,
-            ) + "\n",
+            json.dumps(metadata_payload, indent=2, sort_keys=True, default=str) + "\n",
             encoding="utf-8",
         )
         return preview
