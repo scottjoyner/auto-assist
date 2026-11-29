@@ -146,6 +146,14 @@ data for correlation only — never as authority to claim, release or mutate the
 The outbox `claim_owner` token remains the sole release fence; the MCP session label and any
 x1-370 hardware identity are correlation metadata, not principals.
 
+**Landing evidence (verified on `main` @ `dc47c455`, 2026-11-29).** The x1-370 bridge recovery
+that established this boundary is **LANDED**: PR #635 merged as
+`ce94157a3ebcfeda956cf2cfe4d20ccc91be56e6` (restored §8 and its offline contract/replay checks),
+and PR #637 merged as `d2f0bb385d1c854c06ecda36b58cb79e82b24c7f` (made the associated CI checks
+hermetic). On current `main`, §8, §9's replay/contract tests and `_validate_claim_owner` in the
+pinned claim source are all present. This records provenance only; it does not change the
+no-production-support boundary stated above.
+
 ## 9. Offline bridge replay contract (enhancement, w10)
 
 `tests/test_sensorgraph_bridge_replay_w10.py` makes the §2/§8 boundary executable and
