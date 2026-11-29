@@ -125,6 +125,63 @@ def test_claim_status_endpoint_requires_router_service_token(monkeypatch):
     assert response.json()["active"] is True
 
 
+def test_read_claim_state_node_freshness_stale_when_unreported(monkeypatch):
+    """When node_last_seen_ms is provided and the node is stale (> 2 min),
+    the claim is marked inactive with reason 'node_stale' regardless of lease."""
+    neo = _Neo(_active_row(lease_expires_at_ts=int(time.time() * 1000) + 60_000))
+    state = read_claim_state(lambda: neo, "task-1", node_last_seen_ms=int(time.time() * 1000) - 300_000)
+    assert state["active"] is False
+    assert state["reason"] == "node_stale"
+    assert neo.closed is True
+
+
+def test_read_claim_state_node_freshness_healthy_when_recent(monkeypatch):
+    """When node_last_seen_ms is provided and the node is recent (< 2 min),
+    the claim status is unchanged (active if lease is valid)."""
+    neo = _Neo(_active_row())
+    state = read_claim_state(lambda: neo, "task-1", node_last_seen_ms=int(time.time() * 1000) - 30_000)
+    assert state["active"] is True
+    assert state["reason"] == "active"
+    assert neo.closed is True
+
+
+def test_read_claim_state_node_freshness_no_op_when_unprovided(monkeypatch):
+    """When node_last_seen_ms is not provided, behaviour is identical to before."""
+    neo = _Neo(_active_row())
+    state = read_claim_state(lambda: neo, "task-1")
+    assert state["active"] is True
+    assert state["reason"] == "active"
+    assert neo.closed is True
+
+
+def test_read_claim_state_task_not_found_with_node_freshness(monkeypatch):
+    """When the task is not found, node_last_seen_ms is ignored."""
+    neo = _Neo(None)
+    state = read_claim_state(lambda: neo, "nonexistent-task", node_last_seen_ms=int(time.time() * 1000) - 300_000)
+    assert state["active"] is False
+    assert state["reason"] == "task_not_found"
+    assert neo.closed is True
+
+
+def test_read_claim_state_lease_still_takes_priority(monkeypatch):
+    """When the lease has expired, the claim is inactive regardless of node freshness."""
+    neo = _Neo(_active_row(lease_expires_at_ts=int(time.time() * 1000) - 1))
+    state = read_claim_state(lambda: neo, "task-1", node_last_seen_ms=int(time.time() * 1000) - 10_000)
+    assert state["active"] is False
+    assert state["reason"] == "claim_or_projection_not_active"
+    assert neo.closed is True
+
+
+def test_read_claim_state_node_freshness_boundary(monkeypatch):
+    """At exactly the 2-minute boundary, the node is considered stale."""
+    neo = _Neo(_active_row())
+    # Exactly 120_000 ms ago should push it to stale
+    now_ms = int(time.time() * 1000)
+    state = read_claim_state(lambda: neo, "task-1", node_last_seen_ms=now_ms - 120_000)
+    assert state["active"] is False
+    assert state["reason"] == "node_stale"
+
+
 def test_claim_status_operation_ids_are_unique_across_both_routers():
     """The security and live-claim status routes must not share an operation ID.
 

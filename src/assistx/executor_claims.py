@@ -64,7 +64,20 @@ async def _read_body(receive: Any) -> tuple[bytes, Any]:
     return bytes(body), replay
 
 
-def read_claim_state(neo_factory: Callable[[], Any], task_id: str) -> dict[str, Any]:
+def read_claim_state(
+    neo_factory: Callable[[], Any],
+    task_id: str,
+    *,
+    node_last_seen_ms: int | None = None,
+) -> dict[str, Any]:
+    """Read the claim state for a task, optionally factoring in node freshness.
+
+    If *node_last_seen_ms* is provided and the node has not been seen reporting
+    within the stale window (120_000 ms / 2 min), the claim is marked inactive
+    with reason ``"node_stale"`` regardless of lease expiry.  This prevents a
+    node that has stopped reporting from having its claims silently treated as
+    healthy.
+    """
     now_ms = int(time.time() * 1000)
     neo = neo_factory()
     try:
@@ -111,6 +124,13 @@ def read_claim_state(neo_factory: Callable[[], Any], task_id: str) -> dict[str, 
         and projection_expires > now_ms
     )
     reason = "active" if active else "claim_or_projection_not_active"
+    # ---- node-freshness gate ----
+    if node_last_seen_ms is not None and now_ms - node_last_seen_ms >= 120_000:
+        # Node has not reported within the stale window; downgrade the claim
+        # even if the lease is still valid, so a silent node does not keep
+        # appearing as a healthy claimant.
+        active = False
+        reason = "node_stale"
     try:
         owner = task_owner(result)
     except TaskOwnerError:
