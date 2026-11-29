@@ -7,7 +7,7 @@ dev:
 	uvicorn assistx.api:app --host 0.0.0.0 --port 8000 --reload
 
 test:
-	pytest -q
+	python3 -m pytest -q
 
 lint:
 	ruff check src tests
@@ -17,7 +17,7 @@ format:
 
 smoke:
 	python -m compileall src
-	pytest -q
+	python3 -m pytest -q
 
 build:
 	docker compose build
