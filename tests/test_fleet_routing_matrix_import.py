@@ -162,6 +162,47 @@ def test_runtime_projection_enriches_only_existing_admitted_model(monkeypatch) -
     assert len(provider["models"]) == 2
 
 
+def test_runtime_projection_missing_policy_is_observer_only_without_admission(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        runtime_projection_v2, "node_routing_policy_index", lambda _factory: {}
+    )
+    monkeypatch.setattr(
+        runtime_projection_v2, "benchmark_projection_index", lambda _factory: {}
+    )
+    document = {
+        "providers": [
+            {
+                "node_id": "unconfigured-node",
+                "models": [
+                    {"alias": "unknown-model", "provider_model": "unknown-model"}
+                ],
+            }
+        ]
+    }
+
+    runtime_projection_v2._apply_benchmark_routing(document, lambda: None)
+
+    provider = document["providers"][0]
+    model = provider["models"][0]
+    assert provider["worker_mode"] == "observer_only"
+    assert provider["routing_roles"] == []
+    assert provider["allow_agent_runtime"] is False
+    assert provider["allow_code_execution"] is False
+    assert model["worker_mode"] == "observer_only"
+    assert model["routing_roles"] == []
+    assert model["allow_agent_runtime"] is False
+    assert model["allow_code_execution"] is False
+    assert model["task_family_scores"] == {}
+    # Read-only annotation: no admission is created, only existing rows enriched.
+    assert "admission" not in document
+    assert "admitted" not in provider
+    assert "admitted" not in model
+    assert len(document["providers"]) == 1
+    assert len(provider["models"]) == 1
+
+
 def test_allocation_policy_blocks_auxiliary_coding_but_allows_summary() -> None:
     policies = {
         "optiplex": {
