@@ -161,6 +161,9 @@ asserts:
   while only the exact token releases and clears the fence (§3, §8);
 - a `quarantine:`-labelled row stays a hold (never claimable) even after its nominal lease has
   expired, while an unheld pending row is claimable (§1);
+- a session/x1-370 identity supplied via `owner=` cannot escalate to operator authority: the
+  `quarantine:` prefix is rejected case-insensitively (SQLite `LIKE` is ASCII-case-insensitive),
+  and a valid session label is accepted only as the release fence, never as a principal (§8);
 - the whole replay opens no socket and no DB outside `tmp_path` (offline, no production change).
 
 This is a contract/replay check on reviewed code, not a capacity measurement, not evidence of a

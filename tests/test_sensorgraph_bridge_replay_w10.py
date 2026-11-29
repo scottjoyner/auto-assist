@@ -211,6 +211,55 @@ def test_quarantine_hold_survives_lease_expiry(client):
     )
 
 
+def test_session_supplied_owner_cannot_forge_operator_hold(client, claim_mod):
+    """A session/x1-370 label passed as owner= cannot escalate to operator authority.
+
+    The reviewed claim protocol lets a caller supply ``owner=`` to correlate a
+    claim with its own identity (doc §8: "correlation metadata, not principals").
+    Because SQLite LIKE is ASCII-case-insensitive, an unvalidated label such as
+    ``QUARANTINE:hold`` would be treated as an operator quarantine hold by the
+    claim guard -- a session could forge a permanent hold and act as a principal.
+    The guard rejects the prefix in every casing; a legitimate session label is
+    accepted only as the release fence, never as authority.
+    """
+    # Case-insensitive quarantine forgery is refused at label validation.
+    for forged in (
+        "quarantine:operator-hold",
+        "QUARANTINE:operator-hold",
+        "QuArAnTiNe:operator-hold",
+    ):
+        with pytest.raises(ValueError):
+            claim_mod._validate_claim_owner(forged)
+
+    # A claim attempt carrying a forged hold label is refused without touching
+    # the row (it stays pending/claimable rather than becoming a fake hold).
+    _seed(client, [{"outbox_id": "forged-1", "event_id": "evt-forged"}])
+    with pytest.raises(ValueError):
+        client._claim_next(owner="QUARANTINE:operator-hold")
+    assert _row(client, "forged-1", ["status", "claim_owner"]) == ("pending", None)
+
+    # A valid session label is accepted as owner but is only the release fence:
+    # a different session/x1-370-derived label is fenced out.
+    entry = client._claim_next(owner=SESSION_LABEL)
+    assert entry is not None
+    assert entry.claim_owner == SESSION_LABEL
+    impostor = claim_mod.OutboxEntry(
+        entry.outbox_id,
+        entry.event_id,
+        entry.payload_json,
+        claim_owner="sess-" + "b" * 32,
+    )
+    assert client._release(impostor, "delivered", 1) is False
+    assert _row(client, "forged-1", ["status", "claim_owner"]) == (
+        "claimed",
+        SESSION_LABEL,
+    )
+    # Only the exact supplied label releases; correlation metadata is not a
+    # principal and the token remains the sole fence (doc §3, §8).
+    assert client._release(entry, "delivered", 1) is True
+    assert _row(client, "forged-1", ["status", "claim_owner"]) == ("delivered", None)
+
+
 def test_replay_is_offline_no_network_no_live_db(client, claim_mod, monkeypatch, tmp_path):
     """The bridge replay must not open a socket or a DB outside tmp_path."""
 
