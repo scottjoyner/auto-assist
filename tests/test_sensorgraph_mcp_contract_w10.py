@@ -58,20 +58,14 @@ def _doc() -> str:
 def _mcp_tool_names(src: str) -> set[str]:
     """Names registered by available_tools() in the reviewed MCP server source."""
     tree = ast.parse(src)
-    fn = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "available_tools"
-    )
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "available_tools")
     names: set[str] = set()
     for node in ast.walk(fn):
         if isinstance(node, ast.Attribute) and node.attr == "extend":
             for arg in node.args:
                 if isinstance(arg, (ast.Tuple, ast.List, ast.Set)):
                     names.update(
-                        elt.value
-                        for elt in arg.elts
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        elt.value for elt in arg.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                     )
                 elif isinstance(arg, (ast.ListComp, ast.GeneratorExp)):
                     for sub in ast.walk(arg):

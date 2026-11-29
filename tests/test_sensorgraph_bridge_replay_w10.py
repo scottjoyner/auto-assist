@@ -22,7 +22,7 @@ import os
 import sqlite3
 import subprocess
 import types
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -98,7 +98,7 @@ def _seed(client, rows):
                         row["event_id"],
                         "{}",
                         row.get("status", "pending"),
-                        datetime.now(timezone.utc).isoformat(),
+                        datetime.now(UTC).isoformat(),
                         row.get("claim_owner"),
                         row.get("claimed_at"),
                     ),
@@ -126,9 +126,7 @@ def test_stale_session_claim_is_recovered_with_fresh_token(client):
                 "event_id": "evt-stale",
                 "status": "claimed",
                 "claim_owner": SESSION_LABEL,
-                "claimed_at": (
-                    datetime.now(timezone.utc) - timedelta(seconds=200)
-                ).isoformat(),
+                "claimed_at": (datetime.now(UTC) - timedelta(seconds=200)).isoformat(),
             }
         ],
     )
@@ -190,9 +188,7 @@ def test_quarantine_hold_survives_lease_expiry(client):
                 "event_id": "evt-held",
                 "status": "claimed",
                 "claim_owner": QUARANTINE_LABEL,
-                "claimed_at": (
-                    datetime.now(timezone.utc) - timedelta(seconds=5000)
-                ).isoformat(),
+                "claimed_at": (datetime.now(UTC) - timedelta(seconds=5000)).isoformat(),
             },
             {"outbox_id": "free-1", "event_id": "evt-free"},
         ],
@@ -315,3 +311,54 @@ def test_replay_is_offline_no_network_no_live_db(client, claim_mod, monkeypatch,
     assert entry is not None
     assert client._release(entry, "delivered", 1) is True
     assert _row(client, "replay-1", ["status"]) == ("delivered",)
+
+
+def test_recovered_claim_fences_the_previous_owner(client, claim_mod):
+    """A recovered row must fence out its previous owner's late release.
+
+    Bridge replay contract (doc §2 step 5): when a flusher loses its lease,
+    another flusher may recover and re-claim the row with a fresh token. The
+    previous owner still holds an in-memory entry with the old token; a late
+    release from it is a replay and must be refused. Hermetic: tmp_path SQLite,
+    no network and no live DB.
+    """
+    stale_owner = "1" * 32
+    _seed(
+        client,
+        [
+            {
+                "outbox_id": "recovered-1",
+                "event_id": "evt-recovered",
+                "status": "claimed",
+                "claim_owner": stale_owner,
+                "claimed_at": (datetime.now(UTC) - timedelta(seconds=200)).isoformat(),
+            }
+        ],
+    )
+    lost_entry = claim_mod.OutboxEntry(
+        "recovered-1",
+        "evt-recovered",
+        "{}",
+        status="claimed",
+        created_at=datetime.now(UTC).isoformat(),
+        claim_owner=stale_owner,
+    )
+
+    # A second flusher recovers the expired claim and mints a fresh token.
+    recovered = client._claim_next()
+    assert recovered is not None
+    assert recovered.outbox_id == "recovered-1"
+    fresh_token = recovered.claim_owner
+    assert fresh_token != stale_owner
+    assert fresh_token
+
+    # The previous owner's late release is a replay: refused, row untouched.
+    assert client._release(lost_entry, "delivered", 1) is False
+    assert _row(client, "recovered-1", ["status", "claim_owner"]) == (
+        "claimed",
+        fresh_token,
+    )
+
+    # Only the recovering owner's token may release the row.
+    assert client._release(recovered, "delivered", 1) is True
+    assert _row(client, "recovered-1", ["status"]) == ("delivered",)
