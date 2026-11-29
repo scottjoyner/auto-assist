@@ -1,14 +1,21 @@
+"""Small SQLite-backed key/value cache for AssistX inference helpers."""
 
 from __future__ import annotations
-import sqlite3, hashlib
-from typing import Optional
+
+import hashlib
+import sqlite3
+
 from .config import settings
 
-def _ensure(conn):
-    conn.execute("CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, v TEXT, created_at INTEGER DEFAULT (strftime('%s','now')))")
+
+def _ensure(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, v TEXT, created_at INTEGER DEFAULT (strftime('%s','now')))"
+    )
     conn.commit()
 
-def cache_get(key: str) -> Optional[str]:
+
+def cache_get(key: str) -> str | None:
     conn = sqlite3.connect(settings.cache_path)
     try:
         _ensure(conn)
@@ -18,7 +25,8 @@ def cache_get(key: str) -> Optional[str]:
     finally:
         conn.close()
 
-def cache_set(key: str, value: str):
+
+def cache_set(key: str, value: str) -> None:
     conn = sqlite3.connect(settings.cache_path)
     try:
         _ensure(conn)
@@ -27,6 +35,7 @@ def cache_set(key: str, value: str):
     finally:
         conn.close()
 
-def make_key(model: str, prompt: str, mode: str="text") -> str:
+
+def make_key(model: str, prompt: str, mode: str = "text") -> str:
     h = hashlib.sha256((model + "|" + mode + "|" + prompt).encode("utf-8")).hexdigest()
     return f"{mode}:{model}:{h}"

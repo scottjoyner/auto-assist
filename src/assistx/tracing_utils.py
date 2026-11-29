@@ -1,7 +1,8 @@
+"""Request-scoped trace/correlation id propagation for AssistX routes."""
+
 from __future__ import annotations
 
 import contextvars
-from typing import Any
 
 from fastapi import Request
 
