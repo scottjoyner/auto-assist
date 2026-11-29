@@ -2,8 +2,8 @@
 
 import pytest
 
-from assistx import llm, llm_client as compat
-from assistx import ollama_llm
+from assistx import llm, ollama_llm
+from assistx import llm_client as compat
 from assistx.agents import llm as agents_llm
 from assistx.llm import client as client_mod
 from assistx.pipeline import qa_pipeline
@@ -75,8 +75,15 @@ def test_llm_client_tool_json_forwards_model(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(llm, "tool_json", fake_tool_json)
-    assert llm.LLMClient().tool_json([], model="other-model") == {"ok": True}
+    client = llm.LLMClient(model="facade-model")
+    assert client.tool_json([], model="other-model") == {"ok": True}
     assert seen["model"] == "other-model"
+
+    # An explicit model wins; otherwise the client's configured model is used,
+    # matching chat() and stream_chat() (a pinned facade must not silently fall
+    # back to the process-wide LLM_MODEL).
+    assert client.tool_json([]) == {"ok": True}
+    assert seen["model"] == "facade-model"
 
 
 def test_client_tool_json_forwards_model_to_chat(monkeypatch):
@@ -92,7 +99,10 @@ def test_client_tool_json_forwards_model_to_chat(monkeypatch):
 
 
 def test_compat_wrapper_reexports_facade():
-    for name in ("chat", "embed", "tool_json", "stream_chat", "LLM_MODEL", "LLM_BACKEND"):
+    for name in (
+        "chat", "embed", "tool_json", "stream_chat",
+        "get_llm_client", "LLMClient", "LLM_MODEL", "LLM_BACKEND",
+    ):
         assert getattr(compat, name) is getattr(llm, name)
 
 

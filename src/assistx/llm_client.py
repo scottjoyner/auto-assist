@@ -7,14 +7,16 @@ The canonical client lives in :mod:`assistx.llm` (implementation in
 """
 
 from .llm import (  # noqa: F401 — backward-compatible re-exports
-    chat,
-    embed,
-    tool_json,
-    stream_chat,
+    EMBED_MODEL,
     LLM_BACKEND,
     LLM_MODEL,
-    OPENAI_BASE_URL,
-    OPENAI_API_KEY,
     OLLAMA_HOST,
-    EMBED_MODEL,
+    OPENAI_API_KEY,
+    OPENAI_BASE_URL,
+    LLMClient,
+    chat,
+    embed,
+    get_llm_client,
+    stream_chat,
+    tool_json,
 )

@@ -54,7 +54,7 @@ class LLMClient:
         return chat(messages, model=model or self.model, json_mode=json_mode)
 
     def tool_json(self, messages: List[Dict[str, str]], model: Optional[str] = None) -> Dict[str, Any]:
-        return tool_json(messages, model=model)
+        return tool_json(messages, model=model or self.model)
 
     def embed(self, text: str) -> Optional[List[float]]:
         return embed(text)
