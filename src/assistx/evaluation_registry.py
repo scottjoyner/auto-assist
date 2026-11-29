@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 
@@ -92,8 +93,13 @@ def _parse_env(raw: str) -> list[EvaluationSuiteDef]:
         enabled = parts[2].lower() in {"1", "true", "yes", "on"}
         try:
             threshold = float(parts[4])
-        except Exception:
-            threshold = 0.8
+        except (TypeError, ValueError):
+            continue
+        # A non-finite or out-of-range threshold cannot gate anything and may
+        # poison comparisons, so a malformed override is discarded instead of
+        # being registered as a usable suite.
+        if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+            continue
         out.append(
             EvaluationSuiteDef(
                 name=parts[0],
@@ -192,6 +198,12 @@ def _parse_harness_env(raw: str) -> list[HarnessSuiteDef]:
         families = item.get("task_families") or ()
         if isinstance(families, str):
             families = [families]
+        try:
+            min_trials = max(1, int(item.get("min_trials") or 1))
+        except (TypeError, ValueError, OverflowError):
+            # An unusable trial count must not abort registry loading or
+            # register a suite with an ambiguous qualification bar.
+            continue
         out.append(
             HarnessSuiteDef(
                 id=suite_id,
@@ -199,7 +211,7 @@ def _parse_harness_env(raw: str) -> list[HarnessSuiteDef]:
                 task_families=tuple(
                     str(f).strip().lower() for f in families if str(f).strip()
                 ),
-                min_trials=max(1, int(item.get("min_trials") or 1)),
+                min_trials=min_trials,
                 source_repo=str(item.get("source_repo") or ""),
                 source_path=str(item.get("source_path") or ""),
                 description=str(item.get("description") or ""),
