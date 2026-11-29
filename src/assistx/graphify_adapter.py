@@ -54,6 +54,18 @@ def _require_text(value: Any, field: str) -> str:
     return value
 
 
+def _normalize_confidence_score(value: Any, *, index: int) -> float | None:
+    """Coerce an optional graph edge confidence score to a float in [0, 1]."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"graph.edges[{index}].confidence_score must be a number")
+    score = float(value)
+    if not 0.0 <= score <= 1.0:
+        raise ValueError(f"graph.edges[{index}].confidence_score must be between 0 and 1")
+    return score
+
+
 def normalize_graphify_graph(
     graph: dict[str, Any], *, repository: str, commit_sha: str
 ) -> GraphifyProjection:
@@ -103,13 +115,16 @@ def normalize_graphify_graph(
         confidence = str(edge.get("confidence") or "EXTRACTED").upper()
         if confidence not in {"EXTRACTED", "INFERRED", "AMBIGUOUS"}:
             raise ValueError(f"unsupported edge confidence: {confidence}")
+        confidence_score = _normalize_confidence_score(
+            edge.get("confidence_score"), index=index
+        )
         edges.append(
             {
                 "source": f"{namespace}:{source}",
                 "target": f"{namespace}:{target}",
                 "relation": str(edge.get("relation") or "related_to"),
                 "confidence": confidence,
-                "confidence_score": edge.get("confidence_score"),
+                "confidence_score": confidence_score,
                 "source_file": edge.get("source_file"),
                 "repository": repository,
                 "commit_sha": commit_sha,

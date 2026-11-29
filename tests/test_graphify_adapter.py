@@ -104,3 +104,31 @@ def test_normalizer_rejects_unknown_confidence_values():
     }
     with pytest.raises(ValueError, match="unsupported edge confidence"):
         normalize_graphify_graph(graph, repository="repo", commit_sha="abc")
+
+
+def test_normalizer_coerces_valid_confidence_score():
+    graph = {
+        "nodes": [{"id": "a"}, {"id": "b"}],
+        "links": [{"source": "a", "target": "b", "confidence_score": 1}],
+    }
+    projection = normalize_graphify_graph(graph, repository="repo", commit_sha="abc")
+    assert projection.edges[0]["confidence_score"] == 1.0
+    assert isinstance(projection.edges[0]["confidence_score"], float)
+
+
+def test_normalizer_rejects_out_of_range_confidence_score():
+    graph = {
+        "nodes": [{"id": "a"}, {"id": "b"}],
+        "links": [{"source": "a", "target": "b", "confidence_score": 1.5}],
+    }
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        normalize_graphify_graph(graph, repository="repo", commit_sha="abc")
+
+
+def test_normalizer_rejects_non_numeric_confidence_score():
+    graph = {
+        "nodes": [{"id": "a"}, {"id": "b"}],
+        "links": [{"source": "a", "target": "b", "confidence_score": "high"}],
+    }
+    with pytest.raises(ValueError, match="must be a number"):
+        normalize_graphify_graph(graph, repository="repo", commit_sha="abc")
