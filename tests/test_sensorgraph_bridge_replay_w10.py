@@ -11,7 +11,9 @@ It pins the doc's authority boundary with executable assertions:
   claim carrying one is recovered with a fresh token (§2 step 3, §8);
 * quarantine-labelled rows are never claimable, even after lease expiry (§1);
 * a release presenting any wrong token (including the session label) is
-  fenced out, and only the exact ``claim_owner`` token can release (§3, §8).
+  fenced out, and only the exact ``claim_owner`` token can release (§3, §8);
+* an at-least-once replay of an ``event_id`` is dropped by ``enqueue()``, so a
+  repeated x1-370 observation never mints a second claimable row (§2 step 5).
 
 Set ``ASSISTX_CLAIM_SRC`` to point at another reviewed copy of the claim
 source; otherwise the pinned historical object is read via ``git show``. The
@@ -258,6 +260,42 @@ def test_session_supplied_owner_cannot_forge_operator_hold(client, claim_mod):
     # principal and the token remains the sole fence (doc §3, §8).
     assert client._release(entry, "delivered", 1) is True
     assert _row(client, "forged-1", ["status", "claim_owner"]) == ("delivered", None)
+
+
+def test_replayed_event_id_is_dropped_without_a_second_claimable_row(client):
+    """An at-least-once replay must not mint a second claimable authority record.
+
+    §2 step 5 of the bridge doc requires an at-least-once destination (e.g.
+    ``event_id`` idempotency): the x1-370/outbox producer can deliver the same
+    observation more than once. The reviewed ``enqueue()`` dedups on
+    ``event_id`` under a write reservation, so a replay collapses onto the
+    original row -- it neither inserts a second claimable row nor overwrites
+    the first record's authority. A second claimant must find nothing.
+    """
+    first = client.enqueue({"event_id": "evt-x1370-dedup", "source": "x1-370", "seq": 1})
+    replay = client.enqueue({"event_id": "evt-x1370-dedup", "source": "x1-370", "seq": 2})
+
+    # The replay is dropped: it resolves to the very same outbox row and does
+    # not overwrite the original payload (the replay's ``seq: 2`` is absent).
+    assert replay.outbox_id == first.outbox_id
+    with sqlite3.connect(client.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, payload_json, status, claim_owner FROM outbox WHERE event_id=?",
+            ("evt-x1370-dedup",),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == first.outbox_id
+    assert rows[0][1] == first.payload_json
+    assert '"seq": 1' in rows[0][1]
+    assert '"seq": 2' not in rows[0][1]
+    assert rows[0][2] == "pending"
+    assert rows[0][3] is None
+
+    # One authority record => exactly one claim; no second row for a rival.
+    entry = client._claim_next()
+    assert entry is not None
+    assert entry.outbox_id == first.outbox_id
+    assert client._claim_next() is None
 
 
 def test_replay_is_offline_no_network_no_live_db(client, claim_mod, monkeypatch, tmp_path):
