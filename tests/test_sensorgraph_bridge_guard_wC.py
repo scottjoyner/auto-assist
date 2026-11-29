@@ -65,9 +65,12 @@ def test_recovered_bridge_artifacts_are_present_and_authoritative():
         )
         if result.returncode not in (0, 1):
             pytest.skip(
-                f"git history unavailable for provenance check: {result.stderr.decode(errors='replace').strip()}"
+                f"git history unavailable for provenance check: "
+                f"{result.stderr.decode(errors='replace').strip()}"
             )
-        assert result.returncode == 0, f"recovered commit {sha} is no longer an ancestor of HEAD"
+        assert result.returncode == 0, (
+            f"recovered commit {sha} is no longer an ancestor of HEAD"
+        )
 
 
 def test_claim_owner_validator_is_importable_and_rejects_forgery():
