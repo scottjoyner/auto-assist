@@ -211,6 +211,46 @@ def test_quarantine_hold_survives_lease_expiry(client):
     )
 
 
+def test_valid_session_owner_cannot_claim_a_quarantine_hold(client):
+    """A valid session owner= label cannot bypass a genuine operator hold.
+
+    The forgery guard refuses quarantine-shaped labels; the converse attack is
+    to present an innocent session label to claim a row that is operator-held.
+    The quarantine guard lives in both the claim SELECT and its guarded UPDATE,
+    independent of ``owner`` validation, so the hold survives even with a valid
+    owner supplied (doc §1, §8). Use a static expired timestamp to stay offline
+    and independent of the clock import style. Hermetic: tmp_path SQLite only.
+    """
+    held = "QUARANTINE:operator-hold"  # upper-case exercises SQLite's case-insensitive LIKE
+    expired = "2000-01-01T00:00:00+00:00"
+    _seed(
+        client,
+        [
+            {
+                "outbox_id": "held-owner-1",
+                "event_id": "evt-held-owner",
+                "status": "claimed",
+                "claim_owner": held,
+                "claimed_at": expired,
+            },
+            {"outbox_id": "free-owner-1", "event_id": "evt-free-owner"},
+        ],
+    )
+
+    # The valid session label claims only the free row, never the held one.
+    entry = client._claim_next(owner=SESSION_LABEL)
+    assert entry is not None
+    assert entry.outbox_id == "free-owner-1"
+    assert entry.claim_owner == SESSION_LABEL
+
+    # The operator hold is untouched: still claimed by its quarantine marker,
+    # never rewritten with the supplied session label.
+    assert _row(client, "held-owner-1", ["status", "claim_owner"]) == ("claimed", held)
+    # Repeated claims cannot take the expired hold either.
+    assert client._claim_next(owner=SESSION_LABEL) is None
+    assert _row(client, "held-owner-1", ["status", "claim_owner"]) == ("claimed", held)
+
+
 def test_session_supplied_owner_cannot_forge_operator_hold(client, claim_mod):
     """A session/x1-370 label passed as owner= cannot escalate to operator authority.
 
