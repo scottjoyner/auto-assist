@@ -1290,7 +1290,14 @@ def get_trace(neo: Neo4jClient, correlation_id: str) -> Optional[Dict[str, Any]]
 
 
 def _derive_trace_state(events: List[Dict[str, Any]]) -> str:
-    latest_type = events[-1].get("event_type", "") if events else ""
+    # The state is only as trustworthy as the latest observation. A missing,
+    # blank, or non-string event_type is unusable evidence and must fail closed
+    # to the most conservative state rather than being matched loosely (or
+    # crashing on a non-dict event and taking down the whole trace view).
+    latest = events[-1] if events else None
+    latest_type = latest.get("event_type", "") if isinstance(latest, dict) else ""
+    if not isinstance(latest_type, str):
+        return "pending"
     if latest_type == "assignment.completed":
         return "completed"
     if latest_type == "assignment.failed":
@@ -1317,12 +1324,24 @@ def _derive_trace_state(events: List[Dict[str, Any]]) -> str:
 def _build_trace_summary(events: List[Dict[str, Any]]) -> Dict[str, Any]:
     summary: Dict[str, Any] = {}
     for ev in events:
+        # A corrupt event must not crash the summary nor smuggle fields in via
+        # loose coercion. Skip non-dict events and non-string event types, and
+        # only read payload fields when the decoded payload is a real object:
+        # ``"lane" in ["lane"]`` is True but ``["lane"]["lane"]`` raises, and
+        # ``"lane" in "lane=fast"`` is a substring match, both of which used to
+        # blow up get_trace() on unusable data.
+        if not isinstance(ev, dict):
+            continue
         et = ev.get("event_type", "")
-        payload = {}
+        if not isinstance(et, str):
+            continue
+        payload: Any = {}
         try:
             payload = json.loads(ev.get("payload_json") or "{}")
         except (json.JSONDecodeError, TypeError):
-            pass
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
         if et.startswith("voice.auth."):
             summary["voice_auth"] = et.split(".")[-1]
         elif et.startswith("dispatch."):
