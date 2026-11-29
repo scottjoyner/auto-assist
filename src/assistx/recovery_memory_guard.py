@@ -30,9 +30,11 @@ def read_meminfo(path: str | Path = "/proc/meminfo") -> dict[str, int]:
         if ":" not in line:
             continue
         key, raw = line.split(":", 1)
-        number = raw.strip().split()[0]
+        fields = raw.strip().split()
+        if not fields:
+            continue
         try:
-            values[key] = int(number) // 1024
+            values[key] = int(fields[0]) // 1024
         except ValueError:
             continue
     if "MemTotal" not in values or "MemAvailable" not in values:
@@ -116,13 +118,21 @@ class RecoveryMemoryGuard:
                 if self.user_services:
                     command.append("--user")
                 command.extend(["stop", unit])
-                process = self.runner(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                if process.returncode == 0:
+                try:
+                    process = self.runner(
+                        command,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    returncode = int(getattr(process, "returncode", 1))
+                    stderr = str(getattr(process, "stderr", "") or "")
+                except Exception as exc:
+                    # An unusable stop result must not disable the promotion or
+                    # admission guards below, nor hide the failure from callers.
+                    returncode = 1
+                    stderr = f"{type(exc).__name__}: {exc}"
+                if returncode == 0:
                     result["executed_actions"].append(
                         {"action": "stop_local_model", "unit": unit}
                     )
@@ -131,7 +141,7 @@ class RecoveryMemoryGuard:
                         {
                             "action": "stop_local_model",
                             "unit": unit,
-                            "stderr": str(getattr(process, "stderr", ""))[-500:],
+                            "stderr": stderr[-500:],
                         }
                     )
         stopped = sorted(
