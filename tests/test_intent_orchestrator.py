@@ -56,3 +56,25 @@ def test_task_intent_auto_dispatch_path(monkeypatch):
     assert calls["review"] == 0
     assert calls["task"] == 1
     assert neo.marked == ["intent-auto-1"]
+
+
+def test_unknown_classification_honors_explicit_auto_dispatch_policy(monkeypatch):
+    neo = _FakeNeo()
+    calls = {"review": 0, "task": 0}
+
+    monkeypatch.setattr(io, "_queue_intent_review", lambda *args, **kwargs: calls.__setitem__("review", calls["review"] + 1))
+    monkeypatch.setattr(io, "_handle_task", lambda *args, **kwargs: calls.__setitem__("task", calls["task"] + 1))
+
+    io._process_intent(
+        neo,
+        {
+            "id": "intent-unknown-auto",
+            "text": "route this through the new pipeline",
+            "classification": "unrecognized_future_type",
+            "policy_action": "auto_dispatch_eligible",
+        },
+    )
+
+    assert calls["review"] == 0
+    assert calls["task"] == 1
+    assert neo.marked == ["intent-unknown-auto"]
