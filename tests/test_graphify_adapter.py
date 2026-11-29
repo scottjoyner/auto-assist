@@ -223,3 +223,49 @@ def test_non_object_metadata_is_rejected_on_load(tmp_path):
     metadata_path.write_text('["preview-only", false]\n', encoding="utf-8")
     with pytest.raises(ValueError, match="must be an object"):
         load_graph_preview_artifact(metadata_path)
+
+
+def test_read_only_guard_is_enforced_on_emit_and_load(tmp_path, monkeypatch):
+    """Anti-regression: both guards must stay named, callable, and wired in.
+
+    The read-only boundary only holds if ``assert_graph_preview_read_only`` is
+    actually *invoked* before emitting artifacts and again on load. Renaming it,
+    deleting either call, or bypassing the load-time re-check fails this test.
+    """
+    import assistx.graphify_adapter as module
+
+    # Name/contract: both guard entry points must remain exported and callable.
+    assert callable(module.assert_graph_preview_read_only)
+    assert callable(module.load_graph_preview_artifact)
+
+    seen = []
+    real_guard = module.assert_graph_preview_read_only
+
+    def spy(payload):
+        seen.append(payload)
+        return real_guard(payload)
+
+    monkeypatch.setattr(module, "assert_graph_preview_read_only", spy)
+
+    binary = _fake_graphify(tmp_path)
+    repo = _git_repo(tmp_path)
+    preview = module.GraphifyAdapter(str(binary)).extract_code(
+        str(repo), artifact_dir=str(tmp_path / "artifacts")
+    )
+
+    # Emit path: guard applied to both the preview and the metadata payload.
+    assert len(seen) == 2, "emit must re-check both preview and metadata"
+
+    seen.clear()
+    loaded = module.load_graph_preview_artifact(preview.preview_path)
+    # Load path: artifact is re-validated before crossing to graph/MCP.
+    assert len(seen) == 1, "load must re-check the read-only boundary"
+    assert loaded["authority"] == "preview-only"
+
+    # The enforced contract still rejects a canonical-authority payload at load.
+    tampered_path = Path(preview.metadata_path)
+    payload = json.loads(tampered_path.read_text())
+    payload["authority"] = "canonical"
+    tampered_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="preview-only"):
+        module.load_graph_preview_artifact(tampered_path)
