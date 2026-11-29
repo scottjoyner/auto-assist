@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import posixpath
 from typing import Any
 
@@ -66,6 +67,23 @@ def _verification_command(value: Any) -> list[str]:
     if any("\n" in part or "\x00" in part for part in argv):
         raise ValueError("verification arguments contain unsafe control characters")
     return argv
+
+
+def _valid_count(value: Any) -> bool:
+    """Only finite, integral, non-boolean numbers are usable evidence counts.
+
+    ``bool`` is an ``int`` subclass, and coercing a fractional or non-finite
+    float with ``int()`` either silently rewrites malformed evidence (a ``0.5``
+    returncode becomes a passing ``0``) or raises ``OverflowError``. Neither
+    is acceptable as operator-review evidence, so both are rejected up front.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value) and value.is_integer()
+    return False
 
 
 def build_execution_contract(
@@ -305,10 +323,14 @@ def evaluate_completion(
     if len(set(normalized_files)) > int(contract.get("max_files") or 0):
         reasons.append("file_budget_exceeded")
 
-    try:
-        diff_lines = int(evidence.get("diff_lines"))
-    except (TypeError, ValueError):
+    raw_diff_lines = evidence.get("diff_lines")
+    if raw_diff_lines is None:
         diff_lines = -1
+    elif not _valid_count(raw_diff_lines):
+        reasons.append("invalid_diff_lines")
+        diff_lines = -1
+    else:
+        diff_lines = int(raw_diff_lines)
     if diff_lines < 1:
         reasons.append("missing_or_empty_diff")
     elif diff_lines > int(contract.get("max_diff_lines") or 0):
@@ -332,7 +354,10 @@ def evaluate_completion(
         for item in verification:
             if not isinstance(item, dict) or not isinstance(item.get("command"), list):
                 continue
-            observed[json.dumps(item["command"])] = int(item.get("returncode", -1))
+            raw_returncode = item.get("returncode", -1)
+            observed[json.dumps(item["command"])] = (
+                int(raw_returncode) if _valid_count(raw_returncode) else -1
+            )
     else:
         reasons.append("missing_verification")
     for command in required_commands:
