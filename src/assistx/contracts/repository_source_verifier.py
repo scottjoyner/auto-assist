@@ -24,14 +24,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..repository_source_verifier import (
+    configured_repository_roots,
+    verify_source_binding,
+)
 from .schemas.repository_source_binding import (
     DirtyStateExpectation,
+    ObservedSourceState,
     RepositorySourceBinding,
     SourceBindingState,
-    ObservedSourceState,
-)
-from ..repository_source_verifier import (
-    configured_repository_roots, verify_source_binding,
 )
 
 __all__ = [

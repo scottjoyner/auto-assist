@@ -65,7 +65,7 @@ from enum import Enum
 from pathlib import PurePosixPath
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 HEAD_SHA_PATTERN = r"^[0-9a-f]{40}$"
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -106,7 +106,9 @@ def _validate_canonical_path(value: str, *, field: str) -> str:
     return text
 
 
-class DirtyStateExpectation(str, Enum):
+# The ``str`` mixin is deliberate: pydantic emits these as plain strings in
+# JSON mode and callers compare them against string literals on the wire.
+class DirtyStateExpectation(str, Enum):  # noqa: UP042
     """What the bound worktree's dirty state must be for the binding to hold.
 
     ``ANY`` exists for read-only analysis of an already-dirty operator
@@ -120,7 +122,7 @@ class DirtyStateExpectation(str, Enum):
     ANY = "any"
 
 
-class SourceBindingState(str, Enum):
+class SourceBindingState(str, Enum):  # noqa: UP042
     """Outcome of comparing an observed workspace against an expected binding.
 
     Every value other than ``MATCH`` is a fail-closed rejection. There is no
@@ -201,7 +203,7 @@ class RepositorySourceBinding(BaseModel):
 
     @field_validator("repo_realpath", "worktree_realpath")
     @classmethod
-    def _realpath_is_canonical(cls, value: str, info) -> str:
+    def _realpath_is_canonical(cls, value: str, info: ValidationInfo) -> str:
         return _validate_canonical_path(value, field=info.field_name)
 
     @field_validator("task_id", "work_id")
