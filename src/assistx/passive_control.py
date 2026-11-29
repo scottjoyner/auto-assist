@@ -137,6 +137,11 @@ def build_control_state(
     metadata: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     normalized = _normalize_mode(mode)
+    # A blank, missing, or unrecognized mode must never grant passive work.
+    # Canonicalize it to the most restrictive mode before deriving any of the
+    # capability flags below, so a corrupt stored control node fails closed.
+    if normalized not in VALID_MODES:
+        normalized = "paused"
     return {
         "ok": True,
         "mode": normalized,
@@ -169,4 +174,14 @@ def recommended_agent_status_for_mode(mode: str) -> str:
 
 
 def _normalize_mode(mode: Any) -> str:
-    return str(mode or "enabled").strip().lower()
+    """Normalize a mode string for validation or state derivation.
+
+    ``mode or "enabled"`` used to turn every falsy value (``""``, ``None``,
+    ``0``, ``False``, ``[]``) into the permissive ``enabled`` mode. Keep the
+    normalization purely lexical here: ``None`` and blank strings normalize to
+    an empty string, and other types to their string form; callers must validate
+    or fence the result against ``VALID_MODES`` explicitly.
+    """
+    if mode is None:
+        return ""
+    return str(mode).strip().lower()
