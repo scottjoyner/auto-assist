@@ -282,3 +282,42 @@ def test_loaded_embedding_is_not_a_loaded_chat_model(monkeypatch, tmp_path):
     assert result['native_loaded_embedding_entries'] == 1
     assert result['expected_model_exactly_loaded'] is False
     assert result['authorizes_dispatch'] is False
+
+
+def test_missing_secure_credential_never_infers_live_parity_or_admission(monkeypatch, tmp_path):
+    # Injected state: group-readable credential file (no secure boundary) while
+    # an active worker exposes synthetic process credentials. NO-DATA must stay
+    # None, never collapse into zero/true, and a live credential alone cannot
+    # grant Task admission or dispatch.
+    source = tmp_path / 'agent.py'
+    source.write_text('valid worker')
+    secret = tmp_path / 'agent.env'
+    secret.write_text('FLEET_AUTH_USER=file-user\nFLEET_AUTH_PASS=file-credential\n')
+    secret.chmod(0o644)
+    live = ('process-user', 'process-credential')
+    monkeypatch.setattr(a, '_service_active', lambda _: True)
+    monkeypatch.setattr(a, '_running_credentials', lambda _: live)
+    calls = []
+
+    def get(url, *, credentials=None):
+        if '/api/agent/tasks?' in url:
+            calls.append(credentials)
+            return 200, {}
+        return 404, {}
+
+    monkeypatch.setattr(a, '_get', get)
+    record = a.observation(
+        worker_source=source, credential_file=secret,
+        assistx_url='http://100.78.106.121:8000', model_url='http://127.0.0.1:1234',
+    )
+    assert record['credentials_loaded_from_secure_file'] is False
+    assert record['read_only_auth_probe_http'] is None
+    assert record['live_process_credentials_present'] is True
+    assert record['matches_live_process_credentials'] == 'NOT_CHECKED'
+    assert record['live_process_read_only_auth_probe_http'] == 200
+    assert calls == [live]
+    assert record['authentication_grants_task_admission'] is False
+    assert record['approved_runtime_slots'] == 'NOT_CHECKED'
+    assert record['authorizes_dispatch'] is False
+    for token in ('file-user', 'file-credential', 'process-user', 'process-credential'):
+        assert token not in str(record)
