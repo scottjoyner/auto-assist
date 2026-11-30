@@ -955,6 +955,26 @@ def fail_task(
         return dict(rec["t"]) if rec else None
 
 
+def _lease_renewal_args_valid(
+    lease_seconds: int,
+    agent_id: Optional[str],
+    session_id: Optional[str],
+    claim_id: Optional[str],
+) -> bool:
+    """Pure fail-closed check for lease-renewal arguments.
+
+    Mirrors the guard in ``set_task_lease`` exactly: the duration must be a
+    real ``int`` (``bool`` is rejected by ``type(...) is int``) in [1, 900],
+    and all three owner-identity fields must be non-blank strings. Kept as a
+    pure helper so the boundary can be exercised without a Neo4j instance.
+    """
+    return not (
+        type(lease_seconds) is not int or not 1 <= lease_seconds <= 900
+        or not all(isinstance(x, str) and x.strip() for x in (
+            agent_id, session_id, claim_id))
+    )
+
+
 def set_task_lease(
     neo: Neo4jClient,
     task_id: str,
@@ -969,9 +989,7 @@ def set_task_lease(
     No legacy Task-ID-only lease mutation is permitted. Do not extend an
     expired lease or one owned by a different session or claim.
     """
-    if (type(lease_seconds) is not int or not 1 <= lease_seconds <= 900
-            or not all(isinstance(x, str) and x.strip() for x in (
-                agent_id, session_id, claim_id))):
+    if not _lease_renewal_args_valid(lease_seconds, agent_id, session_id, claim_id):
         return False
     with neo._session() as s:
         rec = s.run(
