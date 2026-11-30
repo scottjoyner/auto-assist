@@ -43,3 +43,31 @@ def test_inventory_deduplicates_same_consumer_reference():
     inventory.add(make_binding())
     inventory.add(make_binding())
     assert len(inventory.metadata()) == 1
+
+
+def test_opaque_reference_fails_closed_without_echoing_injected_material():
+    """A credential ref is opaque: embedded values and structured material are
+    rejected, and the rejection never echoes the injected material.
+
+    Synthetic values only; no real secret is read, printed or transmitted.
+    """
+    synthetic = "synthetic-not-a-real-secret"
+    base = dict(
+        name="assistx-basic-auth",
+        owner="assistx-api",
+        consumer="x1-370/assistx-api",
+        scope="dashboard API",
+    )
+    # A reference must be a pointer, never a value-bearing string.
+    for prefix in ("password=", "token=", "secret="):
+        with pytest.raises(ValueError, match="must not embed a secret value") as info:
+            SecretBinding(secret_ref=prefix + synthetic, **base)
+        assert synthetic not in str(info.value)
+    # Structured material in any field fails closed without echoing it.
+    with pytest.raises(ValueError, match="opaque reference") as info:
+        SecretBinding(
+            secret_ref="kv://fleet/x1-370/assistx/basic-auth",
+            provenance_ref={"token": synthetic},
+            **base,
+        )
+    assert synthetic not in str(info.value)
