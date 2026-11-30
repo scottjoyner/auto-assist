@@ -411,6 +411,64 @@ def test_offline_acceptance_harness_blocks_identity_mismatch(
     assert "provider_id does not match expected identity" in result.stderr
 
 
+def test_offline_acceptance_harness_fails_closed_on_missing_required_artifact(
+    tmp_path,
+):
+    """NO-DATA is not a zero-value witness.
+
+    A required provenance field that is absent (or null) must block fleet
+    acceptance rather than pass as an empty/zero artifact. This exercises the
+    fail-closed branch entirely from injected files: the harness is offline and
+    makes no network or broker/DB call.
+    """
+    request_path = tmp_path / "request.json"
+    response_path = tmp_path / "response.json"
+    request_path.write_text(
+        json.dumps(
+            {
+                "state": {"utterance": "hello"},
+                "constraints": {"actions_allowed": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial_witness = receipt()
+    # Absent provenance witness, not a zero-valued hash.
+    del partial_witness["provider"]["model_artifact_sha256"]
+    response_path.write_text(
+        json.dumps(
+            {
+                "contract": "assistx-agent-policy-v1",
+                "decision_receipt": partial_witness,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/validate-system-one-shadow-receipt.py",
+            "--request",
+            str(request_path),
+            "--response",
+            str(response_path),
+            "--require-model-artifact",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert (
+        "model_artifact_sha256 is required for fleet acceptance"
+        in result.stderr
+    )
+
+
 def test_shadow_policy_accepts_matching_configured_receipt_identity(
     monkeypatch,
 ):
