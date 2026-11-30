@@ -469,6 +469,62 @@ def test_offline_acceptance_harness_fails_closed_on_missing_required_artifact(
     )
 
 
+def test_validate_capture_fails_closed_on_missing_model_artifact():
+    """The pure validation helper fails closed without spawning a harness.
+
+    ``validate_capture`` takes dicts and returns a dict (or raises
+    ``ValueError``); it performs no file I/O, network, or broker/DB access.
+    Both an absent and an explicitly null ``model_artifact_sha256`` are
+    "no data", not a zero-value witness, and must be rejected at the helper
+    boundary when fleet acceptance requires provenance.
+    """
+    import importlib.util
+
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "scripts"
+        / "validate-system-one-shadow-receipt.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_system_one_shadow_receipt_validator", script
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    request = {
+        "state": {"utterance": "hello"},
+        "constraints": {"actions_allowed": False},
+    }
+    contract = "assistx-agent-policy-v1"
+
+    for tamper in ("absent", "null"):
+        partial = receipt()
+        if tamper == "absent":
+            del partial["provider"]["model_artifact_sha256"]
+        else:
+            partial["provider"]["model_artifact_sha256"] = None
+        with pytest.raises(
+            ValueError,
+            match="model_artifact_sha256 is required for fleet acceptance",
+        ):
+            module.validate_capture(
+                request,
+                {"contract": contract, "decision_receipt": partial},
+                require_model_artifact=True,
+            )
+
+    # Positive control: a real artifact passes the same boundary.
+    result = module.validate_capture(
+        request,
+        {"contract": contract, "decision_receipt": receipt()},
+        require_model_artifact=True,
+    )
+    assert result["status"] == "pass"
+    assert result["evidence_only"] is True
+    assert result["authoritative_behavior_changed"] is False
+
+
 def test_shadow_policy_accepts_matching_configured_receipt_identity(
     monkeypatch,
 ):
