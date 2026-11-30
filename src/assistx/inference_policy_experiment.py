@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -692,6 +693,23 @@ def execute_trial(
     return result
 
 
+def _valid_wall_ms(value: Any) -> bool:
+    """Only positive, finite, non-boolean wall-clock readings are usable evidence.
+
+    ``bool`` is an ``int`` subclass, and zero, negative, NaN or infinite
+    readings would either make the fastest-trial ``min`` ordering unpredictable
+    or yield a misleading baseline-to-best speedup. None of them is admissible
+    counterfactual evidence, so all are rejected before scoring.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value > 0
+    if isinstance(value, float):
+        return math.isfinite(value) and value > 0
+    return False
+
+
 def summarize_counterfactuals(
     results: Iterable[dict[str, Any]],
     *,
@@ -712,7 +730,7 @@ def summarize_counterfactuals(
                 row.get("telemetry_required") is not True
                 or row.get("telemetry_valid") is True
             )
-            and isinstance(row.get("wall_ms"), (int, float))
+            and _valid_wall_ms(row.get("wall_ms"))
         ]
         best = min(
             eligible,
@@ -736,8 +754,8 @@ def summarize_counterfactuals(
             and baseline is not None
             and baseline.get("success") is True
             and baseline.get("acceptance_passed") is True
-            and isinstance(baseline.get("wall_ms"), (int, float))
-            and float(best["wall_ms"]) > 0
+            and _valid_wall_ms(baseline.get("wall_ms"))
+            and _valid_wall_ms(best.get("wall_ms"))
         ):
             speedup = round(
                 float(baseline["wall_ms"]) / float(best["wall_ms"]),
@@ -788,7 +806,7 @@ def _policy_score(row: dict[str, Any] | None) -> float | None:
     wall_ms = row.get("wall_ms")
     if accepted is None or not isinstance(wall_ms, (int, float)):
         return None
-    if accepted is not True or float(wall_ms) <= 0:
+    if accepted is not True or not _valid_wall_ms(wall_ms):
         return 0.0
     return round(1000.0 / float(wall_ms), 8)
 
