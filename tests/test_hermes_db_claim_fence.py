@@ -155,6 +155,31 @@ class HermesDbFencingTests(unittest.TestCase):
         self.assertEqual(out["run_id"],"old-run")
         self.assertEqual(len(session.queries),1)
 
+    def test_nonhermes_idempotent_replay_unfails_prior_terminal_status(self):
+        # complete_task documents that an idempotent replay must still rewrite
+        # a differing terminal status/result so a later success can un-FAIL an
+        # earlier failure. Hermes tasks are excluded by sibling tests. No DB:
+        # the prior AgentRun row is injected into the fake session.
+        client, session = self.client([{
+            "t": {"status": "FAILED", "claimed_by": "other-agent",
+                  "target_agent_id": "other-agent"},
+            "run_id": "old-run",
+        }])
+        out = client.complete_task(
+            "synthetic", "unrelated-agent", "DONE",
+            idempotency_key="replayed-transaction", summary="recovered",
+        )
+        self.assertEqual(out["status"], "DONE")
+        self.assertTrue(out["idempotent"])
+        self.assertEqual(out["run_id"], "old-run")
+        # Preflight read + exactly one conditional status rewrite.
+        self.assertEqual(len(session.queries), 2)
+        rewrite, params = session.queries[1]
+        self.assertIn("SET t.status=$status", rewrite)
+        self.assertIn("t.result_summary=$summary", rewrite)
+        self.assertEqual(params["status"], "DONE")
+        self.assertEqual(params["summary"], "recovered")
+
     def test_nonhermes_legacy_queries_remain_scoped_to_other_agents(self):
         client,session=self.client([{"t":{"status":"RUNNING"}}])
         client.heartbeat_task("synthetic","unrelated-agent",claim_id=None)
