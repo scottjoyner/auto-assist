@@ -142,6 +142,23 @@ Production deployments must explicitly configure repository bind mounts, worktre
 
 The dated [`docs/STATUS.md`](docs/STATUS.md) is retained as a historical cutover record. It is not the current capability statement.
 
+### Read-only outbox attempt report
+
+`tools/outbox_attempt_report.py` is a report-only helper: it opens a caller-supplied
+SQLite outbox database strictly `mode=ro`, loads the
+`src/assistx/outbox_attempt_buckets.py` contract, and prints one bounded JSON
+object with attempt-bucket counts. It never writes and never emits row contents
+or credentials.
+
+```bash
+python3 tools/outbox_attempt_report.py /path/to/outbox.sqlite3
+```
+
+Exit `0` prints the JSON report to stdout; exit `1` means the database was
+unreadable or malformed and prints only `error: database is unreadable or
+malformed` to stderr. The report's invariant fields flag, but never enforce,
+rows outside a known bucket or a bucket sum that disagrees with the total.
+
 ## Test
 
 Run the full unit suite:

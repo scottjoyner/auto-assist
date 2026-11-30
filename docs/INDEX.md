@@ -34,6 +34,9 @@ operating instructions.
 | [`kv-cache-control-plane.md`](kv-cache-control-plane.md) | Opaque prefix identity, model/quant compatibility, cache-aware allocation, node adapters, security, and rollout |
 | [`end-to-end-deployment.md`](end-to-end-deployment.md) | Isolated branch-image deployment, staged canaries, evidence capture, and rollback |
 | [`swarm_contracts/`](swarm_contracts/) | Shared event and worker contract reference |
+| [`FLEET_HARDWARE_PREVIEW.md`](FLEET_HARDWARE_PREVIEW.md) | Authenticated, fail-closed read-only preview of a separately configured private fleet-hardware export; no dispatch, admission, Neo4j, or routing changes |
+| [`FLEET_HARDWARE_INSPECTION_RECEIPTS.md`](FLEET_HARDWARE_INSPECTION_RECEIPTS.md) | Opt-in, post-hoc hardware inspection receipts on existing traces; non-authoritative and never execution or decision events |
+| [`EXACT_HEAD_CI_STATUS_20261128.md`](EXACT_HEAD_CI_STATUS_20261128.md) | Dated 2026-11-28 exact-head, CI/gate, and NO_DATA status snapshot, with a separate 2026-11-30 observation |
 
 ## Operator interface
 
@@ -99,6 +102,9 @@ Implementation:
 | Live migration Compose | `compose.canary.yml`, `compose.reconciliation.yml` |
 | Migration state and desired inventory | `deploy/reconciliation/migration-state.example.yaml`, `deploy/reconciliation/system-inventory.yaml` |
 | LAN path hints | `deploy/reconciliation/lan-runtime-map.example.json` |
+| Authenticated read-only fleet-hardware preview | `src/assistx/fleet_hardware_preview.py` |
+| Opt-in post-hoc hardware inspection receipts | `src/assistx/fleet_hardware_inspection.py` |
+| Read-only outbox attempt-bucket contract | `src/assistx/outbox_attempt_buckets.py` |
 
 ## Verification
 
