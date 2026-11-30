@@ -161,3 +161,19 @@ def test_background_supply_false_does_not_erase_foreground_capacity():
 def test_future_clock_rejected():
     assert current_supply_permits_effect(Neo(valid()), Projection(), now_ms=0).reason == "invalid_clock"
     assert current_supply_permits_effect(Neo(valid()), Projection(), now_ms=True).reason == "invalid_clock"
+
+
+def test_freshness_hard_cap_denies_stale_heartbeat_despite_large_override(monkeypatch):
+    # Hard authority ceiling: a widened env override must never turn a stale
+    # controller heartbeat into permission to run an inference effect. The
+    # reader clamps the freshness window at 120s regardless of the override.
+    monkeypatch.setattr("assistx.fleet_supply_effect_gate.STATE_FRESHNESS_SECONDS", 600)
+    within_cap = valid()
+    within_cap["supply_generated_at_ts"] = NOW - 119_000
+    assert current_supply_permits_effect(Neo(within_cap), Projection(), now_ms=NOW).allowed is True
+
+    past_cap = valid()
+    past_cap["supply_generated_at_ts"] = NOW - 121_000
+    decision = current_supply_permits_effect(Neo(past_cap), Projection(), now_ms=NOW)
+    assert decision.allowed is False
+    assert decision.reason == "work_supply_heartbeat_expired"
