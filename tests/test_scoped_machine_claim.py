@@ -221,3 +221,27 @@ def test_truthy_but_non_bool_policy_enable_flag_denied_pre_db(monkeypatch, overr
         approved_policy=policy(**override))
     assert result == {'claimed': False, 'reason': 'node_authority_denied'}
     create.assert_not_called()
+
+
+def test_claim_id_is_fresh_and_never_reused_across_scopes(monkeypatch):
+    """No cross-scope claim reuse: the CAS minted claim_id is fresh per claim,
+    bound to what was actually written, and never a client-supplied scope
+    value. A reused/deterministic claim id would let one scope's claim be
+    replayed in another and would break lease/fencing identity."""
+    monkeypatch.setenv('ASSISTX_ENABLE_SCOPED_NODE_CLAIMS', '1')
+    client_scope_values = {'xwing', 'synthetic-task', 'session-test-1', FINGERPRINT}
+    claim_ids = []
+    for scope in ({'projection_generation': 17, 'token_epoch': 2},
+                  {'projection_generation': 18, 'token_epoch': 4}):
+        neo = FakeNeo()
+        out = scoped.scoped_claim_task(
+            request(**scope), neo_factory=lambda: neo,
+            token_authenticated=True, approved_policy=policy(**scope))
+        assert out['claimed'] is True
+        written_id = neo.tx.sql[1][1]['claim_id']
+        receipt_id = out['receipt']['claim_id']
+        assert receipt_id == written_id
+        assert len(receipt_id) == 32 and int(receipt_id, 16) >= 0
+        assert receipt_id not in client_scope_values
+        claim_ids.append(receipt_id)
+    assert claim_ids[0] != claim_ids[1]
