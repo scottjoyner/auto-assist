@@ -71,3 +71,19 @@ def test_opaque_reference_fails_closed_without_echoing_injected_material():
             **base,
         )
     assert synthetic not in str(info.value)
+
+
+def test_blank_reference_fails_closed():
+    """A blank/whitespace-only reference is a boundary that must fail closed.
+
+    Synthetic blanks only; no real secret is read, printed or transmitted.
+    """
+    base = dict(
+        name="assistx-basic-auth",
+        owner="assistx-api",
+        consumer="x1-370/assistx-api",
+        scope="dashboard API",
+    )
+    for blank in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError, match="non-empty opaque reference"):
+            SecretBinding(secret_ref=blank, **base)
