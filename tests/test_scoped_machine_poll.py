@@ -83,7 +83,8 @@ class FakeNeo:
 def app_factory(monkeypatch, *, enabled=True, policy=True, token='secret-x',
                 supply=2, runtime=1, approved=True, ready=True,
                 capabilities='["chat","local_only"]', policy_generation=17,
-                artifact='a' * 64, revoke_before_task=False):
+                artifact='a' * 64, revoke_before_task=False,
+                policy_overrides=None):
     monkeypatch.setenv('ASSISTX_ENABLE_SCOPED_NODE_OBSERVATION', '1' if enabled else '0')
     db = FakeNeo(supply=supply, runtime=runtime, ready=ready,
                  capabilities=capabilities,
@@ -97,10 +98,13 @@ def app_factory(monkeypatch, *, enabled=True, policy=True, token='secret-x',
         return {'generation': 17, 'revision': 'synthetic', 'expires_at_ts': now + 10000}
 
     monkeypatch.setattr(scoped, '_projection_state', projection)
-    policies = {'xwing': {'enabled': True, 'audience': 'targeted-llm-observer',
-                           'allowed_capabilities': ['llm'],
-                           'projection_generation': policy_generation,
-                           'artifact_fingerprint': artifact}} if policy else {}
+    entry = {'enabled': True, 'audience': 'targeted-llm-observer',
+             'allowed_capabilities': ['llm'],
+             'projection_generation': policy_generation,
+             'artifact_fingerprint': artifact}
+    if policy_overrides:
+        entry.update(policy_overrides)
+    policies = {'xwing': entry} if policy else {}
     app = FastAPI()
     app.include_router(scoped.build_scoped_machine_router(
         lambda: db, lambda: {'xwing': token, 'other': 'secret-other'},
@@ -230,3 +234,29 @@ def test_approval_revoked_before_final_read_yields_no_task_metadata(monkeypatch)
     assert result.json()['items']==[]
     assert result.json()['authorizes_claim'] is False
     assert any('MATCH (p:FleetProjectionState' in query for query,_ in db.calls)
+
+
+@pytest.mark.parametrize('scope_override', [
+    {'enabled': False},                       # explicitly disabled policy
+    {'enabled': 'true'},                      # string, not the boolean True
+    {'audience': 'operator'},                 # wrong observation audience
+    {'audience': None},                       # missing audience
+    {'allowed_capabilities': ['llm', 'chat']},  # superset, not exact ['llm']
+    {'allowed_capabilities': ['llm', 'embedding']},
+    {'allowed_capabilities': None},           # missing capability scope
+])
+def test_malformed_policy_scope_fails_closed_before_any_graph_read(
+    monkeypatch, scope_override,
+):
+    """An exact, explicit per-node scope is mandatory before any observation.
+
+    A truthy-but-wrong enabled/audience/capability value must not widen the
+    allow-list: deny with no projection read, no graph query and no Task hint.
+    """
+    client, db, calls = app_factory(monkeypatch, policy_overrides=scope_override)
+    response = client.get('/api/fleet/nodes/xwing/assigned-task-hints',
+                          headers={'X-Fleet-Node-Token': 'secret-x'})
+    assert response.status_code == 403
+    assert response.json()['detail'] == 'node_scope_denied'
+    assert 'assigned-llm-1' not in response.text
+    assert db.calls == [] and calls == []
