@@ -183,3 +183,38 @@ def test_denied_or_revoked_claim_rolls_back_capacity_write(monkeypatch, fail_at,
                                       token_authenticated=True, approved_policy=policy())
     assert result == {'claimed': False, 'reason': reason}
     assert neo.rollbacks == 1 and neo.commits == 0 and neo.closed == 1
+
+
+@pytest.mark.parametrize('change', [
+    {},                                  # baseline request is valid
+    {'node_id': 'n' * 128},              # node max length
+    {'task_id': 't' * 256},              # task max length
+    {'session_id': 's' * 8},             # session min length
+    {'session_id': 's' * 160},           # session max length
+    {'projection_generation': 1},
+    {'token_epoch': 1},
+    {'lease_seconds': 1},                # lease min
+    {'lease_seconds': 300},              # lease max
+])
+def test_request_validate_accepts_exact_contract_boundaries(change):
+    """Pure helper: no graph, env var or I/O. Pins the exact accepted edges."""
+    request(**change).validate()
+
+
+@pytest.mark.parametrize('change', [
+    {'node_id': 'n' * 129},              # over node max length
+    {'node_id': 'has:colon'},            # node charset excludes ':'
+    {'task_id': 't' * 257},              # over task max length
+    {'session_id': 's' * 7},             # under session min length
+    {'session_id': 's' * 161},           # over session max length
+    {'artifact_fingerprint': 'A' * 64},  # fingerprint is lowercase hex only
+    {'artifact_fingerprint': 'a' * 63},
+    {'artifact_fingerprint': 'g' * 64},
+    {'projection_generation': 0},
+    {'projection_generation': -1},
+    {'token_epoch': -1},
+    {'lease_seconds': -1},
+])
+def test_request_validate_rejects_out_of_contract_values(change):
+    with pytest.raises(ValueError, match='invalid scoped Task claim contract'):
+        request(**change).validate()
