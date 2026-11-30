@@ -137,6 +137,23 @@ def test_heartbeat_cannot_carry_result_or_external_receipt(monkeypatch):
     assert result['reason']=='invalid_attempt' and db.tx.queries==[]
 
 
+@pytest.mark.parametrize('changes,auth',[({},False),({'node_id':'other'},True),
+    ({'token_epoch':1},True),({'projection_generation':18},True),
+    ({'artifact_fingerprint':'b'*64},True),({'enabled':False},True)])
+def test_finalization_requires_authority_even_with_valid_receipt(monkeypatch,changes,auth):
+    """A producer-supplied result digest and acceptance id must not bypass the
+    authority fence that gates a heartbeat. Stale or unauthenticated authority
+    fails closed before any graph is opened, so no Task can be silently DONE."""
+    monkeypatch.setenv('ASSISTX_ENABLE_SCOPED_NODE_EXECUTION','1')
+    create=Mock(side_effect=AssertionError('no graph'))
+    req=attempt(result_sha256=DIGEST,acceptance_id=ACCEPT)
+    out=e.scoped_execution_transition(req,finalize=True,
+        token_authenticated=auth,approved_policy=policy(**changes),
+        neo_factory=create)
+    assert out=={'transition_applied':False,'reason':'node_authority_denied'}
+    create.assert_not_called()
+
+
 @pytest.mark.parametrize('failure,reason',[(1,'capacity_or_approval_unavailable'),
                                             (2,'attempt_or_acceptance_fence_denied')])
 def test_unacknowledged_transaction_rolls_back_lock(monkeypatch,failure,reason):
