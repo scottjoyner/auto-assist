@@ -86,6 +86,22 @@ def test_read_claim_state_uses_authoritative_claim_fields():
     assert neo.closed is True
 
 
+def test_stale_lease_claim_fails_closed_and_cannot_be_reused():
+    """An expired lease is not active even when every other claim field matches."""
+    stale_row = _active_row(lease_expires_at_ts=int(time.time() * 1000) - 1)
+    neo = _Neo(stale_row)
+    state = read_claim_state(lambda: neo, "task-1")
+
+    assert state["active"] is False
+    assert state["reason"] == "claim_or_projection_not_active"
+    assert neo.closed is True
+
+    # The token still matches every claim field, but a stale graph claim must
+    # never be admitted as live capacity.
+    with pytest.raises(ExecutorTokenError, match="claim_or_projection_not_active"):
+        assert_claim_matches(_claims(), state)
+
+
 def test_claim_match_rejects_revocation_generation_change_and_token_overrun():
     state = {**_active_row(), "active": True, "task_id": "task-1"}
     assert_claim_matches(_claims(), state)
