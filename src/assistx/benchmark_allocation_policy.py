@@ -35,6 +35,8 @@ _INSTALLED = False
 
 
 def normalize_family(task: dict[str, Any]) -> str:
+    if not isinstance(task, dict):
+        return "general"
     payload = _payload(task)
     value = str(
         payload.get("task_family")
