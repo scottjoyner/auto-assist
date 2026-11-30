@@ -2,10 +2,31 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from collections.abc import Callable, Iterable
 from typing import Any
 
 from .fleet_routing_matrix import current_matrix
+
+
+def _finite_score(value: Any) -> float:
+    """Coerce benchmark evidence to a finite score, failing closed on junk.
+
+    ``bool`` is an ``int`` subclass, and ``float()`` happily accepts ``nan``,
+    ``inf`` and numeric strings. Without a guard, a boolean or non-finite
+    reading leaks a bogus 1.0/NaN/infinity into allocation ranking, while an
+    unparseable string or container raises and aborts the entire planning pass.
+    Unusable readings collapse to 0.0 so the entry cannot outrank a candidate
+    backed by genuine evidence.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return 0.0
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return score if math.isfinite(score) else 0.0
+
 
 _FAMILY_ROLES: dict[str, set[str]] = {
     "coding": {"full_agent", "code_agent"},
@@ -223,20 +244,20 @@ def _family_value_matrix(
             continue
         row["benchmark_task_family"] = family
         row["benchmark_profile_present"] = True
-        row["benchmark_quality_floor_passed"] = bool(
-            profile.get("quality_floor_passed", False)
-        )
-        row["quality_score"] = float(profile.get("quality_score") or 0.0)
-        row["confidence"] = float(profile.get("quality_confidence") or 0.0)
-        row["success_rate"] = float(profile.get("reliability") or 0.0)
+        # Only a real boolean True admits the profile past the quality floor;
+        # bool("false")/bool(0.0) would otherwise silently fail open.
+        passed = profile.get("quality_floor_passed") is True
+        row["benchmark_quality_floor_passed"] = passed
+        row["quality_score"] = _finite_score(profile.get("quality_score"))
+        row["confidence"] = _finite_score(profile.get("quality_confidence"))
+        row["success_rate"] = _finite_score(profile.get("reliability"))
         if profile.get("tokens_per_second") is not None:
-            row["tokens_per_second"] = float(profile["tokens_per_second"])
-        row["routing_utility_score"] = float(
-            profile.get("utility_score") or 0.0
-        )
-        if not row["benchmark_quality_floor_passed"]:
+            row["tokens_per_second"] = _finite_score(profile["tokens_per_second"])
+        row["routing_utility_score"] = _finite_score(profile.get("utility_score"))
+        if not passed:
             row["quality_score"] = 0.0
             row["success_rate"] = 0.0
+            row["routing_utility_score"] = 0.0
     return result
 
 
