@@ -15,7 +15,9 @@ It pins the doc's authority boundary with executable assertions:
 * an at-least-once replay of an ``event_id`` is dropped by ``enqueue()``, so a
   repeated x1-370 observation never mints a second claimable row (§2 step 5);
 * dedup is keyed on ``event_id`` alone -- two genuinely distinct observations
-  with otherwise identical payloads both stay claimable (§2 step 5).
+  with otherwise identical payloads both stay claimable (§2 step 5);
+* a ``claim_owner`` token is bound to the exact row it was minted for -- a token
+  from one event's claim cannot release a different event's row (§3, §8).
 
 Set ``ASSISTX_CLAIM_SRC`` to point at another reviewed copy of the claim
 source; otherwise the pinned historical object is read via ``git show``. The
@@ -438,3 +440,73 @@ def test_quarantine_hold_survives_process_restart(client, claim_mod):
     assert rows == [(held_id, "claimed", QUARANTINE_LABEL)]
     # The replayed/quarantined row is still unclaimable.
     assert restarted._claim_next() is None
+
+
+def test_claim_token_is_bound_to_its_event_row(client, claim_mod):
+    """A token minted for one event_id cannot claim a different event's row.
+
+    §3/§8 make the per-claim ``claim_owner`` token the sole write fence. That
+    fence is scoped to the *exact row* the token was minted for, not global: a
+    flusher that legitimately holds event A must not be able to replay its token
+    to mutate event B's row (a cross-row / confused-deputy token-reuse edge).
+    The reviewed ``_release()`` guards on ``outbox_id`` AND ``claim_owner``
+    together, so a token borrowed from another event is rejected and leaves the
+    target row untouched. This complements the single-row wrong-token test:
+    every wrong token there shares the target's ``outbox_id``; here the forged
+    entry carries the *target's* outbox_id and event_id but a *foreign* token.
+    """
+    first = client.enqueue({"event_id": "evt-token-A", "source": "x1-370", "seq": 1})
+    second = client.enqueue({"event_id": "evt-token-B", "source": "x1-370", "seq": 2})
+    assert first.event_id != second.event_id
+    assert first.outbox_id != second.outbox_id
+
+    # Claim both rows; map by outbox_id so ordering of the oldest-first claim
+    # (equal created_at timestamps) cannot make the assertions order-dependent.
+    claimed = {}
+    for _ in range(2):
+        entry = client._claim_next()
+        assert entry is not None
+        claimed[entry.outbox_id] = entry
+    assert set(claimed) == {first.outbox_id, second.outbox_id}
+    entry_a = claimed[first.outbox_id]
+    entry_b = claimed[second.outbox_id]
+    token_a, token_b = entry_a.claim_owner, entry_b.claim_owner
+    assert token_a != token_b
+
+    def _forged(target, token):
+        """An OutboxEntry naming target's row but presenting a borrowed token."""
+        forged = claim_mod.OutboxEntry(
+            target.outbox_id,
+            target.event_id,
+            target.payload_json,
+            target.attempt_count,
+            target.last_attempt_at,
+            "claimed",
+            target.created_at,
+        )
+        forged.claim_owner = token
+        return forged
+
+    # A's token cannot release B's row, and B's token cannot release A's row,
+    # even though each forged entry names the correct target row/event.
+    assert client._release(_forged(second, token_a), "delivered", 1) is False
+    assert client._release(_forged(first, token_b), "delivered", 1) is False
+
+    # Neither cross-row attempt touched either row: both remain claimed under
+    # their own token, with no status/attempt_count/claim_owner mutation.
+    assert _row(client, first.outbox_id, ["status", "claim_owner", "attempt_count"]) == (
+        "claimed",
+        token_a,
+        0,
+    )
+    assert _row(client, second.outbox_id, ["status", "claim_owner", "attempt_count"]) == (
+        "claimed",
+        token_b,
+        0,
+    )
+
+    # Each row still yields only to the token it was minted with.
+    assert client._release(entry_a, "delivered", 1) is True
+    assert client._release(entry_b, "delivered", 1) is True
+    assert _row(client, first.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
+    assert _row(client, second.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
