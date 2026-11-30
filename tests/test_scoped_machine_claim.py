@@ -183,3 +183,41 @@ def test_denied_or_revoked_claim_rolls_back_capacity_write(monkeypatch, fail_at,
                                       token_authenticated=True, approved_policy=policy())
     assert result == {'claimed': False, 'reason': reason}
     assert neo.rollbacks == 1 and neo.commits == 0 and neo.closed == 1
+
+
+@pytest.mark.parametrize('bad_auth', [1, 'true', 'yes', [True]])
+def test_truthy_but_non_bool_authentication_denied_pre_db(monkeypatch, bad_auth):
+    """Fail closed: only the exact bool True authenticates (no type confusion)."""
+    monkeypatch.setenv('ASSISTX_ENABLE_SCOPED_NODE_CLAIMS', '1')
+    create = Mock(side_effect=AssertionError('must not open graph'))
+    result = scoped.scoped_claim_task(
+        request(), neo_factory=create, token_authenticated=bad_auth,
+        approved_policy=policy())
+    assert result == {'claimed': False, 'reason': 'node_authority_denied'}
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize('bad_policy', [None, 'targeted-llm-claim', ['llm'], True, 0])
+def test_non_mapping_policy_denied_pre_db(monkeypatch, bad_policy):
+    """Fail closed: a non-dict approved_policy degrades to empty, never trusted."""
+    monkeypatch.setenv('ASSISTX_ENABLE_SCOPED_NODE_CLAIMS', '1')
+    create = Mock(side_effect=AssertionError('must not open graph'))
+    result = scoped.scoped_claim_task(
+        request(), neo_factory=create, token_authenticated=True,
+        approved_policy=bad_policy)
+    assert result == {'claimed': False, 'reason': 'node_authority_denied'}
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize('override', [
+    {'enabled': 1}, {'enabled': 'true'}, {'enabled': [True]},
+])
+def test_truthy_but_non_bool_policy_enable_flag_denied_pre_db(monkeypatch, override):
+    """Fail closed: policy enabled flag must be exactly True, not merely truthy."""
+    monkeypatch.setenv('ASSISTX_ENABLE_SCOPED_NODE_CLAIMS', '1')
+    create = Mock(side_effect=AssertionError('must not open graph'))
+    result = scoped.scoped_claim_task(
+        request(), neo_factory=create, token_authenticated=True,
+        approved_policy=policy(**override))
+    assert result == {'claimed': False, 'reason': 'node_authority_denied'}
+    create.assert_not_called()
