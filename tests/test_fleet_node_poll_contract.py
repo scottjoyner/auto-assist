@@ -102,6 +102,41 @@ def test_unauthorized_backoff_resets_on_non_auth_response(monkeypatch):
     assert sleeps == [10.0, 20.0, 5.0, 10.0]
 
 
+def test_unauthorized_backoff_is_capped_and_saturates(monkeypatch):
+    """A permanently unauthorized worker must not grow its retry delay forever.
+
+    Injected clock/state: fake_sleep records every requested delay and stops
+    the intentionally infinite worker loop after a bounded number of cycles.
+    No real sleep, network, subprocess, or live service is involved.
+    """
+    sleeps = []
+    monkeypatch.setattr(agent, "_detect_hostname", lambda: "node-a")
+    monkeypatch.setattr(agent, "_auth_from_env", lambda: ("operator", "password"))
+    monkeypatch.setattr(agent, "_detect_capabilities", lambda _: (["llm"], ["model-a"]))
+    monkeypatch.setattr(agent, "_http", lambda *a, **kw: (200, {}))
+
+    def fake_poll(**kwargs):
+        kwargs["observed_status"].append(401)
+        return False
+
+    monkeypatch.setattr(agent, "_poll_once", fake_poll)
+
+    def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 12:
+            raise StopIteration("finished isolated test")
+
+    monkeypatch.setattr(agent.time, "sleep", fake_sleep)
+    with pytest.raises(StopIteration):
+        agent.run(assistx_url="http://assistx", router_url="http://router",
+                  poll_interval=5, concurrency=1, lmstudio_url="http://local")
+
+    # base 5s * 2^n against a 300s ceiling: monotone until capped, then flat.
+    assert sleeps == [10.0, 20.0, 40.0, 80.0, 160.0] + [300.0] * 7
+    assert all(1.0 <= d <= 300.0 for d in sleeps)
+    assert sleeps == sorted(sleeps)
+
+
 def test_rejected_claim_yields_instead_of_hot_loop(monkeypatch):
     attempted = []
     monkeypatch.setattr(agent, "_http", lambda *a, **kw: (200, {"items": [
