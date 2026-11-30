@@ -14,6 +14,9 @@ It pins the doc's authority boundary with executable assertions:
   fenced out, and only the exact ``claim_owner`` token can release (§3, §8);
 * an at-least-once replay of an ``event_id`` is dropped by ``enqueue()``, so a
   repeated x1-370 observation never mints a second claimable row (§2 step 5);
+* that dedup spans the whole lifecycle: a replay arriving *after* the row was
+  claimed and released is also dropped, so a completed event never resurrects a
+  claimable row (§2 step 5);
 * dedup is keyed on ``event_id`` alone -- two genuinely distinct observations
   with otherwise identical payloads both stay claimable (§2 step 5);
 * a ``claim_owner`` token is bound to the exact row it was minted for -- a token
@@ -510,3 +513,65 @@ def test_claim_token_is_bound_to_its_event_row(client, claim_mod):
     assert client._release(entry_b, "delivered", 1) is True
     assert _row(client, first.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
     assert _row(client, second.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
+
+
+def test_replay_after_release_does_not_recreate_a_claimable_row(client):
+    """An event_id replay after completion must not resurrect a claimable row.
+
+    §2 step 5 requires the at-least-once destination to dedup by ``event_id``
+    over the row's *whole* lifecycle, not just while it is pending. A producer
+    can re-emit an observation after the original was delivered (a delayed
+    x1-370 retry arriving post-ack). If ``enqueue()`` only deduped against
+    pending/failed/claimed rows, that replay would INSERT a fresh pending row
+    and hand a rival flusher a second claimable authority record for an event
+    that was already completed.
+
+    The reviewed ``enqueue()`` looks up ``event_id`` across
+    pending/failed/claimed/delivered under BEGIN IMMEDIATE and returns the
+    original delivered row, so no new authority record is minted and nothing
+    is left for ``_claim_next()`` to pick up.
+    """
+    event_id = "evt-replay-after-release"
+    first = client.enqueue({"event_id": event_id, "source": "x1-370", "seq": 1})
+
+    # Take the one claimable row and complete it through the sole release fence.
+    entry = client._claim_next()
+    assert entry is not None
+    assert entry.outbox_id == first.outbox_id
+    assert client._release(entry, "delivered", 1) is True
+    assert _row(client, first.outbox_id, ["status", "claim_owner"]) == (
+        "delivered",
+        None,
+    )
+    assert client._claim_next() is None
+
+    # A late replay (different seq, same event_id) arrives after completion.
+    replay = client.enqueue({"event_id": event_id, "source": "x1-370", "seq": 2})
+
+    # It resolves to the original delivered row: no new entry, no payload and
+    # no status rewrite. The late ``seq: 2`` never overwrites the first-seen
+    # ``seq: 1`` authority record.
+    assert replay.outbox_id == first.outbox_id
+    assert replay.status == "delivered"
+    assert replay.claim_owner is None
+    with sqlite3.connect(client.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, event_id, payload_json, status, claim_owner "
+            "FROM outbox WHERE event_id=?",
+            (event_id,),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == first.outbox_id
+    assert rows[0][1] == event_id
+    assert '"seq": 1' in rows[0][2]
+    assert '"seq": 2' not in rows[0][2]
+    assert rows[0][3:] == ("delivered", None)
+
+    # The decisive edge: the replay did not recreate a claimable authority
+    # record. Nothing is left to claim, and no rival can get a second row.
+    assert client._claim_next() is None
+    with sqlite3.connect(client.db_path) as conn:
+        claimable = conn.execute(
+            "SELECT COUNT(*) FROM outbox WHERE status IN ('pending', 'failed')"
+        ).fetchone()[0]
+    assert claimable == 0
