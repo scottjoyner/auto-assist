@@ -358,3 +358,83 @@ def test_replay_is_offline_no_network_no_live_db(client, claim_mod, monkeypatch,
     assert entry is not None
     assert client._release(entry, "delivered", 1) is True
     assert _row(client, "replay-1", ["status"]) == ("delivered",)
+
+
+def test_quarantine_hold_survives_process_restart(client, claim_mod):
+    """A quarantine hold persists across a simulated process restart.
+
+    Simulate a crash/restart by discarding the in-memory client and opening a
+    fresh ``OutboxClient`` on the same tmp_path SQLite file. The persisted row
+    must remain quarantined, stay unclaimable even with its lease long expired,
+    and an at-least-once replay of its ``event_id`` must resolve to the same
+    single row -- never minting a second claimable authority record (doc §§1-2,
+    §8). No network, no live DB: only the committed claim source and tmp_path.
+    """
+    held_id = "hold-restart-1"
+    event_id = "evt-quarantine-restart"
+    _seed(
+        client,
+        [
+            {
+                "outbox_id": held_id,
+                "event_id": event_id,
+                "status": "claimed",
+                "claim_owner": QUARANTINE_LABEL,
+                # Lease already expired: only the quarantine marker holds it.
+                "claimed_at": (
+                    datetime.now(timezone.utc) - timedelta(seconds=5000)
+                ).isoformat(),
+            }
+        ],
+    )
+    assert _row(client, held_id, ["status", "claim_owner"]) == (
+        "claimed",
+        QUARANTINE_LABEL,
+    )
+    assert client._claim_next() is None
+
+    # --- Simulated process restart: drop in-memory state, reopen same DB. ---
+    db_path = client.db_path
+    del client
+    restarted = claim_mod.OutboxClient(
+        db_path=db_path,
+        api_url="",
+        auto_flush=False,
+    )
+    # Default 90s lease: the held row's lease is ~5000s expired, so only the
+    # quarantine marker can be keeping it from being recovered.
+
+    # (1) The persisted row is still quarantined on disk after the restart.
+    assert _row(restarted, held_id, ["status", "claim_owner"]) == (
+        "claimed",
+        QUARANTINE_LABEL,
+    )
+    health = restarted.queue_health()
+    assert health["quarantined"] == 1
+    assert health["claimable_pending"] == 0
+
+    # (2) Still not claimable post-restart. A free control row proves the
+    # restarted flusher can claim at all, so it is the hold -- not a dead
+    # client or DB -- that makes it skip the quarantined row.
+    _seed(restarted, [{"outbox_id": "free-restart-1", "event_id": "evt-free-restart"}])
+    entry = restarted._claim_next()
+    assert entry is not None
+    assert entry.outbox_id == "free-restart-1"
+    assert restarted._claim_next() is None
+    assert _row(restarted, held_id, ["status", "claim_owner"]) == (
+        "claimed",
+        QUARANTINE_LABEL,
+    )
+
+    # (3) No duplicate: the at-least-once replay resolves to the persisted row,
+    # not a second claimable row, even after the restart.
+    replay = restarted.enqueue({"event_id": event_id, "source": "x1-370", "seq": 2})
+    assert replay.outbox_id == held_id
+    with sqlite3.connect(restarted.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, status, claim_owner FROM outbox WHERE event_id=?",
+            (event_id,),
+        ).fetchall()
+    assert rows == [(held_id, "claimed", QUARANTINE_LABEL)]
+    # The replayed/quarantined row is still unclaimable.
+    assert restarted._claim_next() is None
