@@ -53,7 +53,8 @@ def build_report(db_path: str) -> Dict[str, Any]:
         bucket = classify(status, attempt_count)
         counts[bucket] = counts.get(bucket, 0) + 1
     total = len(rows)
-    # Fail-closed: every row lands in a known bucket and buckets sum to total.
+    # Report-only invariant: flag rows outside a known bucket or a bucket sum
+    # that disagrees with total. This tool never enforces or writes anything.
     invariant = {
         "buckets_sum_equals_total": sum(counts.values()) == total,
         "unknown_buckets": sorted(b for b in counts if b not in buckets),
