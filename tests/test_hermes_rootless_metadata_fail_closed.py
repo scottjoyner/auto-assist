@@ -89,6 +89,54 @@ class RootlessMetadataFailClosedTests(unittest.TestCase):
                 listener._validate_socket(SOCKET_PATH, client_gid=GID), (11, 7)
             )
 
+    def test_replaced_socket_is_never_unlinked_at_teardown(self):
+        """Cleanup requires the bind-time (dev, ino) receipt-boundary identity.
+
+        A socket swapped in after bind carries different metadata and must
+        survive teardown. Socket, stat and filesystem state are all injected,
+        so no bind, listener, directory, DB or network traffic is created.
+        """
+        class SyntheticListener:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def bind(self, path):
+                pass
+
+            def listen(self, backlog):
+                pass
+
+            def settimeout(self, value):
+                pass
+
+            def accept(self):
+                raise TimeoutError("synthetic accept timeout")
+
+        replaced = _record(stat.S_IFSOCK | 0o660, ino=99, dev=99)
+        with patch.object(listener, "_validate_directory", return_value=None), \
+             patch.object(listener, "_validate_socket", return_value=(11, 7)), \
+             patch.object(listener.socket, "socket", return_value=SyntheticListener()), \
+             patch.object(Path, "exists", return_value=False), \
+             patch.object(Path, "is_symlink", return_value=False), \
+             patch.object(Path, "lstat", return_value=replaced), \
+             patch.object(Path, "unlink", side_effect=AssertionError("replaced socket unlinked")):
+            result = listener.serve_rootless_candidate(
+                socket_dir=DIR_PATH,
+                allowed_peer_uid=UID + 1,
+                client_gid=GID,
+                session_factory=lambda: object(),
+                max_connections=1,
+                max_lifetime_seconds=0.2,
+            )
+
+        self.assertEqual(result["decision"], "HOLD")
+        self.assertEqual(result["accepted_candidate_commands"], 0)
+        self.assertEqual(result["rejected_connections"], 0)
+        self.assertEqual(result["unconfirmed_socket_replies"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
