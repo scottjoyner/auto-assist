@@ -1503,10 +1503,8 @@ def execute_task(task_id: str, dry_run: bool = False, user: str = Depends(auth))
 
 @app.post("/tasks/{task_id}/enqueue")
 def enqueue_task(task_id: str, dry_run: bool = False, user: str = Depends(auth)):
-    q = get_q()
-    job = q.enqueue(execute_task_job, task_id, dry_run)
-    EXECUTIONS.labels(status="ENQUEUED").inc()
-    return {"enqueued": True, "job_id": job.get_id(), "task_id": task_id}
+    # Keep both authenticated enqueue routes on the same admission boundary.
+    return api_enqueue_task(task_id, dry_run=dry_run, user=user)
 
 @app.get("/runs", response_class=HTMLResponse)
 def runs(request: Request, limit: int = 50, user: str = Depends(auth)):
