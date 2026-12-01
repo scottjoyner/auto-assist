@@ -200,3 +200,48 @@ def test_real_new_allocation_after_reservation_denied(stores):
         "CREATE (t)-[:HAS_ALLOCATION]->(:AllocationReservation {status:'ACTIVE'})",
     )
     assert invoke(stores, claim, i).disposition == "REJECTED"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("data", b"tampered"),
+        ("timeout", b"999"),
+        ("description", b"tampered"),
+        ("success_callback_name", b"unexpected"),
+        ("meta", b"unexpected"),
+    ],
+)
+def test_real_tampered_serialized_job_denied(stores, field, value):
+    i = setup(stores)
+    q = stores[1]
+    key = q.job_class.key_for(i.reservation.parameters()["job_id"])
+    q.connection.hset(key, field, value)
+    before = snapshot(stores, i.reservation.task_id)
+    assert invoke(stores, claim, i).disposition == "HOLD_PUBLICATION"
+    assert snapshot(stores, i.reservation.task_id) == before
+
+
+def test_real_started_job_runtime_fields_allowed(stores):
+    i = setup(stores)
+    q = stores[1]
+    key = q.job_class.key_for(i.reservation.parameters()["job_id"])
+    q.connection.hset(
+        key,
+        mapping={
+            "status": "started",
+            "worker_name": "fixture-worker",
+            "started_at": "fixture-time",
+            "last_heartbeat": "fixture-time",
+        },
+    )
+    assert invoke(stores, claim, i).disposition == "CLAIMED"
+
+
+def test_real_missing_serialized_field_denied(stores):
+    i = setup(stores)
+    q = stores[1]
+    q.connection.hdel(
+        q.job_class.key_for(i.reservation.parameters()["job_id"]), "timeout"
+    )
+    assert invoke(stores, claim, i).disposition == "HOLD_PUBLICATION"
