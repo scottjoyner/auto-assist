@@ -84,22 +84,63 @@ def marker_key(job_id: str) -> str:
     return "assistx:rq-publication:v1:" + job_id
 
 
-def _digest_fields(fields: dict[str, Any]) -> str:
-    # RQ creates wall-clock fields on each serialization. They are not identity.
-    volatile = {"created_at", "enqueued_at"}
-    h = hashlib.sha256()
-    for key, value in sorted(fields.items()):
-        if key in volatile:
-            continue
-        k = key.encode()
+# Pinned RQ 1.16.2 serialization schema for this narrow publication path.
+# Worker preparation changes only these runtime fields. Unknown fields fail closed.
+IMMUTABLE_FIELDS = frozenset(
+    {
+        "data",
+        "origin",
+        "description",
+        "timeout",
+        "result_ttl",
+        "success_callback_name",
+        "failure_callback_name",
+        "stopped_callback_name",
+    }
+)
+MUTABLE_FIELDS = frozenset(
+    {
+        "created_at",
+        "enqueued_at",
+        "started_at",
+        "ended_at",
+        "last_heartbeat",
+        "worker_name",
+        "status",
+    }
+)
+
+
+def _digest_fields(fields: dict[Any, Any]) -> str:
+    """Hash the exact Redis wire bytes without deserializing job data."""
+    normalized = {}
+    for key, value in fields.items():
+        if isinstance(key, bytes):
+            key = key.decode("ascii")
+        if not isinstance(key, str) or key in normalized:
+            raise ValueError("Invalid RQ field key")
         if isinstance(value, bytes):
-            v = b"b:" + value
+            raw = value
         elif isinstance(value, str):
-            v = b"s:" + value.encode()
+            raw = value.encode("utf-8")
         elif type(value) is int:
-            v = b"i:" + str(value).encode()
+            raw = str(value).encode("ascii")
         else:
             raise ValueError("Unsupported RQ field type")
+        if len(raw) > 262144:
+            raise ValueError("RQ field too large")
+        normalized[key] = raw
+    if set(normalized) != IMMUTABLE_FIELDS | MUTABLE_FIELDS:
+        raise ValueError("Unsupported RQ serialization schema")
+    if normalized["status"] not in (b"queued", b"started"):
+        raise ValueError("Invalid RQ execution state")
+    if not normalized["data"] or not normalized["origin"]:
+        raise ValueError("Missing execution identity")
+    if any(normalized[k] for k in IMMUTABLE_FIELDS if k.endswith("_callback_name")):
+        raise ValueError("Callbacks not supported")
+    h = hashlib.sha256(b"assistx-rq-wire-v2\0")
+    for key in sorted(IMMUTABLE_FIELDS):
+        k, v = key.encode("ascii"), normalized[key]
         h.update(len(k).to_bytes(8, "big") + k + len(v).to_bytes(8, "big") + v)
     return h.hexdigest()
 
