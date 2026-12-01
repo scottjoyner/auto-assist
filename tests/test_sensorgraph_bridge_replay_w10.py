@@ -20,7 +20,10 @@ It pins the doc's authority boundary with executable assertions:
 * dedup is keyed on ``event_id`` alone -- two genuinely distinct observations
   with otherwise identical payloads both stay claimable (§2 step 5);
 * a ``claim_owner`` token is bound to the exact row it was minted for -- a token
-  from one event's claim cannot release a different event's row (§3, §8).
+  from one event's claim cannot release a different event's row (§3, §8);
+* a completed event is delivered exactly once: a late ``event_id`` replay, a
+  repeat release, or a rival flusher/owner cannot produce a second POST (§2
+  step 5, §3, §8).
 
 Set ``ASSISTX_CLAIM_SRC`` to point at another reviewed copy of the claim
 source; otherwise the pinned historical object is read via ``git show``. The
@@ -575,3 +578,67 @@ def test_replay_after_release_does_not_recreate_a_claimable_row(client):
             "SELECT COUNT(*) FROM outbox WHERE status IN ('pending', 'failed')"
         ).fetchone()[0]
     assert claimable == 0
+
+
+def test_completed_event_is_delivered_exactly_once(claim_mod, monkeypatch, tmp_path):
+    """A released event must never produce a second delivery notification.
+
+    §2 step 5 and §3/§8 require the claim protocol to make delivery
+    at-least-once *without* a concurrent double send: a row is claimed, POSTed
+    once, then released as ``delivered``. The remaining edge this pins is the
+    full flush path, not just ``_release()``'s return value (which an existing
+    test already covers): even after the row completes, a late ``event_id``
+    replay, a repeated flush, and a rival flusher with a different session
+    owner must all find nothing claimable, so the POST happens exactly once.
+
+    The destination is mocked (``_deliver`` is replaced, so no socket is
+    opened); SQLite lives entirely under ``tmp_path`` and the reviewed claim
+    source is loaded from committed history. Fully offline.
+    """
+    notifications = []
+
+    def _fake_deliver(self, entry):
+        notifications.append((entry.outbox_id, entry.event_id))
+        return True
+
+    monkeypatch.setattr(claim_mod.OutboxClient, "_deliver", _fake_deliver)
+    flusher = claim_mod.OutboxClient(
+        db_path=str(tmp_path / "exactly-once.sqlite"),
+        api_url="http://assistx.invalid",
+        auto_flush=False,
+    )
+    event_id = "evt-delivered-once"
+    first = flusher.enqueue({"event_id": event_id, "source": "x1-370", "seq": 1})
+
+    # The first flush claims, POSTs once, and releases the row as delivered.
+    assert flusher.flush() == 1
+    assert notifications == [(first.outbox_id, event_id)]
+    assert _row(flusher, first.outbox_id, ["status", "claim_owner", "attempt_count"]) == (
+        "delivered",
+        None,
+        1,
+    )
+
+    # A second flush finds nothing deliverable: no double notification.
+    assert flusher.flush() == 0
+    assert notifications == [(first.outbox_id, event_id)]
+
+    # A late replay (different seq, same event_id) resolves to the completed
+    # row; it neither mints a new claimable row nor triggers a second POST.
+    replay = flusher.enqueue({"event_id": event_id, "source": "x1-370", "seq": 2})
+    assert replay.outbox_id == first.outbox_id
+    assert flusher.flush() == 0
+    assert notifications == [(first.outbox_id, event_id)]
+
+    # A rival flusher on the same DB with a different, valid session owner
+    # cannot re-claim the delivered row for a second notification either.
+    rival = claim_mod.OutboxClient(
+        db_path=flusher.db_path,
+        api_url="http://assistx.invalid",
+        auto_flush=False,
+    )
+    assert rival._claim_next(owner="sess-" + "c" * 32) is None
+    assert rival.flush() == 0
+    assert notifications == [(first.outbox_id, event_id)]
+    assert _row(rival, first.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
+
