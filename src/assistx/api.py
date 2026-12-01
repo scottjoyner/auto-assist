@@ -4325,8 +4325,8 @@ def api_enqueue_task(task_id: str, dry_run: bool = False, user: str = Depends(au
 
     Mirrors the HTML ``/tasks/{task_id}/enqueue`` route but returns a
     machine-readable payload and 404s when the task does not exist. Returns
-    409 when the task already has a queued/started job so callers can treat
-    it as idempotent."""
+    HTTP 409 when the canonical task is not READY. Queue replay
+    deduplication requires a separate reservation protocol."""
     neo = _neo()
     try:
         with neo._session() as s:
@@ -4337,8 +4337,9 @@ def api_enqueue_task(task_id: str, dry_run: bool = False, user: str = Depends(au
             if not rec:
                 raise HTTPException(status_code=404, detail="Task not found")
             status = rec["status"]
-        if status in ("RUNNING", "SUCCESS", "FAILURE", "COMPLETED"):
-            return {"enqueued": False, "already": True, "status_code": 409, "task_id": task_id}
+        # Status admission only: distributed queue deduplication is separate.
+        if status != "READY":
+            raise HTTPException(status_code=409, detail="Task is not READY")
         q = get_q()
         job = q.enqueue(execute_task_job, task_id, dry_run)
         EXECUTIONS.labels(status="ENQUEUED").inc()
