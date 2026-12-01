@@ -1482,24 +1482,14 @@ def tasks_ready(request: Request, limit: int = 50, user: str = Depends(auth)):
 
 @app.post("/tasks/{task_id}/execute")
 def execute_task(task_id: str, dry_run: bool = False, user: str = Depends(auth)):
-    neo = _neo()
-    with neo._session() as s:
-        rec = s.run("MATCH (t:Task{id:$id}) RETURN t", {"id": task_id}).single()
-        if not rec:
-            neo.close()
-            raise HTTPException(status_code=404, detail="Task not found")
-        t = dict(rec[0])
-    neo.update_task_status(task_id, "RUNNING")
-    try:
-        result = run_task(neo, t, dry_run=dry_run)
-        neo.update_task_status(task_id, "DONE")
-        return JSONResponse({"status": "DONE", "task_id": task_id, "state": result})
-    except Exception as e:
-        neo.update_task_status(task_id, "FAILED")
-        # Let FastAPI's default error handler produce the stack for logs
-        raise
-    finally:
-        neo.close()
+    # The legacy synchronous path bypasses canonical claim/lease ownership.
+    # Until a fenced executor is wired here, do not run or mutate any task,
+    # including dry-run requests (the legacy dry-run path wrote status).
+    raise HTTPException(
+        status_code=503,
+        detail="Direct task execution is held pending canonical ownership fencing",
+    )
+
 
 @app.post("/tasks/{task_id}/enqueue")
 def enqueue_task(task_id: str, dry_run: bool = False, user: str = Depends(auth)):
