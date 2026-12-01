@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .rq_publication import marker_key
+from .rq_publication import _digest_fields, marker_key
 from .rq_reservation import ReservationIdentity, ReservationResult, _digest, _transition
 
 VERIFY_PUBLICATION = """
@@ -27,7 +27,15 @@ if redis.call('HGET',KEYS[2],'origin')~=ARGV[2] then
 end
 local status=redis.call('HGET',KEYS[2],'status')
 if status~='queued' and status~='started' then return 'HOLD_PUBLICATION' end
-return 'VERIFIED'
+if redis.call('HLEN',KEYS[2])~=15 then return 'HOLD_PUBLICATION' end
+-- Bound the snapshot before transferring binary job fields.
+local keys=redis.call('HKEYS',KEYS[2])
+for _,k in ipairs(keys) do
+  if #k>64 or redis.call('HSTRLEN',KEYS[2],k)>262144 then
+    return 'HOLD_PUBLICATION'
+  end
+end
+return redis.call('HGETALL',KEYS[2])
 """
 
 MATCH_LOCK = """
@@ -125,7 +133,14 @@ def _publication_verified(queue: Any, params: dict[str, Any]) -> bool:
             params["publication_digest"],
             queue.name,
         )
-        return raw in (b"VERIFIED", "VERIFIED")
+        if not isinstance(raw, list) or len(raw) != 30:
+            return False
+        if not all(isinstance(v, bytes) for v in raw):
+            return False
+        fields = dict(zip(raw[::2], raw[1::2], strict=True))
+        return (
+            len(fields) == 15 and _digest_fields(fields) == params["publication_digest"]
+        )
     except Exception:  # noqa: BLE001 -- uncertain Redis authority must fail closed
         return False
 
