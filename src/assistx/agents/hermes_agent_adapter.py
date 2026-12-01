@@ -433,7 +433,11 @@ def classify_model_tier(task: Optional[Dict[str, Any]] = None, payload: Optional
 
 def _route_by_shape(task: Optional[Dict[str, Any]] = None, payload: Optional[Dict[str, Any]] = None) -> str:
     """Fallback router: stable per-task hash distributes across the capable tiers."""
-    seed = str((task or {}).get("id", "") or hash(str(payload)))
+    # ``hash`` of str is randomized per interpreter (PYTHONHASHSEED), so a
+    # payload-only task could change tier after an API worker restart. Derive
+    # the fallback seed from SHA-256 instead; an explicit task id still wins.
+    payload_seed = hashlib.sha256(str(payload).encode("utf-8")).hexdigest()
+    seed = str((task or {}).get("id", "") or payload_seed)
     h = int(hashlib.sha256(seed.encode()).hexdigest(), 16)
     capable = [t for t in _MODEL_TIER_ORDER if t != "cpu-micro"]
     return capable[h % len(capable)]
