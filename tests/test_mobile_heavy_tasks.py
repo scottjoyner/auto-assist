@@ -35,3 +35,11 @@ def test_running_cancel_does_not_fake_termination(setup):
     c=client(setup,lambda:True);r=c.post(P,headers=H,json={'query':'test','idempotency_key':'x'}).json();setup.claim('worker',authorize=lambda _:True)
     assert c.post(P+'/'+r['task_id']+'/cancel',headers=H).status_code==409
     assert c.get(P+'/'+r['task_id'],headers=H).json()['status']=='running'
+
+
+def test_retry_recovers_original_task_when_worker_unready(setup):
+    ready=client(setup,lambda:True);b={'query':'inspect','idempotency_key':'stable'}
+    a=ready.post(P,headers=H,json=b).json()
+    down=client(setup,lambda:False)
+    assert down.post(P,headers=H,json=b).json()['task_id']==a['task_id']
+    assert down.post(P,headers=H,json={**b,'idempotency_key':'new'}).status_code==503

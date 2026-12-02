@@ -35,7 +35,7 @@ def run_one(queue, worker, *, authorize_worker, authorize_owner, ready, execute)
         if isinstance(result,tuple) and len(result)==2:
             result,artifact=result
             return queue.finish(worker,task_id,claim['claim_token'],result,authorize=authorize_worker,artifact=artifact)
-        return queue.finish(worker,task_id,claim['claim_token'],result,authorize=authorize_worker)
+        return hold('missing_durable_artifact')
     except Exception:
         # No prompt, exception, or token returned to caller. Keep the original
         # claim and record HOLD when the queue remains reachable.

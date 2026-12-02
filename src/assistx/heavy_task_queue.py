@@ -22,11 +22,12 @@ class QueueConflict(QueueError): pass
 class QueueUnavailable(QueueError): pass
 
 class HeavyTaskQueue:
-    def __init__(self,path,*,max_active_per_owner=8,ttl_seconds=900):
+    def __init__(self,path,*,max_active_per_owner=8,ttl_seconds=900,max_active_total=32,max_retained=2048):
         self.path=Path(path)
         if not self.path.is_absolute() or type(max_active_per_owner) is not int or not 1<=max_active_per_owner<=32 or type(ttl_seconds) is not int or not 60<=ttl_seconds<=3600:
             raise ValueError('invalid queue configuration')
-        self.limit=max_active_per_owner;self.ttl=ttl_seconds
+        if type(max_active_total) is not int or not max_active_per_owner<=max_active_total<=128 or type(max_retained) is not int or not max_active_total<=max_retained<=8192:raise ValueError('invalid global capacity')
+        self.limit=max_active_per_owner;self.ttl=ttl_seconds;self.total=max_active_total;self.retained=max_retained
         parent=self.path.parent.lstat()
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid() or parent.st_mode&0o077:raise QueueUnavailable('invalid custody')
         try:
@@ -42,6 +43,19 @@ class HeavyTaskQueue:
             c.execute('''CREATE TABLE IF NOT EXISTS heavy_artifact (
                 task_id TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
                 FOREIGN KEY(task_id) REFERENCES heavy_request(id))''')
+            c.execute('''CREATE TABLE IF NOT EXISTS heavy_transition (
+                seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL, previous TEXT,
+                status TEXT NOT NULL, observed_at REAL NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES heavy_request(id))''')
+            c.execute('CREATE INDEX IF NOT EXISTS heavy_transition_task ON heavy_transition(task_id,seq)')
+            c.execute('''CREATE TRIGGER IF NOT EXISTS heavy_created AFTER INSERT ON heavy_request
+                BEGIN INSERT INTO heavy_transition(task_id,previous,status,observed_at)
+                VALUES(NEW.id,NULL,NEW.status,NEW.created); END''')
+            c.execute('''CREATE TRIGGER IF NOT EXISTS heavy_changed AFTER UPDATE OF status ON heavy_request
+                WHEN OLD.status<>NEW.status BEGIN
+                INSERT INTO heavy_transition(task_id,previous,status,observed_at)
+                VALUES(NEW.id,OLD.status,NEW.status,(julianday('now')-2440587.5)*86400.0); END''')
+
 
     @contextmanager
     def _db(self):
@@ -49,7 +63,7 @@ class HeavyTaskQueue:
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid() or parent.st_mode&0o077 or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise QueueUnavailable('invalid custody')
         c=sqlite3.connect(self.path,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
         try:
-            c.execute('BEGIN IMMEDIATE');yield c;c.commit()
+            c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA synchronous=FULL');c.execute('BEGIN IMMEDIATE');yield c;c.commit()
         except BaseException:c.rollback();raise
         finally:c.close()
 
@@ -66,7 +80,7 @@ class HeavyTaskQueue:
         c.execute("UPDATE heavy_request SET status='expired' WHERE status='queued' AND deadline<=?",(now,))
         c.execute("UPDATE heavy_request SET status='hold' WHERE status='running' AND deadline<=?",(now,))
 
-    def submit(self,owner,key,query):
+    def submit(self,owner,key,query,*,ready=None):
         owner=self._owner(owner)
         if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',key) or not isinstance(query,str) or not query.strip() or len(query)>12000:raise ValueError('invalid request')
         digest=hashlib.sha256(query.encode()).hexdigest();now=time.time()
@@ -76,7 +90,10 @@ class HeavyTaskQueue:
             if old:
                 if old['digest']!=digest:raise QueueConflict('idempotency conflict')
                 return self._view(old)
+            if ready is not None and ready() is not True:raise QueueUnavailable('worker unavailable')
             if c.execute("SELECT count(*) FROM heavy_request WHERE owner=? AND status IN ('queued','running','hold')",(owner,)).fetchone()[0]>=self.limit:raise QueueUnavailable('queue capacity')
+            if c.execute("SELECT count(*) FROM heavy_request WHERE status IN ('queued','running','hold')").fetchone()[0]>=self.total:raise QueueUnavailable('global queue capacity')
+            if c.execute("SELECT count(*) FROM heavy_request").fetchone()[0]>=self.retained:raise QueueUnavailable('retention capacity; operator reconciliation required')
             ident=uuid.uuid4().hex
             c.execute("INSERT INTO heavy_request(id,owner,idem,digest,query,status,created,deadline) VALUES(?,?,?,?,?,'queued',?,?)",(ident,owner,key,digest,query,now,now+self.ttl))
             return self._view(c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone())
@@ -128,7 +145,7 @@ class HeavyTaskQueue:
             if not isinstance(artifact,dict) or set(artifact)!={'answer','receipts','observations','status','reason'} or artifact['status']!=result['status']:
                 raise ValueError('invalid artifact')
             receipts=artifact['receipts']
-            if not isinstance(receipts,list) or len(receipts)!=count or len(set(receipts))!=count or any(not isinstance(x,str) or not x for x in receipts):raise ValueError('invalid artifact receipts')
+            if not isinstance(receipts,list) or len(receipts)!=count or any(not isinstance(x,str) or not x or len(x)>256 for x in receipts) or len(set(receipts))!=count:raise ValueError('invalid artifact receipts')
             if artifact['answer']!=answer:raise ValueError('artifact answer mismatch')
             artifact_payload=json.dumps(artifact,ensure_ascii=False,allow_nan=False,sort_keys=True,separators=(',',':'))
             if len(artifact_payload.encode())>524288 or re.search(r'<\s*/?\s*(think|analysis|reasoning)\b',artifact_payload,re.I):raise ValueError('invalid artifact content')
@@ -138,7 +155,8 @@ class HeavyTaskQueue:
             self._expire(c,now)
             r=c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone()
             if not r or r['status']!='running' or r['worker']!=worker or not isinstance(token,str) or not hmac.compare_digest(r['claim_hash'],hashlib.sha256(token.encode()).hexdigest()):raise QueueConflict('claim unavailable')
-            if artifact_payload is not None:c.execute('INSERT INTO heavy_artifact(task_id,ref,payload) VALUES(?,?,?)',(ident,ref,artifact_payload))
+            if artifact_payload is None:raise ValueError('durable artifact required')
+            c.execute('INSERT INTO heavy_artifact(task_id,ref,payload) VALUES(?,?,?)',(ident,ref,artifact_payload))
             c.execute('UPDATE heavy_request SET status=?,result=?,claim_hash=NULL WHERE id=?',(result['status'],payload,ident))
             return self._view(c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone())
 
@@ -151,3 +169,11 @@ class HeavyTaskQueue:
             expected='sha256:'+hashlib.sha256((ident+'\n'+r['payload']).encode()).hexdigest()
             if not hmac.compare_digest(expected,r['ref']):raise QueueUnavailable('artifact integrity')
             return {'artifact_ref':r['ref'],'artifact':json.loads(r['payload'])}
+
+
+    def transitions(self,owner,ident):
+        owner=self._owner(owner)
+        with self._db() as c:
+            self._expire(c,time.time())
+            if c.execute('SELECT 1 FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone() is None:return None
+            return [dict(row) for row in c.execute('SELECT previous,status,observed_at FROM heavy_transition WHERE task_id=? ORDER BY seq',(ident,))]
