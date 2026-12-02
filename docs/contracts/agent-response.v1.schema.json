@@ -3,6 +3,12 @@
     "Activity": {
       "additionalProperties": false,
       "properties": {
+        "step": {
+          "maximum": 4,
+          "minimum": 1,
+          "title": "Step",
+          "type": "integer"
+        },
         "action": {
           "enum": [
             "fleet_status",
@@ -14,6 +20,14 @@
             "compute_inventory"
           ],
           "title": "Action",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "unavailable"
+          ],
+          "title": "Status",
           "type": "string"
         },
         "duration_ms": {
@@ -40,20 +54,6 @@
             }
           ],
           "title": "Error"
-        },
-        "status": {
-          "enum": [
-            "ok",
-            "unavailable"
-          ],
-          "title": "Status",
-          "type": "string"
-        },
-        "step": {
-          "maximum": 4,
-          "minimum": 1,
-          "title": "Step",
-          "type": "integer"
         }
       },
       "required": [
@@ -64,6 +64,102 @@
         "error"
       ],
       "title": "Activity",
+      "type": "object"
+    },
+    "DelegatedTask": {
+      "additionalProperties": false,
+      "properties": {
+        "task_id": {
+          "pattern": "^[0-9a-f]{32}$",
+          "title": "Task Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running",
+            "completed",
+            "partial",
+            "blocked",
+            "hold",
+            "expired",
+            "cancelled"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "created_at": {
+          "title": "Created At",
+          "type": "number"
+        },
+        "deadline_at": {
+          "title": "Deadline At",
+          "type": "number"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DelegatedTaskResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "task_id",
+        "status",
+        "created_at",
+        "deadline_at",
+        "result"
+      ],
+      "title": "DelegatedTask",
+      "type": "object"
+    },
+    "DelegatedTaskResult": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "completed",
+            "partial",
+            "blocked"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "answer": {
+          "maxLength": 65536,
+          "title": "Answer",
+          "type": "string"
+        },
+        "artifact_ref": {
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+          "title": "Artifact Ref",
+          "type": "string"
+        },
+        "worker_receipt_count": {
+          "maximum": 128,
+          "minimum": 0,
+          "title": "Worker Receipt Count",
+          "type": "integer"
+        },
+        "model": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "answer",
+        "artifact_ref",
+        "worker_receipt_count",
+        "model"
+      ],
+      "title": "DelegatedTaskResult",
       "type": "object"
     },
     "Metrics": {
@@ -98,6 +194,28 @@
     "VerificationWire": {
       "additionalProperties": false,
       "properties": {
+        "status": {
+          "enum": [
+            "not_checked",
+            "verified",
+            "corrected",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "const": "inclusive_integer_sum",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Scope"
+        },
         "reason": {
           "anyOf": [
             {
@@ -116,28 +234,6 @@
             }
           ],
           "title": "Reason"
-        },
-        "scope": {
-          "anyOf": [
-            {
-              "const": "inclusive_integer_sum",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Scope"
-        },
-        "status": {
-          "enum": [
-            "not_checked",
-            "verified",
-            "corrected",
-            "failed"
-          ],
-          "title": "Status",
-          "type": "string"
         }
       },
       "required": [
@@ -151,31 +247,14 @@
   },
   "additionalProperties": false,
   "properties": {
-    "activity": {
-      "items": {
-        "$ref": "#/$defs/Activity"
-      },
-      "maxItems": 4,
-      "title": "Activity",
-      "type": "array"
-    },
-    "answer": {
-      "maxLength": 6200,
-      "minLength": 1,
-      "title": "Answer",
+    "schema_version": {
+      "const": "agent-response.v1",
+      "title": "Schema Version",
       "type": "string"
-    },
-    "metrics": {
-      "$ref": "#/$defs/Metrics"
     },
     "request_id": {
       "pattern": "^[0-9a-f]{32}$",
       "title": "Request Id",
-      "type": "string"
-    },
-    "schema_version": {
-      "const": "agent-response.v1",
-      "title": "Schema Version",
       "type": "string"
     },
     "status": {
@@ -185,6 +264,12 @@
         "blocked"
       ],
       "title": "Status",
+      "type": "string"
+    },
+    "answer": {
+      "maxLength": 6200,
+      "minLength": 1,
+      "title": "Answer",
       "type": "string"
     },
     "stop_reason": {
@@ -214,8 +299,30 @@
       ],
       "title": "Stop Reason"
     },
+    "activity": {
+      "items": {
+        "$ref": "#/$defs/Activity"
+      },
+      "maxItems": 4,
+      "title": "Activity",
+      "type": "array"
+    },
     "verification": {
       "$ref": "#/$defs/VerificationWire"
+    },
+    "metrics": {
+      "$ref": "#/$defs/Metrics"
+    },
+    "delegated_task": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DelegatedTask"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

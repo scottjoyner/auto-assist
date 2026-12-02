@@ -752,7 +752,10 @@ def register_mobile_agent_routes(
                 standard_lock.release()
 
         result = await asyncio.to_thread(execute)
-        return JSONResponse(content=result.model_dump(mode="json"),
+        payload = result.model_dump(mode="json")
+        if payload.get("delegated_task") is None:
+            payload.pop("delegated_task", None)
+        return JSONResponse(content=payload,
                             headers={"Cache-Control": "no-store"})
 
     def heavy_owner(request: Request) -> str:

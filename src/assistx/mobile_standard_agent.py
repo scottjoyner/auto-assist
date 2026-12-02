@@ -56,6 +56,37 @@ class Metrics(StrictWire):
     tool_calls: int = Field(ge=0, le=4)
 
 
+class DelegatedTaskResult(StrictWire):
+    status: Literal["completed", "partial", "blocked"]
+    answer: str = Field(max_length=65536)
+    artifact_ref: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
+    worker_receipt_count: int = Field(ge=0, le=128)
+    model: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def valid_result(self):
+        import re
+        if len(self.answer.encode()) > 65536 or re.search(r"<\s*/?\s*(think|analysis|reasoning)\b", self.answer, re.I):
+            raise ValueError("invalid heavy answer")
+        if self.status == "completed" and (not self.answer.strip() or self.worker_receipt_count < 1):
+            raise ValueError("missing heavy execution receipt")
+        return self
+
+
+class DelegatedTask(StrictWire):
+    task_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    status: Literal["queued", "running", "completed", "partial", "blocked", "hold", "expired", "cancelled"]
+    created_at: float = Field(allow_inf_nan=False)
+    deadline_at: float = Field(allow_inf_nan=False)
+    result: DelegatedTaskResult | None
+
+    @model_validator(mode="after")
+    def valid_task(self):
+        if self.deadline_at <= self.created_at or (self.status in ("completed", "partial", "blocked")) != (self.result is not None) or (self.result is not None and self.result.status != self.status):
+            raise ValueError("inconsistent heavy task")
+        return self
+
+
 class StandardAgentResponse(StrictWire):
     schema_version: Literal["agent-response.v1"]
     request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
@@ -70,6 +101,7 @@ class StandardAgentResponse(StrictWire):
     activity: list[Activity] = Field(max_length=4)
     verification: VerificationWire
     metrics: Metrics
+    delegated_task: DelegatedTask | None = None
 
     @model_validator(mode="after")
     def validate_receipt(self):
@@ -85,5 +117,7 @@ class StandardAgentResponse(StrictWire):
             raise ValueError("inconsistent completion status")
         if self.verification.status == "verified" and self.verification.scope is None:
             raise ValueError("verification scope required")
+        if self.delegated_task is not None and (self.status != "partial" or self.stop_reason != "evidence_incomplete" or self.verification.status != "not_checked" or not any(x.action == "delegate" and x.status == "ok" for x in self.activity)):
+            raise ValueError("delegation receipt requires successful delegation, not verified completion")
         final_answer(json.dumps({"answer": self.answer}))
         return self

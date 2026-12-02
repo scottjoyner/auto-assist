@@ -27,13 +27,16 @@ def test_authenticated_lfm3_route_queues_once_and_never_synthesizes_receipt(queu
     result=response.json();assert result['status']=='partial' and result['metrics']['model_calls']==1
     ident=result['answer'].split('Task ID: `')[1].split('`')[0]
     assert queue.get('operator@example.test',ident)['status']=='queued'
+    assert result['delegated_task']==queue.get('operator@example.test',ident)
     assert queue.get('other@example.test',ident) is None
     retry=c.post(PATH,headers=h,json=body).json();assert ident in retry['answer']
     assert retry['metrics']['model_calls']==0
+    assert retry['delegated_task']==result['delegated_task']
     assert queue.health()['states']=={'queued':1};assert len(calls)==1
     assert c.post(PATH,headers=h,json={'query':'different request'}).status_code==409
     assert c.post(PATH,headers={**h,'Tailscale-User-Login':'other@example.test'},json=body).status_code==403
     ready[0]=False
     failed=c.post(PATH,headers={**h,'Idempotency-Key':'new'},json=body).json()
     assert failed['status']=='blocked' and failed['metrics']['model_calls']==1
+    assert 'delegated_task' not in failed
     assert queue.health()['states']=={'queued':1}
