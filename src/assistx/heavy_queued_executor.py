@@ -14,7 +14,7 @@ from .lfm3_agent_canary import ToolUnavailable
 
 class QueuedHeavyExecutor:
     def __init__(self,*,pin,resolve,complete,tokenize,context_provider,authorize_owner,
-                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,dependency_provider=None,capability_labels=()):
+                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,dependency_provider=None,capability_labels=(),usage_meter=None):
         self.pin=pin;self.resolve=resolve;self.complete=complete;self.tokenize=tokenize
         self.context_provider=context_provider;self.authorize_owner=authorize_owner
         self.context_tokens=context_tokens;self.output_tokens=output_tokens;self.seconds=seconds
@@ -23,6 +23,7 @@ class QueuedHeavyExecutor:
         self.reviewer=reviewer
         self.dependency_provider=dependency_provider;self.dependency_aware=callable(dependency_provider)
         self.capabilities=WorkerCapabilities(capability_labels,context_tokens)
+        self.usage_meter=usage_meter
         self.minimum_output_tokens=output_tokens if minimum_output_tokens is None else minimum_output_tokens
         if type(self.minimum_output_tokens) is not int or not 1<=self.minimum_output_tokens<=output_tokens:raise ValueError('invalid output floor')
     def __call__(self,owner,task_id,query,remaining):
@@ -46,8 +47,9 @@ class QueuedHeavyExecutor:
         if available<=0:raise ToolUnavailable('timeout')
         # Reserve review time, but never let it consume the entire primary budget.
         primary_seconds=available if self.reviewer is None else available-min(self.reviewer.seconds,available/3)
+        complete=self.complete if self.usage_meter is None else self.usage_meter.wrap(owner,task_id,self.complete)
         result=run_heavy_worker(task=query,context=context,target=target,resolve=resolve,
-            complete=self.complete,tokenize=self.tokenize,tools=tools,context_tokens=self.context_tokens,
+            complete=complete,tokenize=self.tokenize,tools=tools,context_tokens=self.context_tokens,
             output_tokens=self.output_tokens,seconds=primary_seconds,enable_thinking=True,minimum_output_tokens=self.minimum_output_tokens)
         if resolve(self.pin)!=target:raise ToolUnavailable('identity_mismatch')
         # Unknown or failed physical execution must remain HOLD, not a terminal partial.
@@ -57,7 +59,8 @@ class QueuedHeavyExecutor:
             apply_integer_sum_check(result,check_integer_sum(query,result['answer']))
         if self.reviewer is not None and result['status']=='completed':
             def authorized():return resolve(self.pin)==target
-            review,receipt=self.reviewer(primary=target,query=query,context=context,result=result,authorize=authorized,remaining=deadline-time.monotonic())
+            review_complete=None if self.usage_meter is None else self.usage_meter.wrap(owner,task_id,self.reviewer.complete,role='review')
+            review,receipt=self.reviewer(primary=target,query=query,context=context,result=result,authorize=authorized,remaining=deadline-time.monotonic(),complete_override=review_complete)
             if not authorized():raise ToolUnavailable('identity_mismatch')
             if receipt:result['receipts'].append(receipt)
             result['observations'].append({'action':_REVIEW_ACTION,'status':'ok' if review['verdict']!='unavailable' else 'unavailable','data':review})

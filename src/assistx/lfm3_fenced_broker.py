@@ -28,6 +28,7 @@ class TerminalResult:
     reasoning_present: bool
     terminal: bool
     physical_slot: int | None = None
+    usage: object | None = None
 
 
 class FencedBroker:

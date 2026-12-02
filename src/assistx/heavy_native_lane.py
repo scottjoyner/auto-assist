@@ -10,6 +10,7 @@ from .heavy_llama_terminal import slot_request,terminal_from_llama
 from .heavy_runtime_profile import NativeProfile,check_launch_profile,check_slot_inventory
 from .heavy_queued_executor import QueuedHeavyExecutor
 from .heavy_task_plan import HeavyTaskPlans
+from .heavy_usage import TaskUsageMeter
 from .heavy_worker_supervisor import HeavyWorkerSupervisor,Worker
 from .lfm3_admitted_runner import AdmissionUnavailable
 from .lfm3_agent_canary import ToolUnavailable
@@ -51,9 +52,10 @@ class NativeHeavyLane:
         self.broker=HeavyFencedBroker(ledger,marker_dir,authorized,upstream,context_tokens=profile.context_per_slot,
                                      tokenize=tokenize,memory_ready=runtime_ready,slot_ready=physical_idle,allow_thinking=True)
         self.plans=HeavyTaskPlans(queue,authorize_owner=authorize_owner)
+        self.usage=TaskUsageMeter(queue,authorize_owner=authorize_owner)
         executor=QueuedHeavyExecutor(pin=pin,resolve=resolve,complete=self.broker,tokenize=tokenize,
             context_provider=context_provider,authorize_owner=authorize_owner,context_tokens=profile.context_per_slot,
-            output_tokens=output_tokens,seconds=seconds,reviewer=reviewer,minimum_output_tokens=minimum_output_tokens,dependency_provider=self.plans.dependency_tool,capability_labels=capability_labels)
+            output_tokens=output_tokens,seconds=seconds,reviewer=reviewer,minimum_output_tokens=minimum_output_tokens,dependency_provider=self.plans.dependency_tool,capability_labels=capability_labels,usage_meter=self.usage)
         self.supervisor=HeavyWorkerSupervisor(queue,[Worker(w,executor) for w in worker_ids],
             authorize_worker=authorize_worker,authorize_owner=authorize_owner,ready=self.ready)
 

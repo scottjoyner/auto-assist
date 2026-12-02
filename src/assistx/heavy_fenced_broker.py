@@ -117,7 +117,7 @@ class HeavyFencedBroker(FencedBroker):
                 raise ToolUnavailable('incomplete')
             self._current(target);self._memory();self.ledger.validate_effect(lease);self.ledger.release(lease);released=True
             receipt=hashlib.sha256(f'{call_id}:{lease.runtime_id}:{lease.generation}:{lease.slot}:{lease.epoch}'.encode()).hexdigest()
-            return BrokerResult(target,result.content,result.finish_reason,receipt,result.reasoning_present)
+            return BrokerResult(target,result.content,result.finish_reason,receipt,result.reasoning_present,result.usage)
         finally:
             stop.set()
             if thread is not None:thread.join()

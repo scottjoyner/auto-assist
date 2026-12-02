@@ -25,7 +25,7 @@ class IndependentModelReview:
     def separate_from(self,primary_pin):
         return (self.pin.node_id!=primary_pin.node_id and self.pin.runtime_instance_id!=primary_pin.runtime_instance_id and self.pin.artifact_fingerprint!=primary_pin.artifact_fingerprint)
 
-    def __call__(self,*,primary,query,context,result,authorize,remaining):
+    def __call__(self,*,primary,query,context,result,authorize,remaining,complete_override=None):
         began=time.monotonic();deadline=began+min(remaining,self.seconds)
         if not self.separate_from(primary.pin):raise ValueError('reviewer must use a distinct node, runtime and artifact')
         def unavailable(reason):return {'verdict':'unavailable','reason':reason},None
@@ -50,7 +50,7 @@ class IndependentModelReview:
         seconds=deadline-time.monotonic()
         if seconds<=0:return unavailable('review_deadline')
         # Any ambiguous physical dispatch propagates; the queue must retain HOLD.
-        response=self.complete(target,body,seconds)
+        response=(self.complete if complete_override is None else complete_override)(target,body,seconds)
         if (authorize() is not True or self.resolve(self.pin)!=target or time.monotonic()>deadline or not isinstance(response,BrokerResult) or response.target!=target or response.finish_reason!='stop' or response.reasoning_present is not False or not isinstance(response.slot_receipt,str) or not response.slot_receipt or len(response.slot_receipt)>256 or response.slot_receipt in result['receipts']):raise ToolUnavailable('incomplete')
         meta={'reviewer_model':target.provider_model,'reviewer_node':target.pin.node_id,'reviewer_runtime':target.pin.runtime_instance_id,'reviewer_artifact':target.pin.artifact_fingerprint,'evidence_sha256':digest,'input_tokens':tokens}
         try:

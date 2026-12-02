@@ -6,6 +6,7 @@ verbose diagnostics can contain prompts and must not be persisted or logged.
 """
 from .lfm3_fenced_broker import TerminalResult
 from .lfm3_agent_canary import ToolUnavailable
+from .heavy_usage import native_usage
 
 
 def terminal_from_llama(target, response, expected_slot):
@@ -22,7 +23,7 @@ def terminal_from_llama(target, response, expected_slot):
     if not isinstance(message,dict) or message.get('role')!='assistant' or not isinstance(message.get('content'),str) or any(message.get(k) for k in ('tool_calls','function_call')):
         raise ToolUnavailable('invalid_response')
     reasoning=any(bool(message.get(k)) for k in ('reasoning_content','reasoning','thinking'))
-    return TerminalResult(target,message['content'],'stop',reasoning,True,expected_slot)
+    return TerminalResult(target,message['content'],'stop',reasoning,True,expected_slot,native_usage(response))
 
 
 def slot_request(body,slot,capacity):

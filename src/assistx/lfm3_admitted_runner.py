@@ -90,6 +90,7 @@ class BrokerResult:
     finish_reason: str
     slot_receipt: str
     reasoning_present: bool
+    usage: object | None = None
 
 
 class AdmittedRunner:
