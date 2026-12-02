@@ -44,6 +44,10 @@ def render_delegated_result(observations):
         if observation.get('action')!='delegate' or observation.get('status')!='ok':continue
         data=observation.get('data')
         if not isinstance(data,dict):raise ToolUnavailable('invalid_response')
+        if 'task_id' in data:
+            if set(data)!={'task_id','task_status'} or not isinstance(data['task_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',data['task_id']) or data['task_status'] not in ('queued','running','completed','partial','blocked','hold','expired','cancelled'):
+                raise ToolUnavailable('invalid_response')
+            return f"Heavy task: {data['task_status']}. This is a durable task receipt, not an inference result.\n\nTask ID: `{data['task_id']}`\n\nCheck the result with `/task {data['task_id']}`."
         if 'artifact_ref' not in data:return None  # legacy arithmetic/non-heavy result
         if set(data)!={'answer','model','artifact_ref','worker_receipt_count'}:raise ToolUnavailable('invalid_response')
         answer=data['answer'];ref=data['artifact_ref'];model=data['model'];count=data['worker_receipt_count']

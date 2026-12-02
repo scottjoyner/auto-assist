@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import hashlib
 import hmac
 import json
@@ -668,6 +669,7 @@ def register_mobile_agent_routes(
     router: APIRouter, auth_dependency: Callable[..., str], *,
     standard_runner: Callable[[str], dict] | None = None,
     standard_ready: Callable[[], bool] | None = None,
+    standard_owner_runner: Callable[[str, str, str], dict] | None = None,
     heavy_queue=None, heavy_ready: Callable[[], bool] | None = None,
 ) -> None:
     # Process-local single-flight gate. Held by the worker thread until it
@@ -698,7 +700,7 @@ def register_mobile_agent_routes(
             raise HTTPException(status_code=403, detail={"error": "standard_agent_not_authorized"})
 
     def standard_enabled() -> bool:
-        if standard_runner is None or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
+        if (standard_runner is None and standard_owner_runner is None) or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
             return False
         try:
             return standard_ready is None or standard_ready() is True
@@ -718,7 +720,7 @@ def register_mobile_agent_routes(
         body: StandardAgentRequest, request: Request, user: str = Depends(mobile_auth),
     ):
         standard_identity(request)
-        if standard_runner is None or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
+        if (standard_runner is None and standard_owner_runner is None) or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
             raise HTTPException(status_code=503, detail={"error": "standard_agent_disabled"})
 
         def execute():
@@ -729,9 +731,19 @@ def register_mobile_agent_routes(
                 standard_identity(request)
                 if not standard_enabled():
                     raise HTTPException(status_code=503, detail={"error": "standard_agent_disabled"})
+                if standard_owner_runner is not None:
+                    identity = _tailnet_identity(request)
+                    assert identity is not None
+                    keys = request.headers.getlist("idempotency-key")
+                    if len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", keys[0]):
+                        raise HTTPException(422, detail={"error":"standard_idempotency_key_required"})
                 try:
+                    if standard_owner_runner is not None:
+                        return StandardAgentResponse.model_validate(standard_owner_runner(identity[0].lower(), keys[0], body.query))
                     assert standard_runner is not None
                     return StandardAgentResponse.model_validate(standard_runner(body.query))
+                except QueueConflict:
+                    raise HTTPException(409, detail={"error":"standard_request_conflict"}) from None
                 except AdmissionUnavailable:
                     raise HTTPException(status_code=503, detail={"error":"standard_agent_admission_unavailable"}) from None
                 except Exception:

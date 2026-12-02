@@ -66,7 +66,8 @@ def run_standard_agent(query: str, model: Callable[[str, str], str],
                        verifier: Callable[[str, list[dict], str], Verification] | None = None,
                        required_actions: tuple[str, ...] = (),
                        evidence_renderer: Callable[[list[dict], tuple[str,...]], tuple[str,bool]] | None = None,
-                       delegated_renderer: Callable[[list[dict]], str | None] | None = None) -> dict:
+                       delegated_renderer: Callable[[list[dict]], str | None] | None = None,
+                       async_delegation: bool = False) -> dict:
     if not isinstance(query, str) or not query.strip() or len(query) > 3000:
         raise AgentError("invalid query")
     allowed = {"fleet_status", "runtime_health", "delegate", "sync_receipts", "knowledge_search", "storage_inventory", "compute_inventory"}
@@ -82,6 +83,7 @@ def run_standard_agent(query: str, model: Callable[[str, str], str],
     stop = None
     answer = ""
     calls = 0
+    deferred_failed = False
     def elapsed():
         return time.monotonic() - began
     def call_model(system, payload):
@@ -132,10 +134,16 @@ def run_standard_agent(query: str, model: Callable[[str, str], str],
         receipts.append({"step": len(receipts) + 1, "action": action,
                          "status": "unavailable" if error else "ok",
                          "duration_ms": round((time.monotonic()-t)*1000), "error": error})
+        if action == "delegate" and async_delegation and not required_actions and (error is not None or "task_id" in evidence):
+            # A durable asynchronous receipt is not a completed inference.
+            # Never feed it back into the small controller for synthesis.
+            stop = "evidence_incomplete"
+            deferred_failed = error is not None
+            break
     # A limit that leaves tools available is an uncertainty, never a success claim.
     if stop is None and remaining and len(receipts) >= limits.max_tools:
         stop = "tool_budget"
-    rendered_delegation = False
+    rendered_delegation = deferred_failed
     if delegated_renderer is not None and not required_actions:
         try:
             rendered = delegated_renderer(observations)

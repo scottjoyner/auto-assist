@@ -98,6 +98,18 @@ class HeavyTaskQueue:
             c.execute("INSERT INTO heavy_request(id,owner,idem,digest,query,status,created,deadline) VALUES(?,?,?,?,?,'queued',?,?)",(ident,owner,key,digest,query,now,now+self.ttl))
             return self._view(c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone())
 
+    def lookup_submission(self,owner,key,query):
+        """Recover an existing owner-scoped submission without creating work."""
+        owner=self._owner(owner)
+        if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',key) or not isinstance(query,str) or not query.strip() or len(query)>12000:raise ValueError('invalid request')
+        digest=hashlib.sha256(query.encode()).hexdigest()
+        with self._db() as c:
+            self._expire(c,time.time())
+            old=c.execute('SELECT * FROM heavy_request WHERE owner=? AND idem=?',(owner,key)).fetchone()
+            if old is None:return None
+            if old['digest']!=digest:raise QueueConflict('idempotency conflict')
+            return self._view(old)
+
     def get(self,owner,ident):
         owner=self._owner(owner)
         with self._db() as c:

@@ -148,7 +148,8 @@ class AdmittedRunner:
     def _schema(key, prop):
         return {"type":"object","properties":{key:prop},"required":[key],"additionalProperties":False}
 
-    def __call__(self, query):
+    def __call__(self, query, *, delegate_override=None):
+        heavy_delegate = self.heavy_delegate if delegate_override is None else delegate_override
         # Reject requests before any inference if the configured pair is not admitted.
         if not self.ready():
             raise AdmissionUnavailable("runner not ready")
@@ -167,9 +168,9 @@ class AdmittedRunner:
                     f"Sum every integer from {first} through {last}.",
                     self._schema("integer_result", {"type":"integer"}))
                 return {"integer_result":parse_integer_result(content)}
-            if self.heavy_delegate is not None:
+            if heavy_delegate is not None:
                 target = self._target(self.worker)
-                evidence = self.heavy_delegate(target, args["task"])
+                evidence = heavy_delegate(target, args["task"])
                 if self._target(self.worker) != target or not isinstance(evidence, dict):
                     raise ToolUnavailable("identity_mismatch")
                 return evidence
@@ -182,7 +183,8 @@ class AdmittedRunner:
         result = run_standard_agent(query,model,tools,verifier=verify_integer_range,
                     limits=Limits(max_tools=min(4,max(3,len(required)))), required_actions=required,
                     evidence_renderer=render_knowledge if knowledge_topic(query) is not None else render_fleet_report,
-                    delegated_renderer=render_delegated_result if self.heavy_delegate is not None else None)
+                    delegated_renderer=render_delegated_result if heavy_delegate is not None else None,
+                    async_delegation=delegate_override is not None)
         # If either approved identity vanished during the turn, do not publish
         # an apparently completed response.
         self._target(self.controller)
