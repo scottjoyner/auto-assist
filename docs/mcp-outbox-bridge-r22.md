@@ -168,3 +168,18 @@ asserts:
 
 This is a contract/replay check on reviewed code, not a capacity measurement, not evidence of a
 deployed bridge, and not a claim that live x1-370 authority was exercised.
+
+
+## Later source-inspection note — 2026-12-02
+
+The seven-tool r22 specification above is historical. A later local source
+inspection found four additional declared read tools: `sg_utilization_report`,
+`sg_capacity`, `sg_capacity_breakdown`, and `sg_lease_detail`. Their directly
+inspected SQL uses SELECT statements on the coordination connection; the
+utilization report also starts a read snapshot. Capacity outputs are marked
+unverified; the lease-detail response is not a release fence. The contract
+checker now parses actual callable names from `tools.extend(...)` and rejects
+unresolved registration expressions or unexpected names. It distinguishes
+historical and expanded declarations. This is static source inspection, not
+proof of current deployment, effective permissions, owner scoping, bounded
+live query cost or scheduler admission. No source service or graph was changed.

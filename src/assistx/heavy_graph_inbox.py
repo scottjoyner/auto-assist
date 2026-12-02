@@ -1,0 +1,95 @@
+"""Private destination staging inbox for heavy execution metadata.
+
+No graph mutation, MCP write tool, or inference authority. A bounded source
+page is committed atomically with its destination checkpoint. Only a trusted
+owner-bound caller may fetch pages; the staging file is not the live graph.
+"""
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+from contextlib import contextmanager
+from .heavy_graph_projection import export_transition_page
+from .heavy_task_queue import QueueUnavailable
+
+_HEX=re.compile(r'[0-9a-f]{64}\Z')
+_EDGES={None:{'queued'},'queued':{'running','cancelled','expired'},'running':{'completed','partial','blocked','hold'}}
+_TERMINAL={'completed','partial','blocked'}
+
+class ExecutionProjectionInbox:
+    def __init__(self,path,*,source_id,owner,key,authorize,max_events=32768):
+        self.path=Path(path)
+        if not self.path.is_absolute() or not isinstance(source_id,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',source_id) or not isinstance(owner,str) or not owner.strip() or len(owner)>256 or not isinstance(key,bytes) or len(key)<32 or type(max_events) is not int or not 100<=max_events<=131072:raise ValueError('invalid inbox policy')
+        self.owner=owner.strip().lower();self.key=key;self.authorize=authorize;self.max_events=max_events
+        self.binding=hmac.new(key,('heavy-inbox.v1\n'+source_id+'\n'+self.owner).encode(),hashlib.sha256).hexdigest()
+        self._check();self._parent()
+        try:
+            fd=os.open(self.path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600);os.close(fd)
+        except FileExistsError:pass
+        with self._db() as c:
+            c.execute('CREATE TABLE IF NOT EXISTS inbox_checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,event_count INTEGER NOT NULL,last_after INTEGER,last_digest TEXT)')
+            c.execute('CREATE TABLE IF NOT EXISTS inbox_event (event_id TEXT PRIMARY KEY,task_ref TEXT NOT NULL,payload TEXT NOT NULL)')
+            c.execute('CREATE TABLE IF NOT EXISTS inbox_task (task_ref TEXT PRIMARY KEY,status TEXT NOT NULL)')
+            c.execute('INSERT OR IGNORE INTO inbox_checkpoint(singleton,binding,cursor,event_count) VALUES(1,?,0,0)',(self.binding,))
+            self._checkpoint(c)
+
+    def _check(self):
+        if self.authorize(self.owner) is not True:raise QueueUnavailable('inbox not authorized')
+    def _parent(self):
+        p=self.path.parent.lstat()
+        if not stat.S_ISDIR(p.st_mode) or p.st_uid!=os.geteuid() or p.st_mode&0o077:raise QueueUnavailable('invalid inbox custody')
+    @contextmanager
+    def _db(self):
+        self._check();self._parent();p=self.path.lstat()
+        if not stat.S_ISREG(p.st_mode) or p.st_uid!=os.geteuid() or p.st_mode&0o077 or p.st_nlink!=1:raise QueueUnavailable('invalid inbox custody')
+        c=sqlite3.connect(self.path,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
+        try:
+            c.execute('PRAGMA synchronous=FULL');c.execute('BEGIN IMMEDIATE');yield c;self._check();c.commit()
+        except BaseException:c.rollback();raise
+        finally:c.close()
+    def _checkpoint(self,c):
+        r=c.execute('SELECT * FROM inbox_checkpoint WHERE singleton=1').fetchone()
+        if r is None or not hmac.compare_digest(r['binding'],self.binding):raise QueueUnavailable('inbox source or owner mismatch')
+        return r
+    def cursor(self):
+        with self._db() as c:return self._checkpoint(c)['cursor']
+    @staticmethod
+    def _event(e):
+        base={'schema','event_id','task_ref','previous','status','observed_at'}
+        if not isinstance(e,dict) or not isinstance(e.get('status'),str) or (e.get('previous') is not None and not isinstance(e['previous'],str)) or e.get('status') not in _EDGES.get(e.get('previous'),set()):raise QueueUnavailable('invalid transition')
+        if set(e)!=base|({'artifact_ref','worker_receipt_count'} if e['status'] in _TERMINAL else set()) or e['schema']!='heavy-execution-transition.v1' or any(not isinstance(e[k],str) or not _HEX.fullmatch(e[k]) for k in ('event_id','task_ref')) or type(e['observed_at']) not in (int,float) or not math.isfinite(e['observed_at']):raise QueueUnavailable('invalid event envelope')
+        if e['status'] in _TERMINAL and (not isinstance(e['artifact_ref'],str) or not _HEX.fullmatch(e['artifact_ref']) or type(e['worker_receipt_count']) is not int or not 0<=e['worker_receipt_count']<=128 or (e['status']=='completed' and e['worker_receipt_count']==0)):raise QueueUnavailable('invalid terminal evidence')
+        return json.dumps(e,allow_nan=False,sort_keys=True,separators=(',',':'))
+    def apply_page(self,after,page):
+        """Trusted source adapter only; callers may not supply model-generated pages."""
+        self._check()
+        if type(after) is not int or after<0 or not isinstance(page,dict) or set(page)!={'events','next_after','has_more','delivery'} or page['delivery']!='requires_idempotent_destination_ack' or type(page['next_after']) is not int or type(page['has_more']) is not bool or not isinstance(page['events'],list) or len(page['events'])>100:raise QueueUnavailable('invalid page envelope')
+        events=page['events'];end=page['next_after']
+        if (events and end<after+len(events)) or (not events and (end!=after or page['has_more'])):raise QueueUnavailable('invalid page cursor')
+        payloads=[self._event(e) for e in events]
+        if len({e['event_id'] for e in events})!=len(events):raise QueueUnavailable('duplicate event in page')
+        digest=hashlib.sha256(json.dumps(page,allow_nan=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        with self._db() as c:
+            cp=self._checkpoint(c)
+            if cp['cursor']!=after:
+                if cp['cursor']==end and cp['last_after']==after and cp['last_digest']==digest:return {'status':'replayed','cursor':end,'inserted':0}
+                raise QueueUnavailable('checkpoint conflict')
+            if not events:return {'status':'idle','cursor':after,'inserted':0}
+            if cp['event_count']+len(events)>self.max_events:raise QueueUnavailable('inbox retention capacity')
+            for e,payload in zip(events,payloads):
+                if c.execute('SELECT 1 FROM inbox_event WHERE event_id=?',(e['event_id'],)).fetchone():raise QueueUnavailable('event replay outside checkpoint')
+                old=c.execute('SELECT status FROM inbox_task WHERE task_ref=?',(e['task_ref'],)).fetchone()
+                if (old['status'] if old else None)!=e['previous']:raise QueueUnavailable('task transition conflict')
+                c.execute('INSERT INTO inbox_event VALUES(?,?,?)',(e['event_id'],e['task_ref'],payload))
+                c.execute('INSERT INTO inbox_task VALUES(?,?) ON CONFLICT(task_ref) DO UPDATE SET status=excluded.status',(e['task_ref'],e['status']))
+            c.execute('UPDATE inbox_checkpoint SET cursor=?,event_count=?,last_after=?,last_digest=? WHERE singleton=1',(end,cp['event_count']+len(events),after,digest))
+            return {'status':'committed','cursor':end,'inserted':len(events)}
+    def tick(self,queue,*,limit=50):
+        after=self.cursor()
+        page=export_transition_page(queue,self.owner,after=after,limit=limit,authorize=self.authorize,key=self.key)
+        return self.apply_page(after,page)

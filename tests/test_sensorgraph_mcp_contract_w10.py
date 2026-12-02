@@ -34,6 +34,11 @@ EXPECTED_MCP_TOOLS = frozenset(
     }
 )
 
+# Separately reviewed source declarations; historical r22 stays unchanged.
+OBSERVED_EXPANDED_TOOLS = EXPECTED_MCP_TOOLS | frozenset({
+    "sg_utilization_report", "sg_capacity", "sg_capacity_breakdown", "sg_lease_detail",
+})
+
 # Tools/verbs that would break the read-only boundary if offered by the MCP surface.
 WRITE_TOOLS = frozenset(
     {
@@ -61,16 +66,17 @@ def _mcp_tool_names(src: str) -> set[str]:
     fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "available_tools")
     names: set[str] = set()
     for node in ast.walk(fn):
-        if isinstance(node, ast.Attribute) and node.attr == "extend":
-            for arg in node.args:
-                if isinstance(arg, (ast.Tuple, ast.List, ast.Set)):
-                    names.update(
-                        elt.value for elt in arg.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                    )
-                elif isinstance(arg, (ast.ListComp, ast.GeneratorExp)):
-                    for sub in ast.walk(arg):
-                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            names.add(sub.value)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "extend":
+            assert len(node.args) == 1 and not node.keywords, "unsupported dynamic tool registration"
+            arg = node.args[0]
+            assert isinstance(arg, (ast.Tuple, ast.List, ast.Set)), "unsupported dynamic tool registration"
+            for elt in arg.elts:
+                if isinstance(elt, ast.Name):
+                    names.add(elt.id)
+                elif isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    names.add(elt.value)
+                else:
+                    raise AssertionError("unresolved tool declaration")
     return names
 
 
@@ -104,11 +110,17 @@ def test_reviewed_mcp_source_if_present():
         pytest.skip(f"reviewed MCP source not present: {SG_COORD_SRC}")
     src = SG_COORD_SRC.read_text(encoding="utf-8")
     names = _mcp_tool_names(src)
-    if names:  # only enforce when the AST actually registered a tool surface
-        assert names == set(EXPECTED_MCP_TOOLS)
+    assert names in (set(EXPECTED_MCP_TOOLS), set(OBSERVED_EXPANDED_TOOLS)), f"unexpected declared tool surface: {sorted(names)}"
+    assert not names & WRITE_TOOLS
     defined = {node.name for node in ast.parse(src).body if isinstance(node, ast.FunctionDef)}
     assert not defined & WRITE_TOOLS
     assert not [n for n in defined if re.search(r"write|insert|delete|shell", n, re.I)]
+
+
+def test_ast_registration_extracts_actual_callable_names_and_rejects_dynamic_registration():
+    assert _mcp_tool_names("def available_tools():\n    tools=[]\n    tools.extend((sg_status, sg_query))\n    return tools\n") == {"sg_status", "sg_query"}
+    with pytest.raises(AssertionError):
+        _mcp_tool_names("def available_tools():\n    tools=[]\n    tools.extend(get_tools())\n    return tools\n")
 
 
 def test_x1_370_boundary():
