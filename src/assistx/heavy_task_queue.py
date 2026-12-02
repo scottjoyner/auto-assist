@@ -118,6 +118,9 @@ class HeavyTaskQueue:
         now=time.time()
         with self._db() as c:
             self._expire(c,now)
+            # A crashed or uncertain worker cannot silently consume another
+            # task under the same identity. An operator must reconcile custody.
+            if c.execute("SELECT 1 FROM heavy_request WHERE worker=? AND status IN ('running','hold') LIMIT 1",(worker,)).fetchone():return None
             r=c.execute("SELECT * FROM heavy_request WHERE status='queued' ORDER BY created,id LIMIT 1").fetchone()
             if not r:return None
             token=secrets.token_hex(32)
@@ -177,3 +180,16 @@ class HeavyTaskQueue:
             self._expire(c,time.time())
             if c.execute('SELECT 1 FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone() is None:return None
             return [dict(row) for row in c.execute('SELECT previous,status,observed_at FROM heavy_transition WHERE task_id=? ORDER BY seq',(ident,))]
+
+
+    def health(self):
+        """Aggregate installer-facing custody health, never prompts or owner IDs."""
+        with self._db() as c:
+            self._expire(c,time.time())
+            states={row['status']:row['n'] for row in c.execute('SELECT status,count(*) AS n FROM heavy_request GROUP BY status')}
+            active=sum(states.get(key,0) for key in ('queued','running','hold'))
+            retained=sum(states.values())
+            return {'states':states,'active':active,'active_limit':self.total,
+                    'retained':retained,'retained_limit':self.retained,
+                    'accepting_capacity':active<self.total and retained<self.retained,
+                    'unresolved_claims':states.get('hold',0)}
