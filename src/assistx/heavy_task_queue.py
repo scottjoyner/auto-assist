@@ -54,6 +54,7 @@ class HeavyTaskQueue:
             c.execute('CREATE TABLE IF NOT EXISTS heavy_plan_origin (plan_id TEXT PRIMARY KEY,original_digest TEXT NOT NULL,planner_receipt TEXT NOT NULL,FOREIGN KEY(plan_id) REFERENCES heavy_plan(id))')
             c.execute('CREATE TABLE IF NOT EXISTS heavy_plan_node (plan_id TEXT NOT NULL,name TEXT NOT NULL,task_id TEXT NOT NULL UNIQUE,PRIMARY KEY(plan_id,name),FOREIGN KEY(plan_id) REFERENCES heavy_plan(id),FOREIGN KEY(task_id) REFERENCES heavy_request(id))')
             c.execute('CREATE TABLE IF NOT EXISTS heavy_dependency (task_id TEXT NOT NULL,predecessor TEXT NOT NULL,PRIMARY KEY(task_id,predecessor),FOREIGN KEY(task_id) REFERENCES heavy_request(id),FOREIGN KEY(predecessor) REFERENCES heavy_request(id))')
+            c.execute('CREATE INDEX IF NOT EXISTS heavy_dependency_predecessor ON heavy_dependency(predecessor,task_id)')
             c.execute('''CREATE TRIGGER IF NOT EXISTS heavy_created AFTER INSERT ON heavy_request
                 BEGIN INSERT INTO heavy_transition(task_id,previous,status,observed_at)
                 VALUES(NEW.id,NULL,NEW.status,NEW.created); END''')
@@ -136,23 +137,48 @@ class HeavyTaskQueue:
             r=c.execute('SELECT * FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone()
             return self._view(r) if r else None
 
-    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None):
+    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None,priority_age_seconds=None):
         if not isinstance(worker,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',worker) or authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+        if priority_age_seconds is not None and (type(priority_age_seconds) is not int or not 1<=priority_age_seconds<=300):raise ValueError('invalid scheduling age bound')
         with self._db() as c:
             if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
-            self._expire(c,time.time())
+            now=time.time();self._expire(c,now)
             # A crashed or uncertain worker cannot silently consume another
             # task under the same identity. An operator must reconcile custody.
             if c.execute("SELECT 1 FROM heavy_request WHERE worker=? AND status IN ('running','hold') LIMIT 1",(worker,)).fetchone():return None
             if capabilities is not None and not isinstance(capabilities,WorkerCapabilities):raise ValueError('invalid worker capability declaration')
             labels_json=json.dumps(capabilities.labels if capabilities else ())
             context=capabilities.context_tokens if capabilities else 0
-            r=c.execute("""SELECT q.* FROM heavy_request q LEFT JOIN heavy_task_policy policy ON policy.task_id=q.id WHERE q.status='queued'
+            eligible="""SELECT q.* FROM heavy_request q LEFT JOIN heavy_task_policy policy ON policy.task_id=q.id WHERE q.status='queued'
                 AND (policy.task_id IS NULL OR (policy.required_context<=? AND NOT EXISTS (SELECT 1 FROM json_each(policy.capabilities) required WHERE required.value NOT IN (SELECT value FROM json_each(?)))))
                 AND NOT EXISTS (SELECT 1 FROM heavy_dependency d JOIN heavy_request p ON p.id=d.predecessor
-                    LEFT JOIN heavy_artifact a ON a.task_id=p.id WHERE d.task_id=q.id AND (?=0 OR p.owner<>q.owner OR p.status<>'completed' OR a.ref IS NULL))
-                ORDER BY q.created,q.id LIMIT 1""",(context,labels_json,int(allow_dependencies is True))).fetchone()
+                    LEFT JOIN heavy_artifact a ON a.task_id=p.id WHERE d.task_id=q.id AND (?=0 OR p.owner<>q.owner OR p.status<>'completed' OR a.ref IS NULL))"""
+            args=(context,labels_json,int(allow_dependencies is True))
+            if priority_age_seconds is None:
+                r=c.execute(eligible+' ORDER BY q.created,q.id LIMIT 1',args).fetchone()
+            else:
+                # Owner plans are limited to eight nodes. UNION deduplicates paths;
+                # walk only same-plan queued descendants, never the archive graph.
+                # Once aged, FIFO wins over criticality to bound priority inversion.
+                r=c.execute("""WITH RECURSIVE eligible AS ("""+eligible+"""),
+                    walk(root,node,depth) AS (
+                        SELECT id,id,0 FROM eligible
+                        UNION
+                        SELECT w.root,d.task_id,w.depth+1 FROM walk w
+                        JOIN heavy_dependency d ON d.predecessor=w.node
+                        JOIN heavy_request child ON child.id=d.task_id AND child.status='queued'
+                        JOIN heavy_plan_node parent ON parent.task_id=w.node
+                        JOIN heavy_plan_node next ON next.task_id=child.id AND next.plan_id=parent.plan_id
+                        WHERE w.depth<7),
+                    critical AS (SELECT root,max(depth) depth,count(DISTINCT node)-1 descendants FROM walk GROUP BY root)
+                    SELECT e.* FROM eligible e JOIN critical k ON k.root=e.id
+                    ORDER BY CASE WHEN e.created<=? THEN 0 ELSE 1 END,
+                        CASE WHEN e.created<=? THEN 0 ELSE k.depth END DESC,
+                        CASE WHEN e.created<=? THEN 0 ELSE k.descendants END DESC,
+                        e.created,e.id LIMIT 1""",(*args,*([now-priority_age_seconds]*3))).fetchone()
             if not r:return None
+            if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+            if r['deadline']<=time.time():return None
             token=secrets.token_hex(32)
             c.execute("UPDATE heavy_request SET status='running',worker=?,claim_hash=? WHERE id=? AND status='queued'",(worker,hashlib.sha256(token.encode()).hexdigest(),r['id']))
             return {'task_id':r['id'],'owner':r['owner'],'query':r['query'],'deadline_at':r['deadline'],'claim_token':token}

@@ -14,7 +14,7 @@ from .lfm3_agent_canary import ToolUnavailable
 
 class QueuedHeavyExecutor:
     def __init__(self,*,pin,resolve,complete,tokenize,context_provider,authorize_owner,
-                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,dependency_provider=None,capability_labels=(),usage_meter=None):
+                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,dependency_provider=None,capability_labels=(),usage_meter=None,priority_age_seconds=None):
         self.pin=pin;self.resolve=resolve;self.complete=complete;self.tokenize=tokenize
         self.context_provider=context_provider;self.authorize_owner=authorize_owner
         self.context_tokens=context_tokens;self.output_tokens=output_tokens;self.seconds=seconds
@@ -24,6 +24,8 @@ class QueuedHeavyExecutor:
         self.dependency_provider=dependency_provider;self.dependency_aware=callable(dependency_provider)
         self.capabilities=WorkerCapabilities(capability_labels,context_tokens)
         self.usage_meter=usage_meter
+        if priority_age_seconds is not None and (type(priority_age_seconds) is not int or not 1<=priority_age_seconds<=300):raise ValueError('invalid scheduling age bound')
+        self.priority_age_seconds=priority_age_seconds
         self.minimum_output_tokens=output_tokens if minimum_output_tokens is None else minimum_output_tokens
         if type(self.minimum_output_tokens) is not int or not 1<=self.minimum_output_tokens<=output_tokens:raise ValueError('invalid output floor')
     def __call__(self,owner,task_id,query,remaining):

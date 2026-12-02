@@ -19,7 +19,7 @@ class NativeHeavyLane:
     def __init__(self,*,queue,ledger,marker_dir,pin,resolve,authorize_runtime,
                  runtime_identity,request,launch_argv,memory_ready,profile,
                  context_provider,authorize_owner,authorize_worker,worker_ids,
-                 output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,capability_labels=()):
+                 output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,capability_labels=(),priority_age_seconds=30):
         if not isinstance(profile,NativeProfile) or ledger.capacity!=profile.slots or ledger.runtime_id!=pin.runtime_instance_id:
             raise ValueError('owner profile/ledger mismatch')
         if type(output_tokens) is not int or not 1<=output_tokens<profile.context_per_slot or type(seconds) not in (int,float) or not 0<seconds<=300:
@@ -55,7 +55,7 @@ class NativeHeavyLane:
         self.usage=TaskUsageMeter(queue,authorize_owner=authorize_owner)
         executor=QueuedHeavyExecutor(pin=pin,resolve=resolve,complete=self.broker,tokenize=tokenize,
             context_provider=context_provider,authorize_owner=authorize_owner,context_tokens=profile.context_per_slot,
-            output_tokens=output_tokens,seconds=seconds,reviewer=reviewer,minimum_output_tokens=minimum_output_tokens,dependency_provider=self.plans.dependency_tool,capability_labels=capability_labels,usage_meter=self.usage)
+            output_tokens=output_tokens,seconds=seconds,reviewer=reviewer,minimum_output_tokens=minimum_output_tokens,dependency_provider=self.plans.dependency_tool,capability_labels=capability_labels,usage_meter=self.usage,priority_age_seconds=priority_age_seconds)
         self.supervisor=HeavyWorkerSupervisor(queue,[Worker(w,executor) for w in worker_ids],
             authorize_worker=authorize_worker,authorize_owner=authorize_owner,ready=self.ready)
 
