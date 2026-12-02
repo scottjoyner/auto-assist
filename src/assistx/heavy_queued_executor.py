@@ -9,11 +9,12 @@ import time
 from .heavy_result_review import IndependentModelReview,_REVIEW_ACTION
 from .heavy_deterministic_verification import check_integer_sum,apply_integer_sum_check
 from .heavy_worker_loop import run_heavy_worker
+from .heavy_capability import WorkerCapabilities
 from .lfm3_agent_canary import ToolUnavailable
 
 class QueuedHeavyExecutor:
     def __init__(self,*,pin,resolve,complete,tokenize,context_provider,authorize_owner,
-                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,dependency_provider=None):
+                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,dependency_provider=None,capability_labels=()):
         self.pin=pin;self.resolve=resolve;self.complete=complete;self.tokenize=tokenize
         self.context_provider=context_provider;self.authorize_owner=authorize_owner
         self.context_tokens=context_tokens;self.output_tokens=output_tokens;self.seconds=seconds
@@ -21,6 +22,7 @@ class QueuedHeavyExecutor:
             raise ValueError('invalid independent reviewer')
         self.reviewer=reviewer
         self.dependency_provider=dependency_provider;self.dependency_aware=callable(dependency_provider)
+        self.capabilities=WorkerCapabilities(capability_labels,context_tokens)
         self.minimum_output_tokens=output_tokens if minimum_output_tokens is None else minimum_output_tokens
         if type(self.minimum_output_tokens) is not int or not 1<=self.minimum_output_tokens<=output_tokens:raise ValueError('invalid output floor')
     def __call__(self,owner,task_id,query,remaining):

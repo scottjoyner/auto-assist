@@ -55,3 +55,16 @@ def test_corrupt_dependency_does_not_dispatch(queue):
     with sqlite3.connect(queue.path) as db:db.execute("UPDATE heavy_artifact SET payload='{}'")
     ex=QueuedHeavyExecutor(pin=T.pin,resolve=lambda _:T,complete=lambda *_:pytest.fail('unsafe dispatch'),tokenize=lambda _:100,context_provider=lambda *_:('',{}),authorize_owner=ALLOW,dependency_provider=p.dependency_tool)
     assert run_one(queue,'w1',authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True,execute=ex)['status']=='hold'
+
+
+def test_capability_requirements_fence_claims_before_dispatch(queue):
+    from assistx.heavy_capability import WorkerCapabilities
+    p=HeavyTaskPlans(queue,authorize_owner=ALLOW)
+    n=[{'name':'research','query':'large context','depends_on':[]}]
+    requirement=WorkerCapabilities(('long-context','graph'),131072)
+    plan=p.submit('a','cap',n,ready=lambda:True,requirements={'research':requirement})
+    assert queue.claim('legacy',authorize=ALLOW) is None
+    assert queue.claim('short',authorize=ALLOW,capabilities=WorkerCapabilities(('long-context','graph'),32768)) is None
+    assert queue.claim('missing-tool',authorize=ALLOW,capabilities=WorkerCapabilities(('long-context',),131072)) is None
+    assert queue.claim('qualified',authorize=ALLOW,capabilities=WorkerCapabilities(('long-context','graph','review'),131072))['task_id']==plan['nodes'][0]['task_id']
+    with pytest.raises(QueueConflict):p.submit('a','cap',n,ready=lambda:True,requirements={'research':WorkerCapabilities(('graph',),32768)})

@@ -12,6 +12,7 @@ import time
 import uuid
 from .heavy_task_queue import QueueConflict,QueueUnavailable
 from .heavy_worker_loop import ReadTool
+from .heavy_capability import WorkerCapabilities
 
 _LABEL=re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,31}\Z')
 _TERMINAL={'completed','partial','blocked','cancelled','expired'}
@@ -40,15 +41,24 @@ class HeavyTaskPlans:
         owner=self.queue._owner(owner)
         if self.authorize_owner(owner) is not True:raise QueueUnavailable('plan owner not authorized')
         return owner
-    def submit(self,owner,key,nodes,*,ready):
+    def submit(self,owner,key,nodes,*,ready,original_digest=None,planner_receipt=None,requirements=None):
         owner=self._owner(owner);nodes=validate_plan(nodes)
         if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',key):raise ValueError('invalid plan key')
-        digest=hashlib.sha256(_canonical(nodes).encode()).hexdigest()
+        if (original_digest is None)!=(planner_receipt is None) or (original_digest is not None and (not isinstance(original_digest,str) or not re.fullmatch(r'[0-9a-f]{64}',original_digest) or not isinstance(planner_receipt,str) or not planner_receipt or len(planner_receipt)>256)):
+            raise ValueError('invalid plan provenance')
+        requirements={} if requirements is None else requirements
+        if not isinstance(requirements,dict) or not set(requirements)<={n['name'] for n in nodes} or any(not isinstance(v,WorkerCapabilities) for v in requirements.values()):raise ValueError('invalid installer capability policy')
+        policy={name:{'labels':v.labels,'context_tokens':v.context_tokens} for name,v in requirements.items()}
+        # Preserve historical plan digests when no policy is specified.
+        digest=hashlib.sha256(_canonical({'nodes':nodes,'requirements':policy} if policy else nodes).encode()).hexdigest()
         with self.queue._db() as c:
             self._owner(owner);now=time.time();self.queue._expire(c,now)
             old=c.execute('SELECT id,digest FROM heavy_plan WHERE owner=? AND idem=?',(owner,key)).fetchone()
             if old:
-                if not hmac.compare_digest(old['digest'],digest):raise QueueConflict('plan idempotency conflict')
+                origin=c.execute('SELECT original_digest FROM heavy_plan_origin WHERE plan_id=?',(old['id'],)).fetchone()
+                if original_digest is not None:
+                    if origin is None or not hmac.compare_digest(origin['original_digest'],original_digest):raise QueueConflict('original request conflict')
+                elif origin is not None or not hmac.compare_digest(old['digest'],digest):raise QueueConflict('plan idempotency conflict')
                 return self._view(c,owner,old['id'])
             if ready() is not True:raise QueueUnavailable('plan capacity unavailable')
             self._owner(owner)
@@ -57,14 +67,26 @@ class HeavyTaskPlans:
             ident=uuid.uuid4().hex;ids={n['name']:uuid.uuid4().hex for n in nodes}
             now=time.time();deadline=now+self.queue.ttl
             c.execute('INSERT INTO heavy_plan VALUES(?,?,?,?,?,?)',(ident,owner,key,digest,now,deadline))
+            if original_digest is not None:c.execute('INSERT INTO heavy_plan_origin VALUES(?,?,?)',(ident,original_digest,planner_receipt))
             for n in nodes:
                 task=ids[n['name']];query=n['query'];idem='plan:'+ident+':'+n['name']
                 c.execute("INSERT INTO heavy_request(id,owner,idem,digest,query,status,created,deadline) VALUES(?,?,?,?,?,'queued',?,?)",(task,owner,idem,hashlib.sha256(query.encode()).hexdigest(),query,now,deadline))
                 c.execute('INSERT INTO heavy_plan_node VALUES(?,?,?)',(ident,n['name'],task))
+                if n['name'] in requirements:
+                    requirement=requirements[n['name']]
+                    c.execute('INSERT INTO heavy_task_policy VALUES(?,?,?)',(task,requirement.context_tokens,json.dumps(requirement.labels)))
             for n in nodes:
                 for dep in n['depends_on']:c.execute('INSERT INTO heavy_dependency VALUES(?,?)',(ids[n['name']],ids[dep]))
             self._owner(owner)
             return self._view(c,owner,ident)
+    def lookup_original(self,owner,key,digest):
+        owner=self._owner(owner)
+        with self.queue._db() as c:
+            self.queue._expire(c,time.time())
+            row=c.execute('SELECT p.id,o.original_digest FROM heavy_plan p LEFT JOIN heavy_plan_origin o ON o.plan_id=p.id WHERE p.owner=? AND p.idem=?',(owner,key)).fetchone()
+            if row is None:return None
+            if row['original_digest'] is None or not hmac.compare_digest(row['original_digest'],digest):raise QueueConflict('original request conflict')
+            result=self._view(c,owner,row['id']);self._owner(owner);return result
     def _view(self,c,owner,ident):
         plan=c.execute('SELECT id,created,deadline FROM heavy_plan WHERE id=? AND owner=?',(ident,owner)).fetchone()
         if plan is None:return None

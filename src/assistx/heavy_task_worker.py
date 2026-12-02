@@ -12,7 +12,7 @@ from .heavy_task_queue import QueueUnavailable
 def run_one(queue, worker, *, authorize_worker, authorize_owner, ready, execute):
     if authorize_worker(worker) is not True or ready() is not True:
         raise QueueUnavailable('worker not ready')
-    claim=queue.claim(worker,authorize=authorize_worker,allow_dependencies=getattr(execute,"dependency_aware",False) is True)
+    claim=queue.claim(worker,authorize=authorize_worker,allow_dependencies=getattr(execute,"dependency_aware",False) is True,capabilities=getattr(execute,"capabilities",None))
     if claim is None:return None
     task_id=claim['task_id']
     def hold(reason):
