@@ -17,6 +17,7 @@ class ReadTool:
     description: str
     call: Callable[[], dict]
     required: bool = False
+    complete_evidence: Callable[[dict], bool] | None = None
 
 
 def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
@@ -41,7 +42,11 @@ def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
                 raise RuntimeError('evidence authority unavailable')
             evidence=tool.call()
             if not isinstance(evidence,dict) or len(json.dumps(evidence,allow_nan=False).encode())>32768:raise ValueError('invalid evidence')
-            observations.append({'action':action,'status':'ok','data':evidence})
+            if time.monotonic()>=deadline or resolve(target.pin)!=target:
+                raise RuntimeError('evidence authority changed')
+            complete_evidence=tool.complete_evidence
+            status='ok' if complete_evidence is None or complete_evidence(evidence) is True else 'partial'
+            observations.append({'action':action,'status':status,'data':evidence})
         except Exception:
             observations.append({'action':action,'status':'unavailable'})
     # Only the trusted installer can require a tool. Retrieve required evidence
@@ -82,8 +87,9 @@ def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
             if action=='final':
                 if body['max_tokens']!=output_tokens:
                     observations.append({'action':'__output_reservation__','status':'ok','data':{'requested_output_tokens':output_tokens,'reserved_output_tokens':body['max_tokens'],'measured_input_tokens':measured,'context_tokens':context_tokens}})
-                if not decoded['answer'].strip() or len(decoded['answer'])>65536:return result('partial','invalid_final')
-                return result('partial' if any(x['status']!='ok' for x in observations) else 'completed',None,decoded['answer'])
+                if not decoded['answer'].strip() or len(decoded['answer'].encode())>65536 or re.search(r'<\s*/?\s*(think|analysis|reasoning)\b',decoded['answer'],re.I):return result('partial','invalid_final')
+                incomplete=any(x['status']!='ok' for x in observations)
+                return result('partial' if incomplete else 'completed','evidence_incomplete' if incomplete else None,decoded['answer'])
             if action not in available or decoded['answer']:return result('partial','invalid_model_action')
             observe(action)
         except Exception:

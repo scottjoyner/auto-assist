@@ -62,7 +62,7 @@ class QueuedHeavyExecutor:
         if self.reviewer is not None and result['status']=='completed':
             def authorized():return resolve(self.pin)==target
             review_complete=None if self.usage_meter is None else self.usage_meter.wrap(owner,task_id,self.reviewer.complete,role='review')
-            review,receipt=self.reviewer(primary=target,query=query,context=context,result=result,authorize=authorized,remaining=deadline-time.monotonic(),complete_override=review_complete)
+            review,receipt=self.reviewer(primary=target,query=query,context=context,result=result,authorize=authorized,remaining=deadline-time.monotonic(),complete_override=review_complete,owner=owner)
             if not authorized():raise ToolUnavailable('identity_mismatch')
             if receipt:result['receipts'].append(receipt)
             result['observations'].append({'action':_REVIEW_ACTION,'status':'ok' if review['verdict']!='unavailable' else 'unavailable','data':review})

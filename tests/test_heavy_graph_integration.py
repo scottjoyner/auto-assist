@@ -68,3 +68,48 @@ def test_graph_ranking_preserves_complete_records_under_byte_cap():
     assert 0<r['coverage']['included_count']<8
     assert all(len(x['trace_name'])==120 for x in r['pages'][0]['records'])
     assert len(json.dumps(r,ensure_ascii=False,separators=(',',':')).encode())<=1800
+
+@pytest.mark.parametrize('case',['empty_selection','empty_page','truncated','omitted','full'])
+def test_required_graph_coverage_drives_durable_outcome(queue,case):
+    from assistx.heavy_queued_executor import QueuedHeavyExecutor
+    from assistx.heavy_task_worker import run_one
+    from assistx.lfm3_admitted_runner import BrokerResult
+    from test_heavy_queued_executor import T
+    def read(args,_):
+        p=page(args['value'])
+        if case=='empty_page':p['results']=[]
+        if case=='truncated':p['truncated']=True
+        if case=='omitted':p['results'].append(dict(node(args['value']),node_id='other'))
+        return p
+    g=GraphContext(read_slice=read,select_traces=lambda *_:[] if case=='empty_selection' else ['trace-1'],authorize_owner=ALLOW,authorize_trace=lambda *_:True,record_limit=1)
+    task=queue.submit('a','graph','inspect trace')
+    def complete(target,body,seconds):
+        obs=json.loads(body['messages'][1]['content'])['observations'][0]
+        assert obs['status']==('ok' if case=='full' else 'partial')
+        assert obs['data']['coverage']['complete_selected_scope'] is (case=='full')
+        return BrokerResult(target,'{"action":"final","answer":"candidate"}','stop','receipt',True)
+    ex=QueuedHeavyExecutor(pin=T.pin,resolve=lambda _:T,complete=complete,tokenize=lambda _:100,context_provider=g,authorize_owner=ALLOW)
+    result=run_one(queue,'worker',authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True,execute=ex)
+    artifact=queue.artifact('a',task['task_id'])['artifact']
+    assert result['status']==('completed' if case=='full' else 'partial')
+    assert artifact['receipts']==['receipt'] and artifact['reason']==(None if case=='full' else 'evidence_incomplete')
+    assert 'coverage' in artifact['observations'][0]['data']
+
+
+def test_unicode_graph_evidence_meets_actual_wire_budget():
+    def read(args,_):
+        t=args['value'];p=page(t);p['results']=[dict(node(t),node_id=str(i),trace_name='界'*120) for i in range(8)];return p
+    g=GraphContext(read_slice=read,select_traces=lambda *_:['trace-1'],authorize_owner=ALLOW,authorize_trace=lambda *_:True,evidence_bytes=2500)
+    r=g('a','query')[1]['sensorgraph_evidence'].call()
+    assert len(json.dumps(r,allow_nan=False).encode())<=2500
+    assert 0<r['coverage']['included_count']<8 and not r['coverage']['complete_selected_scope']
+
+
+def test_graph_revocation_during_ranking_never_returns_evidence(monkeypatch):
+    import assistx.heavy_graph_context as module
+    allowed=[True];rank=module._rank_pages
+    def revoke(*a):
+        r=rank(*a);allowed[0]=False;return r
+    monkeypatch.setattr(module,'_rank_pages',revoke)
+    g=GraphContext(read_slice=lambda args,_:page(args['value']),select_traces=lambda *_:['trace-1'],authorize_owner=ALLOW,authorize_trace=lambda *_:allowed[0])
+    with pytest.raises(ToolUnavailable):g('a','query')[1]['sensorgraph_evidence'].call()

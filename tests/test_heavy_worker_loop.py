@@ -73,3 +73,8 @@ def test_tokenization_revocation_prevents_dispatch():
     current=[T]
     def tokenize(_):current[0]=replace(T,generation=2);return 100
     assert run([],resolve=lambda _:current[0],tokenize=tokenize)['reason']=='admission_changed'
+
+
+def test_decoded_reasoning_and_utf8_answer_budget():
+    assert run([],complete=lambda *_:BrokerResult(T,r'{"action":"final","answer":"\u003cthink\u003eprivate\u003c/think\u003e"}','stop','r',False))['reason']=='invalid_final'
+    assert run([],complete=lambda *_:BrokerResult(T,json.dumps({'action':'final','answer':'界'*22000},ensure_ascii=False),'stop','r',False))['reason']=='invalid_final'

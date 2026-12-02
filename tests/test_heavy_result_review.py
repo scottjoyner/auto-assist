@@ -14,8 +14,8 @@ V=AdmittedTarget(RuntimePin('review','r2','m2','sha256:'+'b'*64),'review-model',
 def primary(t,b,s):
     return BrokerResult(t,'{"action":"final","answer":"11"}','stop','primary-receipt',True)
 
-def reviewer(complete,tokenize=lambda _:100,pin=V.pin):
-    return IndependentModelReview(pin=pin,resolve=lambda _:V,complete=complete,tokenize=tokenize,context_tokens=131072)
+def reviewer(complete,tokenize=lambda _:100,pin=V.pin,authorize_disclosure=lambda *_:True):
+    return IndependentModelReview(pin=pin,resolve=lambda _:V,complete=complete,tokenize=tokenize,context_tokens=131072,authorize_disclosure=authorize_disclosure)
 
 def executor(review):
     return QueuedHeavyExecutor(pin=P.pin,resolve=lambda _:P,complete=primary,tokenize=lambda _:100,context_provider=lambda o,q:('original authorized context',{'read':ReadTool('required',lambda:{'ready':8,'blocked':3},required=True)}),authorize_owner=ALLOW,reviewer=review)
@@ -55,3 +55,33 @@ def test_invalid_review_output_not_published_as_supported(queue):
     r=run_one(queue,'w',authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True,execute=executor(reviewer(lambda t,*_:BrokerResult(t,'{"verdict":"supported","finding":"<think>private</think>"}','stop','review-receipt',False))))
     assert r['status']=='partial'
     artifact=queue.artifact('a',a['task_id'])['artifact'];assert artifact['observations'][-1]['data']['reason']=='review_invalid_output' and 'private' not in str(artifact)
+
+@pytest.mark.parametrize('policy',[None,lambda *_:False,lambda *_:1])
+def test_review_disclosure_denied_before_even_tokenizer(queue,policy):
+    a=queue.submit('a','1','sum counts')
+    r=run_one(queue,'w',authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True,execute=executor(reviewer(lambda *_:pytest.fail('review dispatch'),lambda *_:pytest.fail('tokenizer disclosure'),authorize_disclosure=policy)))
+    assert r['status']=='partial'
+    artifact=queue.artifact('a',a['task_id'])['artifact'];assert artifact['receipts']==['primary-receipt'];assert artifact['observations'][-1]['data']['reason']=='review_disclosure_denied'
+
+
+def test_review_disclosure_revocation_after_tokenization(queue):
+    a=queue.submit('a','1','sum counts');allowed=[True]
+    def permit(owner,target,payload):
+        assert owner=='a' and target==V and json.loads(payload)['context']=='original authorized context'
+        return allowed[0]
+    def tokenize(_):allowed[0]=False;return 100
+    r=run_one(queue,'w',authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True,execute=executor(reviewer(lambda *_:pytest.fail('revoked dispatch'),tokenize,authorize_disclosure=permit)))
+    assert r['status']=='partial' and queue.artifact('a',a['task_id'])['artifact']['receipts']==['primary-receipt']
+
+
+def test_review_disclosure_revocation_after_dispatch_holds(queue):
+    a=queue.submit('a','1','sum counts');allowed=[True]
+    def complete(t,*_):allowed[0]=False;return BrokerResult(t,'{"verdict":"supported","finding":"ok"}','stop','review-receipt',False)
+    r=run_one(queue,'w',authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True,execute=executor(reviewer(complete,authorize_disclosure=lambda *_:allowed[0])))
+    assert r['status']=='hold' and queue.artifact('a',a['task_id']) is None
+
+
+def test_decoded_review_reasoning_is_never_persisted(queue):
+    a=queue.submit('a','1','sum counts')
+    r=run_one(queue,'w',authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True,execute=executor(reviewer(lambda t,*_:BrokerResult(t,r'{"verdict":"supported","finding":"\u003cthink\u003eprivate\u003c/think\u003e"}','stop','review-receipt',False))))
+    assert r['status']=='partial' and 'private' not in str(queue.artifact('a',a['task_id']))
