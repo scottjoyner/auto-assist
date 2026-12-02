@@ -120,13 +120,22 @@ def _canonical_schema(value):
         return value
     normalized={key:_canonical_schema(item) for key,item in value.items()}
     values=normalized.get("enum")
-    if "const" not in normalized and isinstance(values,list) and len(values)==1:
-        normalized["const"]=normalized.pop("enum")[0]
+    if isinstance(values,list) and len(values)==1:
+        literal=values[0]
+        if "const" not in normalized:
+            normalized["const"]=normalized.pop("enum")[0]
+        elif type(normalized["const"]) is type(literal) and normalized["const"]==literal:
+            # Pydantic 2.8.2 emits both const and its redundant singleton enum.
+            # Preserve contradictory or differently typed constraints.
+            normalized.pop("enum")
     return normalized
 
 
 def test_singleton_literal_normalization_does_not_hide_contract_drift():
     assert _canonical_schema({"type":"string","enum":["a"]}) == _canonical_schema({"type":"string","const":"a"})
+    assert _canonical_schema({"type":"string","enum":["a"],"const":"a"}) == _canonical_schema({"type":"string","const":"a"})
+    assert _canonical_schema({"type":"string","enum":["b"],"const":"a"}) != _canonical_schema({"type":"string","const":"a"})
+    assert _canonical_schema({"enum":[True],"const":1}) != _canonical_schema({"const":1})
     assert _canonical_schema({"type":"string","enum":["a","b"]}) != _canonical_schema({"type":"string","const":"a"})
     assert _canonical_schema({"type":"string","enum":["a"]}) != _canonical_schema({"type":"string","const":"b"})
     assert _canonical_schema({"type":"string","enum":["a"],"maxLength":4}) != _canonical_schema({"type":"string","const":"a","maxLength":5})
