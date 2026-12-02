@@ -59,6 +59,9 @@ class HeavyTaskQueue:
             c.execute('CREATE TABLE IF NOT EXISTS heavy_group_worker (worker TEXT PRIMARY KEY,group_name TEXT NOT NULL,FOREIGN KEY(group_name) REFERENCES heavy_resource_group(name))')
             c.execute('CREATE INDEX IF NOT EXISTS heavy_group_worker_group ON heavy_group_worker(group_name,worker)')
             c.execute('CREATE INDEX IF NOT EXISTS heavy_request_worker_state ON heavy_request(worker,status)')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_worker_exploration (worker TEXT PRIMARY KEY,skipped INTEGER NOT NULL CHECK(skipped BETWEEN 0 AND 3),selected INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(worker) REFERENCES heavy_group_worker(worker))')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_retired_worker (worker TEXT PRIMARY KEY,retired_at REAL NOT NULL,task_id TEXT NOT NULL,FOREIGN KEY(task_id) REFERENCES heavy_request(id))')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_hold_reconciliation (task_id TEXT PRIMARY KEY,digest TEXT NOT NULL,payload TEXT NOT NULL,FOREIGN KEY(task_id) REFERENCES heavy_request(id))')
             c.execute('''CREATE TRIGGER IF NOT EXISTS heavy_created AFTER INSERT ON heavy_request
                 BEGIN INSERT INTO heavy_transition(task_id,previous,status,observed_at)
                 VALUES(NEW.id,NULL,NEW.status,NEW.created); END''')
@@ -166,9 +169,24 @@ class HeavyTaskQueue:
                 FROM heavy_resource_group g LEFT JOIN heavy_group_worker w ON w.group_name=g.name
                 LEFT JOIN heavy_request q ON q.worker=w.worker AND q.status IN ('running','hold')
                 GROUP BY g.name,g.capacity ORDER BY g.name""")]
-    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None,priority_age_seconds=None,task_id=None,authorize_owner=None,resource_group=None,group_budget=None):
+    def worker_scheduling_state(self,workers):
+        """Trusted scheduler-only availability and bounded exploration counters."""
+        if not isinstance(workers,(tuple,list)) or not 1<=len(workers)<=16 or len(set(workers))!=len(workers) or any(not isinstance(w,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',w) for w in workers):raise ValueError('invalid worker inventory')
+        with self._db() as c:
+            self._expire(c,time.time())
+            result={}
+            for worker in workers:
+                r=c.execute("""SELECT w.worker,coalesce(e.skipped,0) skipped,coalesce(e.selected,0) selected,
+                    EXISTS(SELECT 1 FROM heavy_retired_worker x WHERE x.worker=w.worker) retired,
+                    EXISTS(SELECT 1 FROM heavy_request q WHERE q.worker=w.worker AND q.status IN ('running','hold')) occupied
+                    FROM heavy_group_worker w LEFT JOIN heavy_worker_exploration e ON e.worker=w.worker WHERE w.worker=?""",(worker,)).fetchone()
+                if r is None:raise QueueUnavailable('worker not registered')
+                result[worker]=dict(r)
+            return result
+    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None,priority_age_seconds=None,task_id=None,authorize_owner=None,resource_group=None,group_budget=None,exploration_candidates=None):
         if not isinstance(worker,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',worker) or authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
         if task_id is not None and (not isinstance(task_id,str) or not re.fullmatch(r'[0-9a-f]{32}',task_id) or not callable(authorize_owner)):raise ValueError('invalid targeted claim')
+        if exploration_candidates is not None and (task_id is None or resource_group is None or not isinstance(exploration_candidates,(tuple,list)) or not 1<=len(exploration_candidates)<=16 or any(not isinstance(w,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',w) for w in exploration_candidates) or len(set(exploration_candidates))!=len(exploration_candidates) or worker not in exploration_candidates):raise ValueError('invalid exploration candidates')
         if (resource_group is None)!=(group_budget is None) or (resource_group is not None and (not isinstance(resource_group,str) or type(group_budget) is not int or not 0<=group_budget<=16)):raise ValueError('invalid resource group claim')
         if priority_age_seconds is not None and (type(priority_age_seconds) is not int or not 1<=priority_age_seconds<=300):raise ValueError('invalid scheduling age bound')
         with self._db() as c:
@@ -180,6 +198,7 @@ class HeavyTaskQueue:
                 occupied=c.execute("SELECT count(*) FROM heavy_request q JOIN heavy_group_worker w ON w.worker=q.worker WHERE w.group_name=? AND q.status IN ('running','hold')",(resource_group,)).fetchone()[0]
                 if occupied>=min(group['capacity'],group_budget):return None
             elif resource_group is not None:raise QueueUnavailable('unregistered resource group worker')
+            if c.execute('SELECT 1 FROM heavy_retired_worker WHERE worker=?',(worker,)).fetchone():return None
             # A crashed or uncertain worker cannot silently consume another
             # task under the same identity. An operator must reconcile custody.
             if c.execute("SELECT 1 FROM heavy_request WHERE worker=? AND status IN ('running','hold') LIMIT 1",(worker,)).fetchone():return None
@@ -221,6 +240,13 @@ class HeavyTaskQueue:
             if r['deadline']<=time.time():return None
             token=secrets.token_hex(32)
             c.execute("UPDATE heavy_request SET status='running',worker=?,claim_hash=? WHERE id=? AND status='queued'",(worker,hashlib.sha256(token.encode()).hexdigest(),r['id']))
+            if exploration_candidates is not None:
+                for candidate in exploration_candidates:
+                    if c.execute('SELECT 1 FROM heavy_group_worker WHERE worker=?',(candidate,)).fetchone() is None:raise QueueUnavailable('unregistered exploration worker')
+                    if candidate==worker:
+                        c.execute('INSERT INTO heavy_worker_exploration VALUES(?,0,1) ON CONFLICT(worker) DO UPDATE SET skipped=0,selected=selected+1',(candidate,))
+                    elif c.execute("SELECT 1 FROM heavy_retired_worker WHERE worker=? UNION SELECT 1 FROM heavy_request WHERE worker=? AND status IN ('running','hold') LIMIT 1",(candidate,candidate)).fetchone() is None:
+                        c.execute('INSERT INTO heavy_worker_exploration VALUES(?,1,0) ON CONFLICT(worker) DO UPDATE SET skipped=min(3,skipped+1)',(candidate,))
             return {'task_id':r['id'],'owner':r['owner'],'query':r['query'],'deadline_at':r['deadline'],'claim_token':token}
 
     def scheduling_inventory(self,*,authorize_owner,priority_age_seconds=30):
@@ -268,7 +294,7 @@ class HeavyTaskQueue:
         if not isinstance(result,dict) or set(result)!={'status','answer','artifact_ref','worker_receipt_count','model'} or result['status'] not in ('completed','partial','blocked'):raise ValueError('invalid result')
         answer=result['answer'];ref=result['artifact_ref'];count=result['worker_receipt_count'];model=result['model']
         if not isinstance(answer,str) or len(answer.encode())>65536 or re.search(r'<\s*/?\s*(think|analysis|reasoning)\b',answer,re.I) or not isinstance(ref,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',ref) or type(count) is not int or not 0<=count<=128 or not isinstance(model,str) or not model or len(model)>256 or (result['status']=='completed' and (not answer.strip() or count<1)):raise ValueError('invalid result evidence')
-        payload=json.dumps(result,ensure_ascii=False,allow_nan=False);now=time.time()
+        payload=json.dumps(result,ensure_ascii=False,allow_nan=False)
         artifact_payload=None
         if artifact is not None:
             if not isinstance(artifact,dict) or set(artifact)!={'answer','receipts','observations','status','reason'} or artifact['status']!=result['status']:
@@ -281,7 +307,8 @@ class HeavyTaskQueue:
             expected='sha256:'+hashlib.sha256((ident+'\n'+artifact_payload).encode()).hexdigest()
             if ref!=expected:raise ValueError('artifact digest mismatch')
         with self._db() as c:
-            self._expire(c,now)
+            if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+            self._expire(c,time.time())
             r=c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone()
             if not r or r['status']!='running' or r['worker']!=worker or not isinstance(token,str) or not hmac.compare_digest(r['claim_hash'],hashlib.sha256(token.encode()).hexdigest()):raise QueueConflict('claim unavailable')
             if artifact_payload is None:raise ValueError('durable artifact required')

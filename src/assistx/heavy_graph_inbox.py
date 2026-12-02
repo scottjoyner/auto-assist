@@ -18,7 +18,7 @@ from .heavy_graph_projection import export_transition_page
 from .heavy_task_queue import QueueUnavailable
 
 _HEX=re.compile(r'[0-9a-f]{64}\Z')
-_EDGES={None:{'queued'},'queued':{'running','cancelled','expired'},'running':{'completed','partial','blocked','hold'}}
+_EDGES={None:{'queued'},'queued':{'running','cancelled','expired'},'running':{'completed','partial','blocked','hold'},'hold':{'cancelled'}}
 _TERMINAL={'completed','partial','blocked'}
 
 class ExecutionProjectionInbox:
@@ -62,7 +62,9 @@ class ExecutionProjectionInbox:
     def _event(e):
         base={'schema','event_id','task_ref','previous','status','observed_at'}
         if not isinstance(e,dict) or not isinstance(e.get('status'),str) or (e.get('previous') is not None and not isinstance(e['previous'],str)) or e.get('status') not in _EDGES.get(e.get('previous'),set()):raise QueueUnavailable('invalid transition')
-        if set(e)!=base|({'artifact_ref','worker_receipt_count'} if e['status'] in _TERMINAL else set()) or e['schema']!='heavy-execution-transition.v1' or any(not isinstance(e[k],str) or not _HEX.fullmatch(e[k]) for k in ('event_id','task_ref')) or type(e['observed_at']) not in (int,float) or not math.isfinite(e['observed_at']):raise QueueUnavailable('invalid event envelope')
+        retired=e.get('previous')=='hold' and e.get('status')=='cancelled'
+        if retired and (not isinstance(e.get('retirement_ref'),str) or not _HEX.fullmatch(e['retirement_ref'])):raise QueueUnavailable('invalid retirement evidence')
+        if set(e)!=base|({'artifact_ref','worker_receipt_count'} if e['status'] in _TERMINAL else {'retirement_ref'} if retired else set()) or e['schema']!='heavy-execution-transition.v1' or any(not isinstance(e[k],str) or not _HEX.fullmatch(e[k]) for k in ('event_id','task_ref')) or type(e['observed_at']) not in (int,float) or not math.isfinite(e['observed_at']):raise QueueUnavailable('invalid event envelope')
         if e['status'] in _TERMINAL and (not isinstance(e['artifact_ref'],str) or not _HEX.fullmatch(e['artifact_ref']) or type(e['worker_receipt_count']) is not int or not 0<=e['worker_receipt_count']<=128 or (e['status']=='completed' and e['worker_receipt_count']==0)):raise QueueUnavailable('invalid terminal evidence')
         return json.dumps(e,allow_nan=False,sort_keys=True,separators=(',',':'))
     def apply_page(self,after,page):

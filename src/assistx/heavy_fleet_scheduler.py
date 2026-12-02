@@ -31,7 +31,7 @@ class FleetHeavyScheduler:
             if not isinstance(w,FleetWorker) or not isinstance(w.pin,RuntimePin) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',w.identity) or w.group not in self.group_capacity or not isinstance(getattr(w.execute,'capabilities',None),WorkerCapabilities) or not all(callable(x) for x in (w.execute,w.resolve,w.ready,self.group_capacity[w.group])):raise ValueError('invalid fleet worker policy')
         if not isinstance(group_limits,dict) or set(group_limits)!=set(self.group_capacity):raise ValueError('explicit resource group ceilings required')
         self.queue.register_resource_groups(group_limits,{w.identity:w.group for w in self.workers})
-        self.authorize_owner=authorize_owner;self.authorize_worker=authorize_worker;self.efficiency=efficiency;self.age=priority_age_seconds;self._lock=threading.Lock();self._skips={w.identity:0 for w in self.workers}
+        self.authorize_owner=authorize_owner;self.authorize_worker=authorize_worker;self.efficiency=efficiency;self.age=priority_age_seconds;self._lock=threading.Lock()
     def _target(self,w):
         try:
             if self.authorize_worker(w.identity) is not True or w.ready() is not True:return None
@@ -62,7 +62,9 @@ class FleetHeavyScheduler:
             budgets=dict(capacities)
             for row in self.queue.resource_group_health():
                 if row['name'] in capacities:capacities[row['name']]=max(0,min(capacities[row['name']],row['capacity'])-row['occupied'])
-            targets={w.identity:t for w in self.workers if capacities[w.group]>0 and (t:=self._target(w)) is not None}
+            states=self.queue.worker_scheduling_state([w.identity for w in self.workers])
+            skips={w:s['skipped'] for w,s in states.items()}
+            targets={w.identity:t for w in self.workers if not states[w.identity]['retired'] and not states[w.identity]['occupied'] and capacities[w.group]>0 and (t:=self._target(w)) is not None}
             rates=self._rates();tasks=self.queue.scheduling_inventory(authorize_owner=self.authorize_owner,priority_age_seconds=self.age)
             available=[w for w in self.workers if w.identity in targets];assignments=[]
             def eligible(w,t):
@@ -77,15 +79,17 @@ class FleetHeavyScheduler:
                 def key(w):
                     cap=w.execute.capabilities;t=targets[w.identity];rate=rates.get((w.pin.node_id,w.pin.runtime_instance_id,t.provider_model),0)
                     scarcity=sum(1 for later in tasks[index+1:] if eligible(w,later) and sum(eligible(other,later) for other in available)==1)
-                    return (scarcity,cap.context_tokens,len(set(cap.labels)-set(task['capabilities'])),0 if self._skips[w.identity]>=3 else 1,-rate,-self._skips[w.identity],w.identity)
-                worker=min(choices,key=key);available.remove(worker);capacities[worker.group]-=1;assignments.append((worker,task['id'],targets[worker.identity]))
-                for other in choices:self._skips[other.identity]=0 if other==worker else min(3,self._skips[other.identity]+1)
+                    return (scarcity,cap.context_tokens,len(set(cap.labels)-set(task['capabilities'])),0 if skips[w.identity]>=3 else 1,-rate,-skips[w.identity],w.identity)
+                worker=min(choices,key=key);available.remove(worker);capacities[worker.group]-=1;assignments.append((worker,task['id'],targets[worker.identity],tuple(w.identity for w in choices)))
+                for other in choices:skips[other.identity]=0 if other==worker else min(3,skips[other.identity]+1)
             def one(item):
-                w,ident,target=item
+                w,ident,target,choices=item
                 try:
                     def ready():return self._target(w)==target
                     if not ready():return 'unavailable'
-                    result=run_one(self.queue,w.identity,authorize_worker=self.authorize_worker,authorize_owner=self.authorize_owner,ready=ready,execute=w.execute,task_id=ident,resource_group=w.group,group_budget=budgets[w.group])
+                    current=self.group_capacity[w.group]()
+                    if type(current) is not int or not 1<=current<=16:return 'unavailable'
+                    result=run_one(self.queue,w.identity,authorize_worker=self.authorize_worker,authorize_owner=self.authorize_owner,ready=ready,execute=w.execute,task_id=ident,resource_group=w.group,group_budget=min(current,budgets[w.group]),exploration_candidates=choices)
                     return result['status'] if result else 'stale_or_quarantined'
                 except Exception:return 'unconfirmed'
             with ThreadPoolExecutor(max_workers=max(1,len(assignments))) as pool:results=list(pool.map(one,assignments))

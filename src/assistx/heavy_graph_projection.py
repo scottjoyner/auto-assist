@@ -24,9 +24,10 @@ def export_transition_page(queue,owner,*,after,limit,authorize,key):
     def tag(kind,value):return hmac.new(key,(kind+'\n'+owner+'\n'+value).encode(),hashlib.sha256).hexdigest()
     check()
     with queue._db() as c:
-        rows=c.execute('''SELECT t.seq,t.task_id,t.previous,t.status,t.observed_at,q.result,a.ref,a.payload
+        rows=c.execute('''SELECT t.seq,t.task_id,t.previous,t.status,t.observed_at,q.result,a.ref,a.payload,h.digest reconciliation_digest,h.payload reconciliation_payload
             FROM heavy_transition t JOIN heavy_request q ON q.id=t.task_id
             LEFT JOIN heavy_artifact a ON a.task_id=q.id
+            LEFT JOIN heavy_hold_reconciliation h ON h.task_id=q.id
             WHERE q.owner=? AND t.seq>? ORDER BY t.seq LIMIT ?''',(owner,after,limit+1)).fetchall()
         events=[]
         for row in rows[:limit]:
@@ -42,6 +43,13 @@ def export_transition_page(queue,owner,*,after,limit,authorize,key):
                 count=result.get('worker_receipt_count')
                 if result.get('artifact_ref')!=digest or result.get('status')!=row['status'] or artifact.get('status')!=row['status'] or type(count) is not int or count!=len(artifact['receipts']):raise QueueUnavailable('artifact result mismatch')
                 event.update(artifact_ref=tag('artifact',digest),worker_receipt_count=count)
+            if row['previous']=='hold' and row['status']=='cancelled':
+                if not isinstance(row['reconciliation_payload'],str) or not isinstance(row['reconciliation_digest'],str):raise QueueUnavailable('missing hold reconciliation')
+                digest=hashlib.sha256(row['reconciliation_payload'].encode()).hexdigest()
+                if not hmac.compare_digest(digest,row['reconciliation_digest']):raise QueueUnavailable('hold reconciliation integrity')
+                audit=json.loads(row['reconciliation_payload'])
+                if audit.get('schema')!='heavy-hold-retirement.v1' or audit.get('claim',{}).get('task_id')!=ident or audit.get('proof',{}).get('worker_authority_revoked') is not True or audit.get('proof',{}).get('physical_effects_terminated') is not True:raise QueueUnavailable('hold reconciliation invalid')
+                event['retirement_ref']=tag('retirement',digest)
             events.append(event)
         next_after=rows[min(len(rows),limit)-1]['seq'] if rows else after
         check()
