@@ -92,7 +92,7 @@ class HeavyFencedBroker(FencedBroker):
                 with os.fdopen(m,'w') as f:
                     json.dump({'call_id':call_id,'generation':target.generation,'slot':slot},f);f.flush();os.fsync(f.fileno())
                 os.fsync(fd)
-                try:lease=self.ledger.acquire('heavy-'+call_id,'claim-'+call_id,slot_index=slot)
+                try:lease=self.ledger.acquire('heavy-'+call_id,'claim-'+call_id,slot_index=slot,allow_expired_reclaim=False)
                 except SlotLeaseDenied:
                     os.unlink(marker,dir_fd=fd);os.fsync(fd);marker=None;os.close(lockfd);lockfd=None;continue
                 break
