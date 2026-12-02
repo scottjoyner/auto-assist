@@ -127,3 +127,27 @@ def test_verifier_proves_scope_identity_and_hermes_marker() -> None:
     assert "whoami provider is not tailscale" in text
     assert "serve_scope=mobile-paths-only" in text
     assert "unrelated root mount" in text
+
+
+def test_standard_agent_routes_and_mixed_listener_rejection(tmp_path):
+    import os
+    import subprocess
+    script = ROOT / "scripts" / "configure-kipnerter-tailnet-serve.sh"
+    paths = _mobile_paths_from(script.read_text())
+    assert "/api/v1/agent/standard/capabilities" in paths
+    assert "/api/v1/agent/standard/responses" in paths
+    for name, body in {
+        "ss": "printf '%s\\n' 'LISTEN 0 128 127.0.0.1:8000 0.0.0.0:*' 'LISTEN 0 128 100.64.1.2:8000 0.0.0.0:*'",
+        "tailscale": "exit 99",
+        "curl": "exit 99",
+        "sudo": "exit 99",
+    }.items():
+        f = tmp_path / name
+        f.write_text("#!/bin/sh\n" + body + "\n")
+        f.chmod(0o700)
+    result = subprocess.run(["bash", str(script)], env={**os.environ,
+        "PATH":str(tmp_path)+":"+os.environ["PATH"],
+        "TRUSTED_AUTH_HEADER":"Tailscale-User-Login","ASSISTX_API_PORT":"8000"},
+        capture_output=True,text=True)
+    assert result.returncode == 1
+    assert "unexpected non-loopback AssistX listener" in result.stderr

@@ -1,0 +1,15 @@
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -440,6 +440,12 @@
+         {"id", oaicompat_cmpl_id}
+     };
+ 
++    // Minimal terminal execution attestation for an exclusive owner broker.
++    // Do not return prompts, generated token arrays, or raw reasoning here.
++    res["fleet_slot_receipt"] = {
++        {"id_slot", id_slot}, {"terminal", true}, {"truncated", truncated},
++    };
++
+     // extra fields for debugging purposes
+     if (verbose) {
+         res["__verbose"] = to_json_non_oaicompat();

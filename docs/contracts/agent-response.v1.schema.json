@@ -1,0 +1,233 @@
+{
+  "$defs": {
+    "Activity": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "fleet_status",
+            "runtime_health",
+            "delegate",
+            "sync_receipts",
+            "knowledge_search",
+            "storage_inventory",
+            "compute_inventory"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "enum": [
+                "timeout",
+                "transport",
+                "incomplete",
+                "invalid_response",
+                "reasoning_rejected",
+                "identity_mismatch",
+                "tool_error"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Error"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "unavailable"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "step": {
+          "maximum": 4,
+          "minimum": 1,
+          "title": "Step",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "step",
+        "action",
+        "status",
+        "duration_ms",
+        "error"
+      ],
+      "title": "Activity",
+      "type": "object"
+    },
+    "Metrics": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "integer"
+        },
+        "model_calls": {
+          "maximum": 5,
+          "minimum": 0,
+          "title": "Model Calls",
+          "type": "integer"
+        },
+        "tool_calls": {
+          "maximum": 4,
+          "minimum": 0,
+          "title": "Tool Calls",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "duration_ms",
+        "model_calls",
+        "tool_calls"
+      ],
+      "title": "Metrics",
+      "type": "object"
+    },
+    "VerificationWire": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "delegate_unverified",
+                "delegate_mismatch",
+                "health_unverified",
+                "delegate_unverified,health_unverified",
+                "delegate_mismatch,health_unverified",
+                "verifier_error"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "const": "inclusive_integer_sum",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Scope"
+        },
+        "status": {
+          "enum": [
+            "not_checked",
+            "verified",
+            "corrected",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "scope",
+        "reason"
+      ],
+      "title": "VerificationWire",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "activity": {
+      "items": {
+        "$ref": "#/$defs/Activity"
+      },
+      "maxItems": 4,
+      "title": "Activity",
+      "type": "array"
+    },
+    "answer": {
+      "maxLength": 6200,
+      "minLength": 1,
+      "title": "Answer",
+      "type": "string"
+    },
+    "metrics": {
+      "$ref": "#/$defs/Metrics"
+    },
+    "request_id": {
+      "pattern": "^[0-9a-f]{32}$",
+      "title": "Request Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "agent-response.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "partial",
+        "blocked"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "stop_reason": {
+      "anyOf": [
+        {
+          "enum": [
+            "elapsed_budget",
+            "tool_budget",
+            "controller_invalid_route",
+            "controller_timeout",
+            "controller_transport",
+            "controller_incomplete",
+            "controller_invalid_response",
+            "controller_reasoning_rejected",
+            "controller_identity_mismatch",
+            "controller_tool_error",
+            "final_unavailable",
+            "verification_failed",
+            "verification_corrected",
+            "evidence_incomplete"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Stop Reason"
+    },
+    "verification": {
+      "$ref": "#/$defs/VerificationWire"
+    }
+  },
+  "required": [
+    "schema_version",
+    "request_id",
+    "status",
+    "answer",
+    "stop_reason",
+    "activity",
+    "verification",
+    "metrics"
+  ],
+  "title": "StandardAgentResponse",
+  "type": "object"
+}
