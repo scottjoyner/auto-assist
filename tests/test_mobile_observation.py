@@ -117,8 +117,11 @@ def test_mobile_endpoint_enforces_auth_and_redacts_while_fresh(monkeypatch, tmp_
     file.write_text(json.dumps(witness()), encoding="utf-8")
     monkeypatch.setenv("ASSISTX_TAILNET_MODEL_OBSERVATION_FILE", str(file))
     monkeypatch.setenv("TRUSTED_AUTH_HEADER", "Tailscale-User-Login")
+    monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS", "scott@example.com")
     client = TestClient(app())
     assert client.get("/api/v1/runtime/observations").status_code == 401
+    assert client.get("/api/v1/runtime/observations",
+                      headers={"Tailscale-User-Login": "unlisted@example.com"}).status_code == 403
     response = client.get("/api/v1/runtime/observations",
                           headers={"Tailscale-User-Login": "scott@example.com"})
     assert response.status_code == 200
@@ -137,6 +140,7 @@ def test_no_stale_observation_leak_through_mobile_route(monkeypatch, tmp_path):
     file.write_text(json.dumps(witness(datetime.now(UTC) - timedelta(days=1))))
     monkeypatch.setenv("ASSISTX_TAILNET_MODEL_OBSERVATION_FILE", str(file))
     monkeypatch.setenv("TRUSTED_AUTH_HEADER", "Tailscale-User-Login")
+    monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS", "scott@example.com")
     response = TestClient(app()).get("/api/v1/runtime/observations",
                                      headers={"Tailscale-User-Login": "scott@example.com"})
     assert response.status_code == 200
