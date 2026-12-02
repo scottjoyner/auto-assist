@@ -48,3 +48,28 @@ def test_required_tool_failure_is_not_completed():
     def fail():raise RuntimeError('private')
     r=run([{'action':'final','answer':'unknown'}],tools={'status':ReadTool('required status',fail,required=True)})
     assert r['status']=='partial' and r['observations']==[{'action':'status','status':'unavailable'}]
+
+
+def test_adaptive_output_budget_preserves_full_task_and_evidence():
+    seen=[]
+    def tokenize(b):
+        seen.append(b['max_tokens']);return 63000 if len(seen)==1 else 63100
+    def complete(t,b,d):
+        p=json.loads(b['messages'][1]['content'])
+        assert p['context']=='long evidence' and p['observations'][0]['data']=={'total':11}
+        assert b['max_tokens']==2436
+        return BrokerResult(t,'{"action":"final","answer":"11"}','stop','r',False)
+    r=run([],complete=complete,tokenize=tokenize,minimum_output_tokens=1024,tools={'status':ReadTool('required',lambda:{'total':11},required=True)})
+    assert r['status']=='completed' and seen==[4096,2536,2436]
+    assert r['observations'][-1]['data']['reserved_output_tokens']==2436
+
+
+def test_adaptive_floor_never_silently_drops_evidence():
+    r=run([],tokenize=lambda _:65000,minimum_output_tokens=1024)
+    assert r['reason']=='context_budget' and not r['receipts']
+
+
+def test_tokenization_revocation_prevents_dispatch():
+    current=[T]
+    def tokenize(_):current[0]=replace(T,generation=2);return 100
+    assert run([],resolve=lambda _:current[0],tokenize=tokenize)['reason']=='admission_changed'

@@ -17,7 +17,7 @@ class NativeHeavyLane:
     def __init__(self,*,queue,ledger,marker_dir,pin,resolve,authorize_runtime,
                  runtime_identity,request,launch_argv,memory_ready,profile,
                  context_provider,authorize_owner,authorize_worker,worker_ids,
-                 output_tokens=4096,seconds=240,reviewer=None):
+                 output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None):
         if not isinstance(profile,NativeProfile) or ledger.capacity!=profile.slots or ledger.runtime_id!=pin.runtime_instance_id:
             raise ValueError('owner profile/ledger mismatch')
         if type(output_tokens) is not int or not 1<=output_tokens<profile.context_per_slot or type(seconds) not in (int,float) or not 0<seconds<=300:
@@ -51,7 +51,7 @@ class NativeHeavyLane:
                                      tokenize=tokenize,memory_ready=runtime_ready,slot_ready=physical_idle,allow_thinking=True)
         executor=QueuedHeavyExecutor(pin=pin,resolve=resolve,complete=self.broker,tokenize=tokenize,
             context_provider=context_provider,authorize_owner=authorize_owner,context_tokens=profile.context_per_slot,
-            output_tokens=output_tokens,seconds=seconds,reviewer=reviewer)
+            output_tokens=output_tokens,seconds=seconds,reviewer=reviewer,minimum_output_tokens=minimum_output_tokens)
         self.supervisor=HeavyWorkerSupervisor(queue,[Worker(w,executor) for w in worker_ids],
             authorize_worker=authorize_worker,authorize_owner=authorize_owner,ready=self.ready)
 

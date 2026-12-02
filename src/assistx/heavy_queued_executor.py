@@ -7,18 +7,21 @@ import hashlib
 import json
 import time
 from .heavy_result_review import IndependentModelReview,_REVIEW_ACTION
+from .heavy_deterministic_verification import check_integer_sum,apply_integer_sum_check
 from .heavy_worker_loop import run_heavy_worker
 from .lfm3_agent_canary import ToolUnavailable
 
 class QueuedHeavyExecutor:
     def __init__(self,*,pin,resolve,complete,tokenize,context_provider,authorize_owner,
-                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None):
+                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None):
         self.pin=pin;self.resolve=resolve;self.complete=complete;self.tokenize=tokenize
         self.context_provider=context_provider;self.authorize_owner=authorize_owner
         self.context_tokens=context_tokens;self.output_tokens=output_tokens;self.seconds=seconds
         if reviewer is not None and (not isinstance(reviewer,IndependentModelReview) or not reviewer.separate_from(pin)):
             raise ValueError('invalid independent reviewer')
         self.reviewer=reviewer
+        self.minimum_output_tokens=output_tokens if minimum_output_tokens is None else minimum_output_tokens
+        if type(self.minimum_output_tokens) is not int or not 1<=self.minimum_output_tokens<=output_tokens:raise ValueError('invalid output floor')
     def __call__(self,owner,task_id,query,remaining):
         deadline=time.monotonic()+min(self.seconds,remaining)
         if self.authorize_owner(owner) is not True:raise ToolUnavailable('identity_mismatch')
@@ -33,11 +36,13 @@ class QueuedHeavyExecutor:
         primary_seconds=available if self.reviewer is None else available-min(self.reviewer.seconds,available/3)
         result=run_heavy_worker(task=query,context=context,target=target,resolve=resolve,
             complete=self.complete,tokenize=self.tokenize,tools=tools,context_tokens=self.context_tokens,
-            output_tokens=self.output_tokens,seconds=primary_seconds,enable_thinking=True)
+            output_tokens=self.output_tokens,seconds=primary_seconds,enable_thinking=True,minimum_output_tokens=self.minimum_output_tokens)
         if resolve(self.pin)!=target:raise ToolUnavailable('identity_mismatch')
         # Unknown or failed physical execution must remain HOLD, not a terminal partial.
         if result['reason'] in ('worker_unavailable','invalid_broker_receipt','deadline','admission_changed'):
             raise ToolUnavailable('incomplete')
+        if result['status']=='completed':
+            apply_integer_sum_check(result,check_integer_sum(query,result['answer']))
         if self.reviewer is not None and result['status']=='completed':
             def authorized():return resolve(self.pin)==target
             review,receipt=self.reviewer(primary=target,query=query,context=context,result=result,authorize=authorized,remaining=deadline-time.monotonic())

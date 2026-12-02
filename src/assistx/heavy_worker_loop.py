@@ -9,7 +9,8 @@ import re
 import time
 from typing import Callable
 from .lfm3_admitted_runner import AdmittedTarget, BrokerResult
-from .lfm3_agent_canary import parse_json
+from .lfm3_agent_canary import parse_json, ToolUnavailable
+from .heavy_token_budget import fit_output_budget
 
 @dataclass(frozen=True)
 class ReadTool:
@@ -19,7 +20,7 @@ class ReadTool:
 
 
 def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
-                     tools, context_tokens, output_tokens, max_steps=6, seconds=120, enable_thinking=False):
+                     tools, context_tokens, output_tokens, max_steps=6, seconds=120, enable_thinking=False, minimum_output_tokens=None):
     if (not isinstance(target, AdmittedTarget) or not isinstance(task,str) or not task.strip()
             or not isinstance(context,str) or type(context_tokens) is not int
             or type(output_tokens) is not int or not 1<=output_tokens<context_tokens
@@ -27,6 +28,8 @@ def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
             or type(enable_thinking) is not bool or not 0<seconds<=300 or len(tools)>16 or 'final' in tools
             or any(not isinstance(k,str) or not k.isidentifier() or not isinstance(v,ReadTool) for k,v in tools.items())):
         raise ValueError('invalid trusted worker configuration')
+    floor=output_tokens if minimum_output_tokens is None else minimum_output_tokens
+    if type(floor) is not int or not 1<=floor<=output_tokens:raise ValueError('invalid minimum output reservation')
     deadline=time.monotonic()+seconds
     available=dict(tools); observations=[]; receipts=[]
     def result(status, reason, answer=None):
@@ -58,8 +61,13 @@ def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
             schema={'type':'object','properties':{'action':{'type':'string','enum':[*available,'final']},'answer':{'type':'string'}},'required':['action','answer'],'additionalProperties':False}
             body={'model':target.provider_model,'messages':messages,'temperature':0,'max_tokens':output_tokens,'stream':False,'chat_template_kwargs':{'enable_thinking':enable_thinking},'response_format':{'type':'json_schema','json_schema':{'name':'heavy_action','strict':True,'schema':schema}}}
             # Tokenizer must include the exact template and schema overhead.
-            measured=tokenize(body)
-            if type(measured) is not int or measured<=0 or measured+output_tokens>context_tokens:return result('partial','context_budget')
+            try:
+                fitted=fit_output_budget(body,tokenize=tokenize,context_tokens=context_tokens,minimum_output_tokens=floor,deadline=deadline,authorize=lambda:resolve(target.pin)==target)
+            except ToolUnavailable as exc:
+                return result('partial','deadline' if exc.code=='timeout' else 'admission_changed' if exc.code=='identity_mismatch' else 'worker_unavailable')
+            if fitted is None:return result('partial','context_budget')
+            body,measured=fitted
+            if time.monotonic()>=deadline:return result('partial','deadline')
             response=complete(target,body,max(0,deadline-time.monotonic()))
             if (not isinstance(response,BrokerResult) or response.target!=target or response.finish_reason!='stop'
                     or not response.slot_receipt or type(response.reasoning_present) is not bool
@@ -72,6 +80,8 @@ def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
             if set(decoded)!={'action','answer'} or not isinstance(decoded['answer'],str):return result('partial','invalid_model_action')
             action=decoded['action']; receipts.append(response.slot_receipt)
             if action=='final':
+                if body['max_tokens']!=output_tokens:
+                    observations.append({'action':'__output_reservation__','status':'ok','data':{'requested_output_tokens':output_tokens,'reserved_output_tokens':body['max_tokens'],'measured_input_tokens':measured,'context_tokens':context_tokens}})
                 if not decoded['answer'].strip() or len(decoded['answer'])>65536:return result('partial','invalid_final')
                 return result('partial' if any(x['status']!='ok' for x in observations) else 'completed',None,decoded['answer'])
             if action not in available or decoded['answer']:return result('partial','invalid_model_action')
