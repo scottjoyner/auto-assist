@@ -17,14 +17,27 @@ from .lfm3_agent_canary import ToolUnavailable
 from .fleet_resource_slot_ledger import SlotLeaseDenied
 
 class HeavyFencedBroker(FencedBroker):
-    def __init__(self, ledger, marker_dir, authorize, upstream, *, context_tokens, tokenize, allow_thinking=False, renew_seconds=5):
+    def __init__(self, ledger, marker_dir, authorize, upstream, *, context_tokens, tokenize, memory_ready, allow_thinking=False, renew_seconds=5):
         super().__init__(ledger,marker_dir,authorize,upstream)
-        if type(context_tokens) is not int or not 4096<=context_tokens<=1048576 or not 0<renew_seconds<=10:
+        if type(context_tokens) is not int or not 4096<=context_tokens<=1048576 or not 0<renew_seconds<=10 or not callable(memory_ready):
             raise ValueError('invalid profile')
-        self.context_tokens=context_tokens;self.tokenize=tokenize;self.allow_thinking=allow_thinking;self.renew_seconds=renew_seconds
+        self.context_tokens=context_tokens;self.tokenize=tokenize;self.allow_thinking=allow_thinking;self.renew_seconds=renew_seconds;self.memory_ready=memory_ready
+
+    def _memory(self):
+        # An owner-installed gate must use current, authoritative PID inventory.
+        # No fallback to aggregate RAM, cached approval or model declarations.
+        try:
+            if self.memory_ready() is True:return
+        except Exception:pass
+        raise AdmissionUnavailable('inference memory admission unavailable')
+
+    def ready(self,target):
+        try:self._memory()
+        except AdmissionUnavailable:return False
+        return super().ready(target)
 
     def __call__(self,target,body,seconds=120):
-        self._current(target)
+        self._current(target);self._memory()
         if (not isinstance(body,dict) or set(body)!={'model','messages','stream','temperature','max_tokens','chat_template_kwargs','response_format'}
                 or body['model']!=target.provider_model or body['stream'] is not False or type(body['max_tokens']) is not int
                 or not 1<=body['max_tokens']<=16384 or not 0<seconds<=300
@@ -62,12 +75,12 @@ class HeavyFencedBroker(FencedBroker):
                     os.unlink(marker,dir_fd=fd);os.fsync(fd);marker=None;os.close(lockfd);lockfd=None;continue
                 break
             if lease is None:raise AdmissionUnavailable('no safe worker slot')
-            self._current(target);self.ledger.validate_effect(lease)
+            self._current(target);self.ledger.validate_effect(lease);self._memory()
             def heartbeat():
                 nonlocal lease
                 while not stop.wait(self.renew_seconds):
                     try:
-                        self._current(target)
+                        self._current(target);self._memory()
                         if time.monotonic()>=deadline:raise TimeoutError()
                         lease=self.ledger.renew(lease)
                     except Exception:fault.set();return
@@ -79,7 +92,7 @@ class HeavyFencedBroker(FencedBroker):
             stop.set();thread.join()
             if fault.is_set() or time.monotonic()>deadline or not isinstance(result,TerminalResult) or result.target!=target or result.terminal is not True or type(result.physical_slot) is not int or result.physical_slot!=lease.slot:
                 raise ToolUnavailable('incomplete')
-            self._current(target);self.ledger.validate_effect(lease);self.ledger.release(lease);released=True
+            self._current(target);self._memory();self.ledger.validate_effect(lease);self.ledger.release(lease);released=True
             receipt=hashlib.sha256(f'{call_id}:{lease.runtime_id}:{lease.generation}:{lease.slot}:{lease.epoch}'.encode()).hexdigest()
             return BrokerResult(target,result.content,result.finish_reason,receipt,result.reasoning_present)
         finally:
