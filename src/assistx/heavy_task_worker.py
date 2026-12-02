@@ -9,10 +9,10 @@ import time
 from .heavy_task_queue import QueueUnavailable
 
 
-def run_one(queue, worker, *, authorize_worker, authorize_owner, ready, execute, task_id=None):
+def run_one(queue, worker, *, authorize_worker, authorize_owner, ready, execute, task_id=None,resource_group=None,group_budget=None):
     if authorize_worker(worker) is not True or ready() is not True:
         raise QueueUnavailable('worker not ready')
-    claim=queue.claim(worker,authorize=authorize_worker,allow_dependencies=getattr(execute,"dependency_aware",False) is True,capabilities=getattr(execute,"capabilities",None),priority_age_seconds=getattr(execute,"priority_age_seconds",None),task_id=task_id,authorize_owner=authorize_owner if task_id is not None else None)
+    claim=queue.claim(worker,authorize=authorize_worker,allow_dependencies=getattr(execute,"dependency_aware",False) is True,capabilities=getattr(execute,"capabilities",None),priority_age_seconds=getattr(execute,"priority_age_seconds",None),task_id=task_id,authorize_owner=authorize_owner if task_id is not None else None,resource_group=resource_group,group_budget=group_budget)
     if claim is None:return None
     task_id=claim['task_id']
     def hold(reason):

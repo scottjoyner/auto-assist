@@ -55,6 +55,10 @@ class HeavyTaskQueue:
             c.execute('CREATE TABLE IF NOT EXISTS heavy_plan_node (plan_id TEXT NOT NULL,name TEXT NOT NULL,task_id TEXT NOT NULL UNIQUE,PRIMARY KEY(plan_id,name),FOREIGN KEY(plan_id) REFERENCES heavy_plan(id),FOREIGN KEY(task_id) REFERENCES heavy_request(id))')
             c.execute('CREATE TABLE IF NOT EXISTS heavy_dependency (task_id TEXT NOT NULL,predecessor TEXT NOT NULL,PRIMARY KEY(task_id,predecessor),FOREIGN KEY(task_id) REFERENCES heavy_request(id),FOREIGN KEY(predecessor) REFERENCES heavy_request(id))')
             c.execute('CREATE INDEX IF NOT EXISTS heavy_dependency_predecessor ON heavy_dependency(predecessor,task_id)')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_resource_group (name TEXT PRIMARY KEY,capacity INTEGER NOT NULL CHECK(capacity BETWEEN 1 AND 16))')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_group_worker (worker TEXT PRIMARY KEY,group_name TEXT NOT NULL,FOREIGN KEY(group_name) REFERENCES heavy_resource_group(name))')
+            c.execute('CREATE INDEX IF NOT EXISTS heavy_group_worker_group ON heavy_group_worker(group_name,worker)')
+            c.execute('CREATE INDEX IF NOT EXISTS heavy_request_worker_state ON heavy_request(worker,status)')
             c.execute('''CREATE TRIGGER IF NOT EXISTS heavy_created AFTER INSERT ON heavy_request
                 BEGIN INSERT INTO heavy_transition(task_id,previous,status,observed_at)
                 VALUES(NEW.id,NULL,NEW.status,NEW.created); END''')
@@ -137,13 +141,45 @@ class HeavyTaskQueue:
             r=c.execute('SELECT * FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone()
             return self._view(r) if r else None
 
-    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None,priority_age_seconds=None,task_id=None,authorize_owner=None):
+    def register_resource_groups(self,groups,workers):
+        """Installer-only, immutable policy for one shared queue custody file.
+
+        A group name and worker identity must be stable across scheduler
+        instances. Rebinding or changing a ceiling requires offline migration.
+        Registration never confers runtime admission.
+        """
+        valid=lambda x:isinstance(x,str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',x)
+        if not isinstance(groups,dict) or not 1<=len(groups)<=16 or any(not valid(g) or type(n) is not int or not 1<=n<=16 for g,n in groups.items()) or not isinstance(workers,dict) or not 1<=len(workers)<=16 or any(not valid(w) or not isinstance(g,str) or g not in groups for w,g in workers.items()):raise ValueError('invalid resource group policy')
+        with self._db() as c:
+            for group,capacity in groups.items():
+                c.execute('INSERT OR IGNORE INTO heavy_resource_group VALUES(?,?)',(group,capacity))
+                if c.execute('SELECT capacity FROM heavy_resource_group WHERE name=?',(group,)).fetchone()[0]!=capacity:raise QueueConflict('resource group ceiling mismatch')
+            for worker,group in workers.items():
+                c.execute('INSERT OR IGNORE INTO heavy_group_worker VALUES(?,?)',(worker,group))
+                if c.execute('SELECT group_name FROM heavy_group_worker WHERE worker=?',(worker,)).fetchone()[0]!=group:raise QueueConflict('worker resource group mismatch')
+    def resource_group_health(self):
+        with self._db() as c:
+            self._expire(c,time.time())
+            return [dict(r) for r in c.execute("""SELECT g.name,g.capacity,
+                count(CASE WHEN q.status IN ('running','hold') THEN 1 END) occupied,
+                count(CASE WHEN q.status='hold' THEN 1 END) held
+                FROM heavy_resource_group g LEFT JOIN heavy_group_worker w ON w.group_name=g.name
+                LEFT JOIN heavy_request q ON q.worker=w.worker AND q.status IN ('running','hold')
+                GROUP BY g.name,g.capacity ORDER BY g.name""")]
+    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None,priority_age_seconds=None,task_id=None,authorize_owner=None,resource_group=None,group_budget=None):
         if not isinstance(worker,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',worker) or authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
         if task_id is not None and (not isinstance(task_id,str) or not re.fullmatch(r'[0-9a-f]{32}',task_id) or not callable(authorize_owner)):raise ValueError('invalid targeted claim')
+        if (resource_group is None)!=(group_budget is None) or (resource_group is not None and (not isinstance(resource_group,str) or type(group_budget) is not int or not 0<=group_budget<=16)):raise ValueError('invalid resource group claim')
         if priority_age_seconds is not None and (type(priority_age_seconds) is not int or not 1<=priority_age_seconds<=300):raise ValueError('invalid scheduling age bound')
         with self._db() as c:
             if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
             now=time.time();self._expire(c,now)
+            group=c.execute('SELECT w.group_name,g.capacity FROM heavy_group_worker w JOIN heavy_resource_group g ON g.name=w.group_name WHERE w.worker=?',(worker,)).fetchone()
+            if group is not None:
+                if resource_group!=group['group_name']:raise QueueUnavailable('resource group binding required')
+                occupied=c.execute("SELECT count(*) FROM heavy_request q JOIN heavy_group_worker w ON w.worker=q.worker WHERE w.group_name=? AND q.status IN ('running','hold')",(resource_group,)).fetchone()[0]
+                if occupied>=min(group['capacity'],group_budget):return None
+            elif resource_group is not None:raise QueueUnavailable('unregistered resource group worker')
             # A crashed or uncertain worker cannot silently consume another
             # task under the same identity. An operator must reconcile custody.
             if c.execute("SELECT 1 FROM heavy_request WHERE worker=? AND status IN ('running','hold') LIMIT 1",(worker,)).fetchone():return None

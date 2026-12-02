@@ -24,11 +24,13 @@ class FleetWorker:
     ready: object
 
 class FleetHeavyScheduler:
-    def __init__(self,queue,workers,*,group_capacity,authorize_owner,authorize_worker,efficiency=None,priority_age_seconds=30):
+    def __init__(self,queue,workers,*,group_capacity,group_limits,authorize_owner,authorize_worker,efficiency=None,priority_age_seconds=30):
         self.queue=queue;self.workers=tuple(workers);self.group_capacity=dict(group_capacity)
         if not 1<=len(self.workers)<=16 or len({w.identity for w in self.workers})!=len(self.workers) or not 1<=priority_age_seconds<=300 or type(priority_age_seconds) is not int:raise ValueError('invalid fleet scheduler')
         for w in self.workers:
             if not isinstance(w,FleetWorker) or not isinstance(w.pin,RuntimePin) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',w.identity) or w.group not in self.group_capacity or not isinstance(getattr(w.execute,'capabilities',None),WorkerCapabilities) or not all(callable(x) for x in (w.execute,w.resolve,w.ready,self.group_capacity[w.group])):raise ValueError('invalid fleet worker policy')
+        if not isinstance(group_limits,dict) or set(group_limits)!=set(self.group_capacity):raise ValueError('explicit resource group ceilings required')
+        self.queue.register_resource_groups(group_limits,{w.identity:w.group for w in self.workers})
         self.authorize_owner=authorize_owner;self.authorize_worker=authorize_worker;self.efficiency=efficiency;self.age=priority_age_seconds;self._lock=threading.Lock();self._skips={w.identity:0 for w in self.workers}
     def _target(self,w):
         try:
@@ -57,6 +59,9 @@ class FleetHeavyScheduler:
             for group,probe in self.group_capacity.items():
                 try:n=probe();capacities[group]=n if type(n) is int and 0<=n<=16 else 0
                 except Exception:capacities[group]=0
+            budgets=dict(capacities)
+            for row in self.queue.resource_group_health():
+                if row['name'] in capacities:capacities[row['name']]=max(0,min(capacities[row['name']],row['capacity'])-row['occupied'])
             targets={w.identity:t for w in self.workers if capacities[w.group]>0 and (t:=self._target(w)) is not None}
             rates=self._rates();tasks=self.queue.scheduling_inventory(authorize_owner=self.authorize_owner,priority_age_seconds=self.age)
             available=[w for w in self.workers if w.identity in targets];assignments=[]
@@ -80,10 +85,10 @@ class FleetHeavyScheduler:
                 try:
                     def ready():return self._target(w)==target
                     if not ready():return 'unavailable'
-                    result=run_one(self.queue,w.identity,authorize_worker=self.authorize_worker,authorize_owner=self.authorize_owner,ready=ready,execute=w.execute,task_id=ident)
+                    result=run_one(self.queue,w.identity,authorize_worker=self.authorize_worker,authorize_owner=self.authorize_owner,ready=ready,execute=w.execute,task_id=ident,resource_group=w.group,group_budget=budgets[w.group])
                     return result['status'] if result else 'stale_or_quarantined'
                 except Exception:return 'unconfirmed'
             with ThreadPoolExecutor(max_workers=max(1,len(assignments))) as pool:results=list(pool.map(one,assignments))
             counts={v:results.count(v) for v in set(results)};health=self.queue.health()
-            return {'status':'hold' if health['unresolved_claims'] or any(k in counts for k in ('hold','partial','blocked','unavailable','unconfirmed')) else 'ok','assigned':len(assignments),'outcomes':counts,'queue':health}
+            return {'status':'hold' if health['unresolved_claims'] or any(k in counts for k in ('hold','partial','blocked','unavailable','unconfirmed')) else 'ok','assigned':len(assignments),'outcomes':counts,'queue':health,'resource_groups':self.queue.resource_group_health()}
         finally:self._lock.release()
