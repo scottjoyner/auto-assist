@@ -39,3 +39,32 @@ def test_projection_is_replay_safe_owner_scoped_and_metadata_only(queue):
     with pytest.raises(QueueUnavailable):export_transition_page(queue,'b',after=0,limit=2,authorize=lambda o:o=='a',key=b'x'*32)
     with sqlite3.connect(queue.path) as db:db.execute("UPDATE heavy_artifact SET payload='{}'")
     with pytest.raises(QueueUnavailable):read(first['next_after'])
+
+
+def test_ranked_graph_context_prefers_relevant_metadata_and_reports_omissions():
+    def read(args,seconds):
+        t=args['value'];p=page(t)
+        p['truncated']=True
+        p['results']=[dict(node(t),node_id='a',trace_name='miscellaneous'),dict(node(t),node_id='b',trace_name='Ornith R9700'),dict(node(t),node_id='c',trace_name='Ornith context')]
+        return p
+    g=GraphContext(read_slice=read,select_traces=lambda *_:['trace-1'],authorize_owner=ALLOW,authorize_trace=lambda *_:True,record_limit=1)
+    r=g('a','Ornith R9700 context')[1]['sensorgraph_evidence'].call()
+    assert [x['node_id'] for x in r['pages'][0]['records']]==['b']
+    assert r['coverage']['candidate_count']==3 and r['coverage']['included_count']==1 and r['coverage']['omitted_count']==2
+    assert r['coverage']['upstream_truncated'] and len(r['coverage']['candidate_sha256'])==64
+    assert r==g('a','Ornith R9700 context')[1]['sensorgraph_evidence'].call()
+
+
+def test_graph_ranking_rejects_cross_trace_node_identity_conflict():
+    g=GraphContext(read_slice=lambda args,_:page(args['value']),select_traces=lambda *_:['trace-1','trace-2'],authorize_owner=ALLOW,authorize_trace=lambda *_:True)
+    with pytest.raises(ToolUnavailable):g('a','query')[1]['sensorgraph_evidence'].call()
+
+
+def test_graph_ranking_preserves_complete_records_under_byte_cap():
+    def read(args,_):
+        t=args['value'];p=page(t);p['results']=[dict(node(t),node_id=str(i),trace_name='x'*120) for i in range(8)];return p
+    g=GraphContext(read_slice=read,select_traces=lambda *_:['trace-1'],authorize_owner=ALLOW,authorize_trace=lambda *_:True,evidence_bytes=1800)
+    r=g('a','query')[1]['sensorgraph_evidence'].call()
+    assert 0<r['coverage']['included_count']<8
+    assert all(len(x['trace_name'])==120 for x in r['pages'][0]['records'])
+    assert len(json.dumps(r,ensure_ascii=False,separators=(',',':')).encode())<=1800
