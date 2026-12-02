@@ -31,6 +31,22 @@ def no_outbound_posts(monkeypatch) -> _PostSpy:
     return spy
 
 
+@pytest.fixture(autouse=True)
+def _permit_synthetic_fixture_effects(monkeypatch):
+    """This module pins the *fleet-only routing* fail-closed contract, not the
+    global effect-authority gate (which is pinned independently in
+    ``test_llm_effect_authority_hold.py``).
+
+    Since ``chat``/``stream_chat`` now call ``_require_effect_authority`` before
+    any model selection, neutralize it here so these hermetic tests actually
+    reach the routing path they are meant to assert. This is test-local only;
+    production source has no grant bypass and the gate stays fully enforced.
+    """
+    monkeypatch.setattr(
+        llm_client, "_require_effect_authority", lambda *_args, **_kwargs: None
+    )
+
+
 def test_chat_fails_closed_with_no_hot_fleet_models(monkeypatch, no_outbound_posts):
     monkeypatch.setattr(llm_client, "_candidate_models", lambda _model=None: [])
 

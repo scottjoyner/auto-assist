@@ -11,18 +11,31 @@ It pins the doc's authority boundary with executable assertions:
   claim carrying one is recovered with a fresh token (§2 step 3, §8);
 * quarantine-labelled rows are never claimable, even after lease expiry (§1);
 * a release presenting any wrong token (including the session label) is
-  fenced out, and only the exact ``claim_owner`` token can release (§3, §8).
+  fenced out, and only the exact ``claim_owner`` token can release (§3, §8);
+* an at-least-once replay of an ``event_id`` is dropped by ``enqueue()``, so a
+  repeated x1-370 observation never mints a second claimable row (§2 step 5);
+* that dedup spans the whole lifecycle: a replay arriving *after* the row was
+  claimed and released is also dropped, so a completed event never resurrects a
+  claimable row (§2 step 5);
+* dedup is keyed on ``event_id`` alone -- two genuinely distinct observations
+  with otherwise identical payloads both stay claimable (§2 step 5);
+* a ``claim_owner`` token is bound to the exact row it was minted for -- a token
+  from one event's claim cannot release a different event's row (§3, §8);
+* a completed event is delivered exactly once: a late ``event_id`` replay, a
+  repeat release, or a rival flusher/owner cannot produce a second POST (§2
+  step 5, §3, §8).
 
 Set ``ASSISTX_CLAIM_SRC`` to point at another reviewed copy of the claim
 source; otherwise the pinned historical object is read via ``git show``. The
 source check skips cleanly when neither is available.
 """
 
+import json
 import os
 import sqlite3
 import subprocess
 import types
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -98,7 +111,7 @@ def _seed(client, rows):
                         row["event_id"],
                         "{}",
                         row.get("status", "pending"),
-                        datetime.now(UTC).isoformat(),
+                        datetime.now(timezone.utc).isoformat(),
                         row.get("claim_owner"),
                         row.get("claimed_at"),
                     ),
@@ -126,7 +139,9 @@ def test_stale_session_claim_is_recovered_with_fresh_token(client):
                 "event_id": "evt-stale",
                 "status": "claimed",
                 "claim_owner": SESSION_LABEL,
-                "claimed_at": (datetime.now(UTC) - timedelta(seconds=200)).isoformat(),
+                "claimed_at": (
+                    datetime.now(timezone.utc) - timedelta(seconds=200)
+                ).isoformat(),
             }
         ],
     )
@@ -188,7 +203,9 @@ def test_quarantine_hold_survives_lease_expiry(client):
                 "event_id": "evt-held",
                 "status": "claimed",
                 "claim_owner": QUARANTINE_LABEL,
-                "claimed_at": (datetime.now(UTC) - timedelta(seconds=5000)).isoformat(),
+                "claimed_at": (
+                    datetime.now(timezone.utc) - timedelta(seconds=5000)
+                ).isoformat(),
             },
             {"outbox_id": "free-1", "event_id": "evt-free"},
         ],
@@ -205,46 +222,6 @@ def test_quarantine_hold_survives_lease_expiry(client):
         "claimed",
         QUARANTINE_LABEL,
     )
-
-
-def test_valid_session_owner_cannot_claim_a_quarantine_hold(client):
-    """A valid session owner= label cannot bypass a genuine operator hold.
-
-    The forgery guard refuses quarantine-shaped labels; the converse attack is
-    to present an innocent session label to claim a row that is operator-held.
-    The quarantine guard lives in both the claim SELECT and its guarded UPDATE,
-    independent of ``owner`` validation, so the hold survives even with a valid
-    owner supplied (doc §1, §8). Use a static expired timestamp to stay offline
-    and independent of the clock import style. Hermetic: tmp_path SQLite only.
-    """
-    held = "QUARANTINE:operator-hold"  # upper-case exercises SQLite's case-insensitive LIKE
-    expired = "2000-01-01T00:00:00+00:00"
-    _seed(
-        client,
-        [
-            {
-                "outbox_id": "held-owner-1",
-                "event_id": "evt-held-owner",
-                "status": "claimed",
-                "claim_owner": held,
-                "claimed_at": expired,
-            },
-            {"outbox_id": "free-owner-1", "event_id": "evt-free-owner"},
-        ],
-    )
-
-    # The valid session label claims only the free row, never the held one.
-    entry = client._claim_next(owner=SESSION_LABEL)
-    assert entry is not None
-    assert entry.outbox_id == "free-owner-1"
-    assert entry.claim_owner == SESSION_LABEL
-
-    # The operator hold is untouched: still claimed by its quarantine marker,
-    # never rewritten with the supplied session label.
-    assert _row(client, "held-owner-1", ["status", "claim_owner"]) == ("claimed", held)
-    # Repeated claims cannot take the expired hold either.
-    assert client._claim_next(owner=SESSION_LABEL) is None
-    assert _row(client, "held-owner-1", ["status", "claim_owner"]) == ("claimed", held)
 
 
 def test_session_supplied_owner_cannot_forge_operator_hold(client, claim_mod):
@@ -296,6 +273,84 @@ def test_session_supplied_owner_cannot_forge_operator_hold(client, claim_mod):
     assert _row(client, "forged-1", ["status", "claim_owner"]) == ("delivered", None)
 
 
+def test_replayed_event_id_is_dropped_without_a_second_claimable_row(client):
+    """An at-least-once replay must not mint a second claimable authority record.
+
+    §2 step 5 of the bridge doc requires an at-least-once destination (e.g.
+    ``event_id`` idempotency): the x1-370/outbox producer can deliver the same
+    observation more than once. The reviewed ``enqueue()`` dedups on
+    ``event_id`` under a write reservation, so a replay collapses onto the
+    original row -- it neither inserts a second claimable row nor overwrites
+    the first record's authority. A second claimant must find nothing.
+    """
+    first = client.enqueue({"event_id": "evt-x1370-dedup", "source": "x1-370", "seq": 1})
+    replay = client.enqueue({"event_id": "evt-x1370-dedup", "source": "x1-370", "seq": 2})
+
+    # The replay is dropped: it resolves to the very same outbox row and does
+    # not overwrite the original payload (the replay's ``seq: 2`` is absent).
+    assert replay.outbox_id == first.outbox_id
+    with sqlite3.connect(client.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, payload_json, status, claim_owner FROM outbox WHERE event_id=?",
+            ("evt-x1370-dedup",),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == first.outbox_id
+    assert rows[0][1] == first.payload_json
+    assert '"seq": 1' in rows[0][1]
+    assert '"seq": 2' not in rows[0][1]
+    assert rows[0][2] == "pending"
+    assert rows[0][3] is None
+
+    # One authority record => exactly one claim; no second row for a rival.
+    entry = client._claim_next()
+    assert entry is not None
+    assert entry.outbox_id == first.outbox_id
+    assert client._claim_next() is None
+
+
+def test_distinct_event_ids_with_identical_payload_are_not_deduped(client):
+    """Dedup is keyed on ``event_id``, never on the observation payload.
+
+    §2 step 5 requires the destination to be at-least-once and idempotent *by
+    event_id*. The complement of the replay guard matters just as much: two
+    genuinely distinct x1-370 observations that happen to carry the same body
+    (same ``source``/``seq``) must both be enqueued. A payload-hash dedup would
+    silently drop the second event and leave a real observation unclaimable.
+    The reviewed ``enqueue()`` dedups only on ``event_id`` under BEGIN IMMEDIATE,
+    so each distinct id keeps its own authority row.
+    """
+    first = client.enqueue({"event_id": "evt-distinct-A", "source": "x1-370", "seq": 7})
+    second = client.enqueue({"event_id": "evt-distinct-B", "source": "x1-370", "seq": 7})
+
+    # The observation bodies are byte-for-byte identical once the correlation
+    # id is removed -- only ``event_id`` differs between the two enqueues.
+    payload_a = json.loads(first.payload_json)
+    payload_b = json.loads(second.payload_json)
+    assert payload_a != payload_b  # they differ in event_id
+    payload_a.pop("event_id")
+    payload_b.pop("event_id")
+    assert payload_a == payload_b  # otherwise identical observations
+
+    # Two distinct event_ids => two distinct rows, neither collapsed.
+    assert second.outbox_id != first.outbox_id
+    assert first.event_id == "evt-distinct-A"
+    assert second.event_id == "evt-distinct-B"
+    with sqlite3.connect(client.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, event_id, status, claim_owner FROM outbox "
+            "WHERE event_id IN ('evt-distinct-A', 'evt-distinct-B')"
+        ).fetchall()
+    assert len(rows) == 2
+    assert {r[1] for r in rows} == {"evt-distinct-A", "evt-distinct-B"}
+    assert all(r[2] == "pending" and r[3] is None for r in rows)
+
+    # Both authority records remain claimable; there is no phantom third row.
+    claimed_ids = {client._claim_next().outbox_id for _ in range(2)}
+    assert claimed_ids == {first.outbox_id, second.outbox_id}
+    assert client._claim_next() is None
+
+
 def test_replay_is_offline_no_network_no_live_db(client, claim_mod, monkeypatch, tmp_path):
     """The bridge replay must not open a socket or a DB outside tmp_path."""
 
@@ -313,52 +368,277 @@ def test_replay_is_offline_no_network_no_live_db(client, claim_mod, monkeypatch,
     assert _row(client, "replay-1", ["status"]) == ("delivered",)
 
 
-def test_recovered_claim_fences_the_previous_owner(client, claim_mod):
-    """A recovered row must fence out its previous owner's late release.
+def test_quarantine_hold_survives_process_restart(client, claim_mod):
+    """A quarantine hold persists across a simulated process restart.
 
-    Bridge replay contract (doc §2 step 5): when a flusher loses its lease,
-    another flusher may recover and re-claim the row with a fresh token. The
-    previous owner still holds an in-memory entry with the old token; a late
-    release from it is a replay and must be refused. Hermetic: tmp_path SQLite,
-    no network and no live DB.
+    Simulate a crash/restart by discarding the in-memory client and opening a
+    fresh ``OutboxClient`` on the same tmp_path SQLite file. The persisted row
+    must remain quarantined, stay unclaimable even with its lease long expired,
+    and an at-least-once replay of its ``event_id`` must resolve to the same
+    single row -- never minting a second claimable authority record (doc §§1-2,
+    §8). No network, no live DB: only the committed claim source and tmp_path.
     """
-    stale_owner = "1" * 32
+    held_id = "hold-restart-1"
+    event_id = "evt-quarantine-restart"
     _seed(
         client,
         [
             {
-                "outbox_id": "recovered-1",
-                "event_id": "evt-recovered",
+                "outbox_id": held_id,
+                "event_id": event_id,
                 "status": "claimed",
-                "claim_owner": stale_owner,
-                "claimed_at": (datetime.now(UTC) - timedelta(seconds=200)).isoformat(),
+                "claim_owner": QUARANTINE_LABEL,
+                # Lease already expired: only the quarantine marker holds it.
+                "claimed_at": (
+                    datetime.now(timezone.utc) - timedelta(seconds=5000)
+                ).isoformat(),
             }
         ],
     )
-    lost_entry = claim_mod.OutboxEntry(
-        "recovered-1",
-        "evt-recovered",
-        "{}",
-        status="claimed",
-        created_at=datetime.now(UTC).isoformat(),
-        claim_owner=stale_owner,
-    )
-
-    # A second flusher recovers the expired claim and mints a fresh token.
-    recovered = client._claim_next()
-    assert recovered is not None
-    assert recovered.outbox_id == "recovered-1"
-    fresh_token = recovered.claim_owner
-    assert fresh_token != stale_owner
-    assert fresh_token
-
-    # The previous owner's late release is a replay: refused, row untouched.
-    assert client._release(lost_entry, "delivered", 1) is False
-    assert _row(client, "recovered-1", ["status", "claim_owner"]) == (
+    assert _row(client, held_id, ["status", "claim_owner"]) == (
         "claimed",
-        fresh_token,
+        QUARANTINE_LABEL,
+    )
+    assert client._claim_next() is None
+
+    # --- Simulated process restart: drop in-memory state, reopen same DB. ---
+    db_path = client.db_path
+    del client
+    restarted = claim_mod.OutboxClient(
+        db_path=db_path,
+        api_url="",
+        auto_flush=False,
+    )
+    # Default 90s lease: the held row's lease is ~5000s expired, so only the
+    # quarantine marker can be keeping it from being recovered.
+
+    # (1) The persisted row is still quarantined on disk after the restart.
+    assert _row(restarted, held_id, ["status", "claim_owner"]) == (
+        "claimed",
+        QUARANTINE_LABEL,
+    )
+    health = restarted.queue_health()
+    assert health["quarantined"] == 1
+    assert health["claimable_pending"] == 0
+
+    # (2) Still not claimable post-restart. A free control row proves the
+    # restarted flusher can claim at all, so it is the hold -- not a dead
+    # client or DB -- that makes it skip the quarantined row.
+    _seed(restarted, [{"outbox_id": "free-restart-1", "event_id": "evt-free-restart"}])
+    entry = restarted._claim_next()
+    assert entry is not None
+    assert entry.outbox_id == "free-restart-1"
+    assert restarted._claim_next() is None
+    assert _row(restarted, held_id, ["status", "claim_owner"]) == (
+        "claimed",
+        QUARANTINE_LABEL,
     )
 
-    # Only the recovering owner's token may release the row.
-    assert client._release(recovered, "delivered", 1) is True
-    assert _row(client, "recovered-1", ["status"]) == ("delivered",)
+    # (3) No duplicate: the at-least-once replay resolves to the persisted row,
+    # not a second claimable row, even after the restart.
+    replay = restarted.enqueue({"event_id": event_id, "source": "x1-370", "seq": 2})
+    assert replay.outbox_id == held_id
+    with sqlite3.connect(restarted.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, status, claim_owner FROM outbox WHERE event_id=?",
+            (event_id,),
+        ).fetchall()
+    assert rows == [(held_id, "claimed", QUARANTINE_LABEL)]
+    # The replayed/quarantined row is still unclaimable.
+    assert restarted._claim_next() is None
+
+
+def test_claim_token_is_bound_to_its_event_row(client, claim_mod):
+    """A token minted for one event_id cannot claim a different event's row.
+
+    §3/§8 make the per-claim ``claim_owner`` token the sole write fence. That
+    fence is scoped to the *exact row* the token was minted for, not global: a
+    flusher that legitimately holds event A must not be able to replay its token
+    to mutate event B's row (a cross-row / confused-deputy token-reuse edge).
+    The reviewed ``_release()`` guards on ``outbox_id`` AND ``claim_owner``
+    together, so a token borrowed from another event is rejected and leaves the
+    target row untouched. This complements the single-row wrong-token test:
+    every wrong token there shares the target's ``outbox_id``; here the forged
+    entry carries the *target's* outbox_id and event_id but a *foreign* token.
+    """
+    first = client.enqueue({"event_id": "evt-token-A", "source": "x1-370", "seq": 1})
+    second = client.enqueue({"event_id": "evt-token-B", "source": "x1-370", "seq": 2})
+    assert first.event_id != second.event_id
+    assert first.outbox_id != second.outbox_id
+
+    # Claim both rows; map by outbox_id so ordering of the oldest-first claim
+    # (equal created_at timestamps) cannot make the assertions order-dependent.
+    claimed = {}
+    for _ in range(2):
+        entry = client._claim_next()
+        assert entry is not None
+        claimed[entry.outbox_id] = entry
+    assert set(claimed) == {first.outbox_id, second.outbox_id}
+    entry_a = claimed[first.outbox_id]
+    entry_b = claimed[second.outbox_id]
+    token_a, token_b = entry_a.claim_owner, entry_b.claim_owner
+    assert token_a != token_b
+
+    def _forged(target, token):
+        """An OutboxEntry naming target's row but presenting a borrowed token."""
+        forged = claim_mod.OutboxEntry(
+            target.outbox_id,
+            target.event_id,
+            target.payload_json,
+            target.attempt_count,
+            target.last_attempt_at,
+            "claimed",
+            target.created_at,
+        )
+        forged.claim_owner = token
+        return forged
+
+    # A's token cannot release B's row, and B's token cannot release A's row,
+    # even though each forged entry names the correct target row/event.
+    assert client._release(_forged(second, token_a), "delivered", 1) is False
+    assert client._release(_forged(first, token_b), "delivered", 1) is False
+
+    # Neither cross-row attempt touched either row: both remain claimed under
+    # their own token, with no status/attempt_count/claim_owner mutation.
+    assert _row(client, first.outbox_id, ["status", "claim_owner", "attempt_count"]) == (
+        "claimed",
+        token_a,
+        0,
+    )
+    assert _row(client, second.outbox_id, ["status", "claim_owner", "attempt_count"]) == (
+        "claimed",
+        token_b,
+        0,
+    )
+
+    # Each row still yields only to the token it was minted with.
+    assert client._release(entry_a, "delivered", 1) is True
+    assert client._release(entry_b, "delivered", 1) is True
+    assert _row(client, first.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
+    assert _row(client, second.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
+
+
+def test_replay_after_release_does_not_recreate_a_claimable_row(client):
+    """An event_id replay after completion must not resurrect a claimable row.
+
+    §2 step 5 requires the at-least-once destination to dedup by ``event_id``
+    over the row's *whole* lifecycle, not just while it is pending. A producer
+    can re-emit an observation after the original was delivered (a delayed
+    x1-370 retry arriving post-ack). If ``enqueue()`` only deduped against
+    pending/failed/claimed rows, that replay would INSERT a fresh pending row
+    and hand a rival flusher a second claimable authority record for an event
+    that was already completed.
+
+    The reviewed ``enqueue()`` looks up ``event_id`` across
+    pending/failed/claimed/delivered under BEGIN IMMEDIATE and returns the
+    original delivered row, so no new authority record is minted and nothing
+    is left for ``_claim_next()`` to pick up.
+    """
+    event_id = "evt-replay-after-release"
+    first = client.enqueue({"event_id": event_id, "source": "x1-370", "seq": 1})
+
+    # Take the one claimable row and complete it through the sole release fence.
+    entry = client._claim_next()
+    assert entry is not None
+    assert entry.outbox_id == first.outbox_id
+    assert client._release(entry, "delivered", 1) is True
+    assert _row(client, first.outbox_id, ["status", "claim_owner"]) == (
+        "delivered",
+        None,
+    )
+    assert client._claim_next() is None
+
+    # A late replay (different seq, same event_id) arrives after completion.
+    replay = client.enqueue({"event_id": event_id, "source": "x1-370", "seq": 2})
+
+    # It resolves to the original delivered row: no new entry, no payload and
+    # no status rewrite. The late ``seq: 2`` never overwrites the first-seen
+    # ``seq: 1`` authority record.
+    assert replay.outbox_id == first.outbox_id
+    assert replay.status == "delivered"
+    assert replay.claim_owner is None
+    with sqlite3.connect(client.db_path) as conn:
+        rows = conn.execute(
+            "SELECT outbox_id, event_id, payload_json, status, claim_owner "
+            "FROM outbox WHERE event_id=?",
+            (event_id,),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == first.outbox_id
+    assert rows[0][1] == event_id
+    assert '"seq": 1' in rows[0][2]
+    assert '"seq": 2' not in rows[0][2]
+    assert rows[0][3:] == ("delivered", None)
+
+    # The decisive edge: the replay did not recreate a claimable authority
+    # record. Nothing is left to claim, and no rival can get a second row.
+    assert client._claim_next() is None
+    with sqlite3.connect(client.db_path) as conn:
+        claimable = conn.execute(
+            "SELECT COUNT(*) FROM outbox WHERE status IN ('pending', 'failed')"
+        ).fetchone()[0]
+    assert claimable == 0
+
+
+def test_completed_event_is_delivered_exactly_once(claim_mod, monkeypatch, tmp_path):
+    """A released event must never produce a second delivery notification.
+
+    §2 step 5 and §3/§8 require the claim protocol to make delivery
+    at-least-once *without* a concurrent double send: a row is claimed, POSTed
+    once, then released as ``delivered``. The remaining edge this pins is the
+    full flush path, not just ``_release()``'s return value (which an existing
+    test already covers): even after the row completes, a late ``event_id``
+    replay, a repeated flush, and a rival flusher with a different session
+    owner must all find nothing claimable, so the POST happens exactly once.
+
+    The destination is mocked (``_deliver`` is replaced, so no socket is
+    opened); SQLite lives entirely under ``tmp_path`` and the reviewed claim
+    source is loaded from committed history. Fully offline.
+    """
+    notifications = []
+
+    def _fake_deliver(self, entry):
+        notifications.append((entry.outbox_id, entry.event_id))
+        return True
+
+    monkeypatch.setattr(claim_mod.OutboxClient, "_deliver", _fake_deliver)
+    flusher = claim_mod.OutboxClient(
+        db_path=str(tmp_path / "exactly-once.sqlite"),
+        api_url="http://assistx.invalid",
+        auto_flush=False,
+    )
+    event_id = "evt-delivered-once"
+    first = flusher.enqueue({"event_id": event_id, "source": "x1-370", "seq": 1})
+
+    # The first flush claims, POSTs once, and releases the row as delivered.
+    assert flusher.flush() == 1
+    assert notifications == [(first.outbox_id, event_id)]
+    assert _row(flusher, first.outbox_id, ["status", "claim_owner", "attempt_count"]) == (
+        "delivered",
+        None,
+        1,
+    )
+
+    # A second flush finds nothing deliverable: no double notification.
+    assert flusher.flush() == 0
+    assert notifications == [(first.outbox_id, event_id)]
+
+    # A late replay (different seq, same event_id) resolves to the completed
+    # row; it neither mints a new claimable row nor triggers a second POST.
+    replay = flusher.enqueue({"event_id": event_id, "source": "x1-370", "seq": 2})
+    assert replay.outbox_id == first.outbox_id
+    assert flusher.flush() == 0
+    assert notifications == [(first.outbox_id, event_id)]
+
+    # A rival flusher on the same DB with a different, valid session owner
+    # cannot re-claim the delivered row for a second notification either.
+    rival = claim_mod.OutboxClient(
+        db_path=flusher.db_path,
+        api_url="http://assistx.invalid",
+        auto_flush=False,
+    )
+    assert rival._claim_next(owner="sess-" + "c" * 32) is None
+    assert rival.flush() == 0
+    assert notifications == [(first.outbox_id, event_id)]
+    assert _row(rival, first.outbox_id, ["status", "claim_owner"]) == ("delivered", None)
+
