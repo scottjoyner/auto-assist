@@ -137,8 +137,9 @@ class HeavyTaskQueue:
             r=c.execute('SELECT * FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone()
             return self._view(r) if r else None
 
-    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None,priority_age_seconds=None):
+    def claim(self,worker,*,authorize,allow_dependencies=False,capabilities=None,priority_age_seconds=None,task_id=None,authorize_owner=None):
         if not isinstance(worker,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',worker) or authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+        if task_id is not None and (not isinstance(task_id,str) or not re.fullmatch(r'[0-9a-f]{32}',task_id) or not callable(authorize_owner)):raise ValueError('invalid targeted claim')
         if priority_age_seconds is not None and (type(priority_age_seconds) is not int or not 1<=priority_age_seconds<=300):raise ValueError('invalid scheduling age bound')
         with self._db() as c:
             if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
@@ -154,6 +155,8 @@ class HeavyTaskQueue:
                 AND NOT EXISTS (SELECT 1 FROM heavy_dependency d JOIN heavy_request p ON p.id=d.predecessor
                     LEFT JOIN heavy_artifact a ON a.task_id=p.id WHERE d.task_id=q.id AND (?=0 OR p.owner<>q.owner OR p.status<>'completed' OR a.ref IS NULL))"""
             args=(context,labels_json,int(allow_dependencies is True))
+            if task_id is not None:
+                eligible+=' AND q.id=?';args=(*args,task_id)
             if priority_age_seconds is None:
                 r=c.execute(eligible+' ORDER BY q.created,q.id LIMIT 1',args).fetchone()
             else:
@@ -177,11 +180,42 @@ class HeavyTaskQueue:
                         CASE WHEN e.created<=? THEN 0 ELSE k.descendants END DESC,
                         e.created,e.id LIMIT 1""",(*args,*([now-priority_age_seconds]*3))).fetchone()
             if not r:return None
+            if authorize_owner is not None and authorize_owner(r['owner']) is not True:return None
             if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
             if r['deadline']<=time.time():return None
             token=secrets.token_hex(32)
             c.execute("UPDATE heavy_request SET status='running',worker=?,claim_hash=? WHERE id=? AND status='queued'",(worker,hashlib.sha256(token.encode()).hexdigest(),r['id']))
             return {'task_id':r['id'],'owner':r['owner'],'query':r['query'],'deadline_at':r['deadline'],'claim_token':token}
+
+    def scheduling_inventory(self,*,authorize_owner,priority_age_seconds=30):
+        """Trusted scheduler snapshot; contains no prompt, answer or claim token.
+
+        The exact targeted claim repeats dependency/capability/owner checks
+        inside its write transaction. This snapshot is never dispatch authority.
+        """
+        if type(priority_age_seconds) is not int or not 1<=priority_age_seconds<=300:raise ValueError('invalid scheduling age bound')
+        with self._db() as c:
+            now=time.time();self._expire(c,now)
+            rows=c.execute("""WITH RECURSIVE eligible AS (
+                SELECT q.id,q.owner,q.created,q.deadline,coalesce(p.required_context,0) required_context,
+                    coalesce(p.capabilities,'[]') capabilities,
+                    EXISTS(SELECT 1 FROM heavy_dependency d WHERE d.task_id=q.id) has_dependencies
+                FROM heavy_request q LEFT JOIN heavy_task_policy p ON p.task_id=q.id
+                WHERE q.status='queued' AND NOT EXISTS(SELECT 1 FROM heavy_dependency d
+                    JOIN heavy_request pred ON pred.id=d.predecessor LEFT JOIN heavy_artifact a ON a.task_id=pred.id
+                    WHERE d.task_id=q.id AND (pred.status<>'completed' OR pred.owner<>q.owner OR a.ref IS NULL))),
+                walk(root,node,depth) AS (
+                    SELECT id,id,0 FROM eligible UNION
+                    SELECT w.root,d.task_id,w.depth+1 FROM walk w JOIN heavy_dependency d ON d.predecessor=w.node
+                    JOIN heavy_request child ON child.id=d.task_id AND child.status='queued'
+                    JOIN heavy_plan_node parent ON parent.task_id=w.node JOIN heavy_plan_node nxt ON nxt.task_id=child.id AND nxt.plan_id=parent.plan_id
+                    WHERE w.depth<7),
+                critical AS (SELECT root,max(depth) depth,count(DISTINCT node)-1 descendants FROM walk GROUP BY root)
+                SELECT e.*,k.depth,k.descendants FROM eligible e JOIN critical k ON k.root=e.id
+                ORDER BY CASE WHEN e.created<=? THEN 0 ELSE 1 END,
+                    CASE WHEN e.created<=? THEN 0 ELSE k.depth END DESC,
+                    CASE WHEN e.created<=? THEN 0 ELSE k.descendants END DESC,e.created,e.id LIMIT 128""",(now-priority_age_seconds,)*3).fetchall()
+            return [{**dict(r),'capabilities':tuple(json.loads(r['capabilities']))} for r in rows if authorize_owner(r['owner']) is True]
 
     def hold(self,worker,ident,token,*,authorize):
         """Quarantine an uncertain claim immediately; never release or replay it."""
