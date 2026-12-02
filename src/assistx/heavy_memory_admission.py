@@ -55,3 +55,29 @@ def evaluate_memory_admission(processes,*,min_available_kib,min_swap_free_kib,pr
     if used:reasons.append('inference_process_swap_present')
     return {'status':'hold' if reasons else 'pass','reasons':reasons,'available_kib':host['MemAvailable'],
             'swap_free_kib':host['SwapFree'],'inference_swap_kib':used,'process_count':len(processes)}
+
+
+def evaluate_cgroup_swap_controls(processes,*,proc_root='/proc',cgroup_root='/sys/fs/cgroup'):
+    """Require both zero effective swap limit and zero residual cgroup swap.
+
+    A newly lowered memory.swap.max does not reclaim existing swapped pages.
+    Deduplicate shared cgroups; never follow a caller-supplied cgroup path.
+    """
+    processes=tuple(processes);root=Path(proc_root);cgroot=Path(cgroup_root);seen=set();used=0;reasons=[]
+    if not processes or any(not isinstance(p,RuntimeProcess) or type(p.pid) is not int or p.pid<=0 or type(p.start_ticks) is not int or p.start_ticks<=0 for p in processes):raise ValueError('invalid owner process inventory')
+    try:
+        for p in processes:
+            directory=root/str(p.pid)
+            if _start_ticks(directory/'stat')!=p.start_ticks:raise ValueError('identity changed')
+            lines=[s[3:] for s in (directory/'cgroup').read_text().splitlines() if s.startswith('0::')]
+            if len(lines)!=1 or not lines[0].startswith('/') or '..' in Path(lines[0]).parts:raise ValueError('invalid cgroup evidence')
+            path=cgroot/lines[0].lstrip('/')
+            if path not in seen:
+                limit=(path/'memory.swap.max').read_text().strip();current=(path/'memory.swap.current').read_text().strip()
+                if not current.isdigit() or (limit!='max' and not limit.isdigit()):raise ValueError('invalid swap control')
+                if limit!='0' and 'swap_limit_not_zero' not in reasons:reasons.append('swap_limit_not_zero')
+                used+=int(current);seen.add(path)
+            if _start_ticks(directory/'stat')!=p.start_ticks or [s[3:] for s in (directory/'cgroup').read_text().splitlines() if s.startswith('0::')]!=lines:raise ValueError('identity changed')
+    except (OSError,ValueError,IndexError):return {'status':'hold','reasons':['cgroup_swap_evidence_unavailable']}
+    if used:reasons.append('residual_cgroup_swap_present')
+    return {'status':'hold' if reasons else 'pass','reasons':reasons,'cgroup_swap_bytes':used,'cgroups':len(seen)}

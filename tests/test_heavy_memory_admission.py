@@ -26,3 +26,14 @@ def test_pid_reuse_and_missing_counter_fail_closed(tmp_path):
     assert check(tmp_path,fixture(tmp_path,start=100))['reasons']==['memory_evidence_unavailable']
     ps=fixture(tmp_path);(tmp_path/'42'/'status').write_text('Name: llama\n')
     assert check(tmp_path,ps)['status']=='hold'
+
+
+def test_zero_swap_limit_does_not_clear_residual_pages(tmp_path):
+    from assistx.heavy_memory_admission import evaluate_cgroup_swap_controls
+    ps=fixture(tmp_path);(tmp_path/'42'/'cgroup').write_text('0::/runtime\n');cg=tmp_path/'cg'/'runtime';cg.mkdir(parents=True)
+    (cg/'memory.swap.max').write_text('0\n');(cg/'memory.swap.current').write_text('8192\n')
+    def check():return evaluate_cgroup_swap_controls(ps,proc_root=tmp_path,cgroup_root=tmp_path/'cg')
+    assert check()['reasons']==['residual_cgroup_swap_present']
+    (cg/'memory.swap.current').write_text('0\n');assert check()['status']=='pass'
+    (cg/'memory.swap.max').write_text('max\n');assert check()['reasons']==['swap_limit_not_zero']
+    (tmp_path/'42'/'cgroup').write_text('0::/../runtime\n');assert check()['status']=='hold'
