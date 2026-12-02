@@ -109,6 +109,29 @@ def test_busy_does_not_dispatch_twice():
         assert future.result(timeout=5).status_code == 200
 
 
+def _canonical_schema(value):
+    """Pydantic versions emit singleton Literal as either enum or const.
+    Normalize only that equivalent JSON Schema keyword, leaving all constraints,
+    types, required fields, and other enums subject to strict equality.
+    """
+    if isinstance(value,list):
+        return [_canonical_schema(item) for item in value]
+    if not isinstance(value,dict):
+        return value
+    normalized={key:_canonical_schema(item) for key,item in value.items()}
+    values=normalized.get("enum")
+    if "const" not in normalized and isinstance(values,list) and len(values)==1:
+        normalized["const"]=normalized.pop("enum")[0]
+    return normalized
+
+
+def test_singleton_literal_normalization_does_not_hide_contract_drift():
+    assert _canonical_schema({"type":"string","enum":["a"]}) == _canonical_schema({"type":"string","const":"a"})
+    assert _canonical_schema({"type":"string","enum":["a","b"]}) != _canonical_schema({"type":"string","const":"a"})
+    assert _canonical_schema({"type":"string","enum":["a"]}) != _canonical_schema({"type":"string","const":"b"})
+    assert _canonical_schema({"type":"string","enum":["a"],"maxLength":4}) != _canonical_schema({"type":"string","const":"a","maxLength":5})
+
+
 def test_published_contract_matches_server_models():
     import json
     from pathlib import Path
@@ -116,7 +139,7 @@ def test_published_contract_matches_server_models():
     root = Path(__file__).resolve().parents[1] / "docs" / "contracts"
     for name, model in [("standard-agent-request.v1", StandardAgentRequest),
                         ("agent-response.v1", StandardAgentResponse)]:
-        assert json.loads((root / (name + ".schema.json")).read_text()) == model.model_json_schema()
+        assert _canonical_schema(json.loads((root / (name + ".schema.json")).read_text())) == _canonical_schema(model.model_json_schema())
 
 def test_admission_readiness_blocks_capability_and_execution():
     c=TestClient(app(lambda _: pytest.fail("must not execute"), lambda: False))

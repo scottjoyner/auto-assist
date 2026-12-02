@@ -755,9 +755,7 @@ def register_mobile_agent_routes(
     def heavy_submit(body: HeavyTaskRequest, request: Request, user: str = Depends(mobile_auth)):
         owner=heavy_owner(request)
         try:
-            if heavy_ready is None or heavy_ready() is not True:
-                raise QueueUnavailable("worker unavailable")
-            result=heavy_queue.submit(owner,body.idempotency_key,body.query)
+            result=heavy_queue.submit(owner,body.idempotency_key,body.query,ready=heavy_ready or (lambda:False))
         except ValueError:
             raise HTTPException(422,detail={"error":"invalid_heavy_request"}) from None
         except QueueConflict:
