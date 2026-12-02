@@ -17,11 +17,11 @@ from .lfm3_agent_canary import ToolUnavailable
 from .fleet_resource_slot_ledger import SlotLeaseDenied
 
 class HeavyFencedBroker(FencedBroker):
-    def __init__(self, ledger, marker_dir, authorize, upstream, *, context_tokens, tokenize, memory_ready, allow_thinking=False, renew_seconds=5):
+    def __init__(self, ledger, marker_dir, authorize, upstream, *, context_tokens, tokenize, memory_ready, slot_ready, allow_thinking=False, renew_seconds=5):
         super().__init__(ledger,marker_dir,authorize,upstream)
-        if type(context_tokens) is not int or not 4096<=context_tokens<=1048576 or not 0<renew_seconds<=10 or not callable(memory_ready):
+        if type(context_tokens) is not int or not 4096<=context_tokens<=1048576 or not 0<renew_seconds<=10 or not callable(memory_ready) or not callable(slot_ready):
             raise ValueError('invalid profile')
-        self.context_tokens=context_tokens;self.tokenize=tokenize;self.allow_thinking=allow_thinking;self.renew_seconds=renew_seconds;self.memory_ready=memory_ready
+        self.context_tokens=context_tokens;self.tokenize=tokenize;self.allow_thinking=allow_thinking;self.renew_seconds=renew_seconds;self.memory_ready=memory_ready;self.slot_ready=slot_ready
 
     def _memory(self):
         # An owner-installed gate must use current, authoritative PID inventory.
@@ -31,12 +31,33 @@ class HeavyFencedBroker(FencedBroker):
         except Exception:pass
         raise AdmissionUnavailable('inference memory admission unavailable')
 
+    def available_slots(self,target):
+        """Conservative snapshot; admission and atomic claim still rechecked."""
+        try:
+            self._current(target);self._memory()
+            fd=self._directory_fd();modefd=None
+            try:
+                modefd=self._mode_lock(fd,shared=True)
+                try:os.stat(self.name,dir_fd=fd,follow_symlinks=False)
+                except FileNotFoundError:pass
+                else:return ()
+                free=[]
+                for slot in self.ledger.free_slots():
+                    marker=self.name+'.slot-'+str(slot)+'.inflight'
+                    try:os.stat(marker,dir_fd=fd,follow_symlinks=False)
+                    except FileNotFoundError:
+                        if self.slot_ready(target,slot) is True:free.append(slot)
+                return tuple(free)
+            finally:
+                if modefd is not None:os.close(modefd)
+                os.close(fd)
+        except Exception:return ()
+
     def ready(self,target):
-        try:self._memory()
-        except AdmissionUnavailable:return False
-        return super().ready(target)
+        return bool(self.available_slots(target))
 
     def __call__(self,target,body,seconds=120):
+        began=time.monotonic()
         self._current(target);self._memory()
         if (not isinstance(body,dict) or set(body)!={'model','messages','stream','temperature','max_tokens','chat_template_kwargs','response_format'}
                 or body['model']!=target.provider_model or body['stream'] is not False or type(body['max_tokens']) is not int
@@ -51,14 +72,15 @@ class HeavyFencedBroker(FencedBroker):
             raise ToolUnavailable('invalid_response')
         fd=self._directory_fd();modefd=None;lockfd=None;marker=None;lease=None;started=False;released=False
         call_id=uuid.uuid4().hex;stop=threading.Event();fault=threading.Event();thread=None
-        deadline=time.monotonic()+seconds
+        deadline=began+seconds
         try:
             modefd=self._mode_lock(fd,shared=True)
             # Do not coexist with the original runtime-wide broker marker.
             try:os.stat(self.name,dir_fd=fd,follow_symlinks=False)
             except FileNotFoundError:pass
             else:raise AdmissionUnavailable('legacy runtime unresolved')
-            for slot in range(self.ledger.capacity):
+            for slot in self.ledger.free_slots():
+                if self.slot_ready(target,slot) is not True:continue
                 stem=self.name+'.slot-'+str(slot)
                 candidate=os.open(stem+'.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600,dir_fd=fd)
                 try:fcntl.flock(candidate,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -84,7 +106,8 @@ class HeavyFencedBroker(FencedBroker):
                         if time.monotonic()>=deadline:raise TimeoutError()
                         lease=self.ledger.renew(lease)
                     except Exception:fault.set();return
-            remaining=min(seconds,(target.expires_at_ms-int(time.time()*1000))/1000-1)
+            if self.slot_ready(target,lease.slot) is not True:raise AdmissionUnavailable('physical slot not idle')
+            remaining=min(deadline-time.monotonic(),(target.expires_at_ms-int(time.time()*1000))/1000-1)
             if remaining<=0:raise AdmissionUnavailable('insufficient admission lifetime')
             thread=threading.Thread(target=heartbeat,daemon=True);thread.start();started=True
             # Owner-mediated upstream must bind the physical slot and attest termination.

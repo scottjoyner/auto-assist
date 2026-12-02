@@ -18,12 +18,18 @@ class HeavyWorkerSupervisor:
             raise ValueError('invalid owner-configured workers')
         self.authorize_worker=authorize_worker;self.authorize_owner=authorize_owner;self.ready=ready
         self._tick_lock=threading.Lock()
+        self._cursor=0
 
-    def tick(self):
+    def tick(self,*,capacity=None):
         """At most one claim per configured worker; no indefinite background loop."""
         if not self._tick_lock.acquire(blocking=False):
             return {'status':'busy','outcomes':{}}
         try:
+            limit=len(self.workers) if capacity is None else capacity
+            if type(limit) is not int or not 0<=limit<=len(self.workers):raise ValueError('invalid worker capacity')
+            if not limit:return {'status':'hold','outcomes':{},'queue':self.queue.health()}
+            selected=tuple(self.workers[(self._cursor+i)%len(self.workers)] for i in range(limit))
+            self._cursor=(self._cursor+limit)%len(self.workers)
             def one(w):
                 try:
                     if self.ready() is not True or self.authorize_worker(w.identity) is not True:
@@ -33,8 +39,8 @@ class HeavyWorkerSupervisor:
                     return result['status'] if result else 'idle_or_quarantined'
                 except Exception:
                     return 'unconfirmed'
-            with ThreadPoolExecutor(max_workers=len(self.workers)) as pool:
-                results=list(pool.map(one,self.workers))
+            with ThreadPoolExecutor(max_workers=limit) as pool:
+                results=list(pool.map(one,selected))
             # Do not expose query, task identifiers, owner or worker exception.
             counts={state:results.count(state) for state in set(results)}
             health=self.queue.health()

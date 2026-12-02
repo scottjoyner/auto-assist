@@ -46,3 +46,15 @@ def test_existing_quarantine_remains_visible_in_later_ticks(queue):
     s=HeavyWorkerSupervisor(queue,[Worker('w',lambda *_:None)],authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True)
     assert s.tick()['status']=='hold'
     assert s.tick()['queue']['unresolved_claims']==1
+
+
+def test_limited_capacity_rotates_and_leaves_other_task_queued(queue):
+    a=queue.submit('a','1','first');b=queue.submit('b','1','second');seen=[]
+    def execute(owner,ident,query,remaining):return evidence(ident,query)
+    def auth(w):seen.append(w);return True
+    s=HeavyWorkerSupervisor(queue,[Worker('w0',execute),Worker('w1',execute)],authorize_worker=auth,authorize_owner=ALLOW,ready=lambda:True)
+    assert s.tick(capacity=0)['queue']['states']=={'queued':2}
+    assert s.tick(capacity=1)['outcomes']=={'completed':1}
+    assert set(seen)=={'w0'};seen.clear()
+    assert s.tick(capacity=1)['outcomes']=={'completed':1}
+    assert set(seen)=={'w1'}

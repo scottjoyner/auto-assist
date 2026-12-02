@@ -31,6 +31,10 @@ class NativeHeavyLane:
             return resolve(pin)==target and authorize_runtime(target) is True and runtime_identity(target) is True
         def runtime_ready():
             return memory_ready() is True and check_launch_profile(launch_argv(),profile)['status']=='pass'
+        def physical_idle(target,slot):
+            if not authorized(target):return False
+            rows=request('GET','/slots',None,2)
+            return authorized(target) and check_slot_inventory(rows,profile) and any(r['id']==slot and not r['is_processing'] for r in rows)
         def upstream(target,body,remaining,slot):
             if not authorized(target):raise AdmissionUnavailable('native identity unavailable')
             response=request('POST','/v1/chat/completions',slot_request(body,slot,profile.slots),remaining)
@@ -44,24 +48,30 @@ class NativeHeavyLane:
                 raise ToolUnavailable('invalid_response')
             return value['input_tokens']
         self.broker=HeavyFencedBroker(ledger,marker_dir,authorized,upstream,context_tokens=profile.context_per_slot,
-                                     tokenize=tokenize,memory_ready=runtime_ready,allow_thinking=True)
+                                     tokenize=tokenize,memory_ready=runtime_ready,slot_ready=physical_idle,allow_thinking=True)
         executor=QueuedHeavyExecutor(pin=pin,resolve=resolve,complete=self.broker,tokenize=tokenize,
             context_provider=context_provider,authorize_owner=authorize_owner,context_tokens=profile.context_per_slot,
             output_tokens=output_tokens,seconds=seconds)
         self.supervisor=HeavyWorkerSupervisor(queue,[Worker(w,executor) for w in worker_ids],
             authorize_worker=authorize_worker,authorize_owner=authorize_owner,ready=self.ready)
 
-    def ready(self):
+    def available_slots(self):
         try:
             target=self.resolve(self.pin)
-            if not self.broker.ready(target):return False
+            slots=self.broker.available_slots(target)
+            if not slots:return ()
             rows=self.request('GET','/slots',None,2)
-            return self.runtime_identity(target) is True and self.resolve(self.pin)==target and check_slot_inventory(rows,self.profile)
-        except Exception:return False
+            if self.runtime_identity(target) is not True or self.resolve(self.pin)!=target or not check_slot_inventory(rows,self.profile):return ()
+            idle={r['id'] for r in rows if not r['is_processing']}
+            return tuple(slot for slot in slots if slot in idle)
+        except Exception:return ()
+
+    def ready(self):
+        return bool(self.available_slots())
 
     def mobile_options(self):
         """Explicit installer injection into register_mobile_agent_routes."""
         return {'heavy_queue':self.queue,'heavy_ready':self.ready}
 
     def tick(self):
-        return self.supervisor.tick()
+        return self.supervisor.tick(capacity=len(self.available_slots()))

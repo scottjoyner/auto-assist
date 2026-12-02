@@ -19,8 +19,8 @@ def setup(tmp_path):
     b={'model':'ornith','messages':[],'stream':False,'temperature':0,'max_tokens':4096,'chat_template_kwargs':{'enable_thinking':True},'response_format':{}}
     return l,root,t,b
 
-def make(setup,up,memory_ready=lambda:True):
-    l,d,t,b=setup;return HeavyFencedBroker(l,d,lambda _:True,up,context_tokens=65536,tokenize=lambda _:40000,memory_ready=memory_ready,allow_thinking=True,renew_seconds=.05)
+def make(setup,up,memory_ready=lambda:True,slot_ready=lambda *_:True):
+    l,d,t,b=setup;return HeavyFencedBroker(l,d,lambda _:True,up,context_tokens=65536,tokenize=lambda _:40000,memory_ready=memory_ready,slot_ready=slot_ready,allow_thinking=True,renew_seconds=.05)
 def test_two_slots_overlap_and_renew(setup):
     l,d,t,b=setup;barrier=threading.Barrier(2,timeout=3);seen=[]
     def upstream(target,body,timeout,slot):
@@ -42,7 +42,7 @@ def test_ambiguous_slot_quarantined_other_slot_usable(setup):
 
 def test_context_and_thinking_guard(setup):
     l,d,t,b=setup
-    broker=HeavyFencedBroker(l,d,lambda _:True,lambda *_:pytest.fail('dispatch'),context_tokens=4096,tokenize=lambda _:4000,memory_ready=lambda:True)
+    broker=HeavyFencedBroker(l,d,lambda _:True,lambda *_:pytest.fail('dispatch'),context_tokens=4096,tokenize=lambda _:4000,memory_ready=lambda:True,slot_ready=lambda *_:True)
     with pytest.raises(Exception):broker(t,b)
     with pytest.raises(Exception):broker(t,{**b,'chat_template_kwargs':{'enable_thinking':False}})
     assert not list(d.glob('*.inflight'))
@@ -90,3 +90,48 @@ def test_memory_pressure_after_dispatch_quarantines_slot(setup):
     with pytest.raises(AdmissionUnavailable):broker(t,b)
     assert len(list(d.glob('*.inflight')))==1
     assert broker.ready(t) is False
+
+
+def test_capacity_snapshot_excludes_quarantine_and_unresolved_ledger(setup):
+    l,d,t,b=setup
+    broker=make(setup,lambda *_:None)
+    assert broker.available_slots(t)==(0,1)
+    (d/(broker.name+'.slot-0.inflight')).touch()
+    assert broker.available_slots(t)==(1,)
+    l.acquire('other-task','other-claim',slot_index=1)
+    assert not broker.ready(t)
+    assert broker.available_slots(t)==()
+
+
+def test_capacity_snapshot_requires_active_grant(setup):
+    l,d,t,b=setup
+    with sqlite3.connect(l.path) as c:c.execute("UPDATE resource_grant SET status='revoked'")
+    broker=make(setup,lambda *_:None)
+    assert not broker.ready(t)
+
+
+def test_physical_busy_slot_skipped_even_when_ledger_free(setup):
+    l,d,t,b=setup;seen=[]
+    def upstream(target,body,timeout,slot):
+        seen.append(slot);return TerminalResult(target,'{}','stop',False,True,slot)
+    broker=make(setup,upstream,slot_ready=lambda target,slot:slot==1)
+    assert broker.available_slots(t)==(1,)
+    broker(t,b);assert seen==[1]
+    assert not list(d.glob('*.inflight'))
+
+
+def test_physical_slot_becomes_busy_before_dispatch_releases_cleanly(setup):
+    l,d,t,b=setup;checks=iter([True,False])
+    broker=make(setup,lambda *_:pytest.fail('unsafe dispatch'),slot_ready=lambda *_:next(checks))
+    with pytest.raises(AdmissionUnavailable):broker(t,b)
+    assert not list(d.glob('*.inflight'))
+    assert l.free_slots()==(0,1)
+
+
+def test_tokenizer_time_counts_against_dispatch_deadline(setup):
+    l,d,t,b=setup;broker=make(setup,lambda *_:pytest.fail('deadline already exhausted'))
+    def tokenize(_):time.sleep(.03);return 100
+    broker.tokenize=tokenize
+    with pytest.raises(AdmissionUnavailable):broker(t,b,seconds=.01)
+    assert not list(d.glob('*.inflight'))
+    assert l.free_slots()==(0,1)

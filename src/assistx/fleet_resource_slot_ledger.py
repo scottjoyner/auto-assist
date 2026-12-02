@@ -193,6 +193,19 @@ class FencedSlotLedger:
         finally:
             conn.close()
 
+    def free_slots(self, *, now_ms: int | None = None) -> tuple[int, ...]:
+        """Validated snapshot, not a reservation; never reclaim uncertain tokens.
+
+        Heavy execution uses this conservative inventory alongside durable
+        markers and a fresh atomic claim. Expired occupied slots require owner
+        reconciliation rather than being treated as healthy capacity here.
+        """
+        now = self._now(now_ms)
+        def apply(conn):
+            _, slots = self._grant_and_slots(conn, now)
+            return tuple(row[0] for row in slots if row[2] is None and row[1] < MAX_EPOCH)
+        return self._transact(apply)
+
     def acquire(
         self,
         task_id: str,
