@@ -13,13 +13,14 @@ from .lfm3_agent_canary import ToolUnavailable
 
 class QueuedHeavyExecutor:
     def __init__(self,*,pin,resolve,complete,tokenize,context_provider,authorize_owner,
-                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None):
+                 context_tokens=131072,output_tokens=4096,seconds=240,reviewer=None,minimum_output_tokens=None,dependency_provider=None):
         self.pin=pin;self.resolve=resolve;self.complete=complete;self.tokenize=tokenize
         self.context_provider=context_provider;self.authorize_owner=authorize_owner
         self.context_tokens=context_tokens;self.output_tokens=output_tokens;self.seconds=seconds
         if reviewer is not None and (not isinstance(reviewer,IndependentModelReview) or not reviewer.separate_from(pin)):
             raise ValueError('invalid independent reviewer')
         self.reviewer=reviewer
+        self.dependency_provider=dependency_provider;self.dependency_aware=callable(dependency_provider)
         self.minimum_output_tokens=output_tokens if minimum_output_tokens is None else minimum_output_tokens
         if type(self.minimum_output_tokens) is not int or not 1<=self.minimum_output_tokens<=output_tokens:raise ValueError('invalid output floor')
     def __call__(self,owner,task_id,query,remaining):
@@ -30,6 +31,15 @@ class QueuedHeavyExecutor:
             if self.authorize_owner(owner) is not True:raise ToolUnavailable('identity_mismatch')
             return self.resolve(pin)
         context,tools=self.context_provider(owner,query)
+        if self.dependency_aware:
+            tool=self.dependency_provider(owner,task_id)
+            if tool is not None:
+                if 'plan_predecessors' in tools:raise ToolUnavailable('invalid_response')
+                # Fetch now: missing or oversized dependency evidence must not
+                # dispatch a successor using an incomplete predecessor snapshot.
+                snapshot=tool.call()
+                from .heavy_worker_loop import ReadTool
+                tools={**tools,'plan_predecessors':ReadTool('Verified predecessor artifacts',lambda:snapshot,required=True)}
         available=deadline-time.monotonic()
         if available<=0:raise ToolUnavailable('timeout')
         # Reserve review time, but never let it consume the entire primary budget.

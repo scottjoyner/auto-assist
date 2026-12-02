@@ -48,6 +48,9 @@ class HeavyTaskQueue:
                 status TEXT NOT NULL, observed_at REAL NOT NULL,
                 FOREIGN KEY(task_id) REFERENCES heavy_request(id))''')
             c.execute('CREATE INDEX IF NOT EXISTS heavy_transition_task ON heavy_transition(task_id,seq)')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_plan (id TEXT PRIMARY KEY,owner TEXT NOT NULL,idem TEXT NOT NULL,digest TEXT NOT NULL,created REAL NOT NULL,deadline REAL NOT NULL,UNIQUE(owner,idem))')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_plan_node (plan_id TEXT NOT NULL,name TEXT NOT NULL,task_id TEXT NOT NULL UNIQUE,PRIMARY KEY(plan_id,name),FOREIGN KEY(plan_id) REFERENCES heavy_plan(id),FOREIGN KEY(task_id) REFERENCES heavy_request(id))')
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_dependency (task_id TEXT NOT NULL,predecessor TEXT NOT NULL,PRIMARY KEY(task_id,predecessor),FOREIGN KEY(task_id) REFERENCES heavy_request(id),FOREIGN KEY(predecessor) REFERENCES heavy_request(id))')
             c.execute('''CREATE TRIGGER IF NOT EXISTS heavy_created AFTER INSERT ON heavy_request
                 BEGIN INSERT INTO heavy_transition(task_id,previous,status,observed_at)
                 VALUES(NEW.id,NULL,NEW.status,NEW.created); END''')
@@ -79,6 +82,11 @@ class HeavyTaskQueue:
     def _expire(c,now):
         c.execute("UPDATE heavy_request SET status='expired' WHERE status='queued' AND deadline<=?",(now,))
         c.execute("UPDATE heavy_request SET status='hold' WHERE status='running' AND deadline<=?",(now,))
+        # A failed terminal predecessor cancels descendants, not ambiguous HOLD.
+        # The plan is capped at eight nodes; propagation is bounded by that depth.
+        for _ in range(8):
+            n=c.execute("UPDATE heavy_request SET status='cancelled' WHERE status='queued' AND id IN (SELECT d.task_id FROM heavy_dependency d JOIN heavy_request p ON p.id=d.predecessor WHERE p.status IN ('partial','blocked','expired','cancelled'))").rowcount
+            if not n:break
 
     def submit(self,owner,key,query,*,ready=None):
         owner=self._owner(owner)
@@ -125,15 +133,18 @@ class HeavyTaskQueue:
             r=c.execute('SELECT * FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone()
             return self._view(r) if r else None
 
-    def claim(self,worker,*,authorize):
+    def claim(self,worker,*,authorize,allow_dependencies=False):
         if not isinstance(worker,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',worker) or authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
-        now=time.time()
         with self._db() as c:
-            self._expire(c,now)
+            if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+            self._expire(c,time.time())
             # A crashed or uncertain worker cannot silently consume another
             # task under the same identity. An operator must reconcile custody.
             if c.execute("SELECT 1 FROM heavy_request WHERE worker=? AND status IN ('running','hold') LIMIT 1",(worker,)).fetchone():return None
-            r=c.execute("SELECT * FROM heavy_request WHERE status='queued' ORDER BY created,id LIMIT 1").fetchone()
+            r=c.execute("""SELECT q.* FROM heavy_request q WHERE q.status='queued'
+                AND NOT EXISTS (SELECT 1 FROM heavy_dependency d JOIN heavy_request p ON p.id=d.predecessor
+                    LEFT JOIN heavy_artifact a ON a.task_id=p.id WHERE d.task_id=q.id AND (?=0 OR p.owner<>q.owner OR p.status<>'completed' OR a.ref IS NULL))
+                ORDER BY q.created,q.id LIMIT 1""",(int(allow_dependencies is True),)).fetchone()
             if not r:return None
             token=secrets.token_hex(32)
             c.execute("UPDATE heavy_request SET status='running',worker=?,claim_hash=? WHERE id=? AND status='queued'",(worker,hashlib.sha256(token.encode()).hexdigest(),r['id']))
