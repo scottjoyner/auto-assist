@@ -1,0 +1,153 @@
+"""Private durable read-only delegation queue; not AssistX execution authority.
+
+No automatic retry after an ambiguous running claim. An independently approved
+worker must mediate all inference through the fenced broker. HTTP submission
+only creates a request, never a runtime grant or executor claim.
+"""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+class QueueError(RuntimeError): pass
+class QueueConflict(QueueError): pass
+class QueueUnavailable(QueueError): pass
+
+class HeavyTaskQueue:
+    def __init__(self,path,*,max_active_per_owner=8,ttl_seconds=900):
+        self.path=Path(path)
+        if not self.path.is_absolute() or type(max_active_per_owner) is not int or not 1<=max_active_per_owner<=32 or type(ttl_seconds) is not int or not 60<=ttl_seconds<=3600:
+            raise ValueError('invalid queue configuration')
+        self.limit=max_active_per_owner;self.ttl=ttl_seconds
+        parent=self.path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid() or parent.st_mode&0o077:raise QueueUnavailable('invalid custody')
+        try:
+            fd=os.open(self.path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600);os.close(fd)
+        except FileExistsError:pass
+        with self._db() as c:
+            c.execute('''CREATE TABLE IF NOT EXISTS heavy_request (
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, idem TEXT NOT NULL,
+                digest TEXT NOT NULL, query TEXT NOT NULL, status TEXT NOT NULL,
+                created REAL NOT NULL, deadline REAL NOT NULL, claim_hash TEXT,
+                worker TEXT, result TEXT, UNIQUE(owner,idem))''')
+            c.execute('CREATE INDEX IF NOT EXISTS heavy_request_ready ON heavy_request(status,created)')
+            c.execute('''CREATE TABLE IF NOT EXISTS heavy_artifact (
+                task_id TEXT PRIMARY KEY, ref TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,
+                FOREIGN KEY(task_id) REFERENCES heavy_request(id))''')
+
+    @contextmanager
+    def _db(self):
+        parent=self.path.parent.lstat();info=self.path.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid() or parent.st_mode&0o077 or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise QueueUnavailable('invalid custody')
+        c=sqlite3.connect(self.path,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
+        try:
+            c.execute('BEGIN IMMEDIATE');yield c;c.commit()
+        except BaseException:c.rollback();raise
+        finally:c.close()
+
+    @staticmethod
+    def _owner(owner):
+        if not isinstance(owner,str) or not owner.strip() or len(owner)>256:raise ValueError('invalid owner')
+        return owner.strip().lower()
+    @staticmethod
+    def _view(r):
+        return {'task_id':r['id'],'status':r['status'],'created_at':r['created'],'deadline_at':r['deadline'],
+                'result':json.loads(r['result']) if r['result'] else None}
+    @staticmethod
+    def _expire(c,now):
+        c.execute("UPDATE heavy_request SET status='expired' WHERE status='queued' AND deadline<=?",(now,))
+        c.execute("UPDATE heavy_request SET status='hold' WHERE status='running' AND deadline<=?",(now,))
+
+    def submit(self,owner,key,query):
+        owner=self._owner(owner)
+        if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',key) or not isinstance(query,str) or not query.strip() or len(query)>12000:raise ValueError('invalid request')
+        digest=hashlib.sha256(query.encode()).hexdigest();now=time.time()
+        with self._db() as c:
+            self._expire(c,now)
+            old=c.execute('SELECT * FROM heavy_request WHERE owner=? AND idem=?',(owner,key)).fetchone()
+            if old:
+                if old['digest']!=digest:raise QueueConflict('idempotency conflict')
+                return self._view(old)
+            if c.execute("SELECT count(*) FROM heavy_request WHERE owner=? AND status IN ('queued','running','hold')",(owner,)).fetchone()[0]>=self.limit:raise QueueUnavailable('queue capacity')
+            ident=uuid.uuid4().hex
+            c.execute("INSERT INTO heavy_request(id,owner,idem,digest,query,status,created,deadline) VALUES(?,?,?,?,?,'queued',?,?)",(ident,owner,key,digest,query,now,now+self.ttl))
+            return self._view(c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone())
+
+    def get(self,owner,ident):
+        owner=self._owner(owner)
+        with self._db() as c:
+            self._expire(c,time.time())
+            r=c.execute('SELECT * FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone()
+            return self._view(r) if r else None
+
+    def cancel(self,owner,ident):
+        owner=self._owner(owner)
+        with self._db() as c:
+            self._expire(c,time.time())
+            c.execute("UPDATE heavy_request SET status='cancelled' WHERE id=? AND owner=? AND status='queued'",(ident,owner))
+            r=c.execute('SELECT * FROM heavy_request WHERE id=? AND owner=?',(ident,owner)).fetchone()
+            return self._view(r) if r else None
+
+    def claim(self,worker,*,authorize):
+        if not isinstance(worker,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',worker) or authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+        now=time.time()
+        with self._db() as c:
+            self._expire(c,now)
+            r=c.execute("SELECT * FROM heavy_request WHERE status='queued' ORDER BY created,id LIMIT 1").fetchone()
+            if not r:return None
+            token=secrets.token_hex(32)
+            c.execute("UPDATE heavy_request SET status='running',worker=?,claim_hash=? WHERE id=? AND status='queued'",(worker,hashlib.sha256(token.encode()).hexdigest(),r['id']))
+            return {'task_id':r['id'],'owner':r['owner'],'query':r['query'],'deadline_at':r['deadline'],'claim_token':token}
+
+    def hold(self,worker,ident,token,*,authorize):
+        """Quarantine an uncertain claim immediately; never release or replay it."""
+        if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+        with self._db() as c:
+            self._expire(c,time.time())
+            r=c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone()
+            if not r or r['status'] not in ('running','hold') or r['worker']!=worker or not isinstance(token,str) or not hmac.compare_digest(r['claim_hash'],hashlib.sha256(token.encode()).hexdigest()):raise QueueConflict('claim unavailable')
+            c.execute("UPDATE heavy_request SET status='hold' WHERE id=?",(ident,))
+            return self._view(c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone())
+
+    def finish(self,worker,ident,token,result,*,authorize,artifact=None):
+        if authorize(worker) is not True:raise QueueUnavailable('worker not authorized')
+        if not isinstance(result,dict) or set(result)!={'status','answer','artifact_ref','worker_receipt_count','model'} or result['status'] not in ('completed','partial','blocked'):raise ValueError('invalid result')
+        answer=result['answer'];ref=result['artifact_ref'];count=result['worker_receipt_count'];model=result['model']
+        if not isinstance(answer,str) or len(answer.encode())>65536 or re.search(r'<\s*/?\s*(think|analysis|reasoning)\b',answer,re.I) or not isinstance(ref,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',ref) or type(count) is not int or not 0<=count<=128 or not isinstance(model,str) or not model or len(model)>256 or (result['status']=='completed' and (not answer.strip() or count<1)):raise ValueError('invalid result evidence')
+        payload=json.dumps(result,ensure_ascii=False,allow_nan=False);now=time.time()
+        artifact_payload=None
+        if artifact is not None:
+            if not isinstance(artifact,dict) or set(artifact)!={'answer','receipts','observations','status','reason'} or artifact['status']!=result['status']:
+                raise ValueError('invalid artifact')
+            receipts=artifact['receipts']
+            if not isinstance(receipts,list) or len(receipts)!=count or len(set(receipts))!=count or any(not isinstance(x,str) or not x for x in receipts):raise ValueError('invalid artifact receipts')
+            if artifact['answer']!=answer:raise ValueError('artifact answer mismatch')
+            artifact_payload=json.dumps(artifact,ensure_ascii=False,allow_nan=False,sort_keys=True,separators=(',',':'))
+            if len(artifact_payload.encode())>524288 or re.search(r'<\s*/?\s*(think|analysis|reasoning)\b',artifact_payload,re.I):raise ValueError('invalid artifact content')
+            expected='sha256:'+hashlib.sha256((ident+'\n'+artifact_payload).encode()).hexdigest()
+            if ref!=expected:raise ValueError('artifact digest mismatch')
+        with self._db() as c:
+            self._expire(c,now)
+            r=c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone()
+            if not r or r['status']!='running' or r['worker']!=worker or not isinstance(token,str) or not hmac.compare_digest(r['claim_hash'],hashlib.sha256(token.encode()).hexdigest()):raise QueueConflict('claim unavailable')
+            if artifact_payload is not None:c.execute('INSERT INTO heavy_artifact(task_id,ref,payload) VALUES(?,?,?)',(ident,ref,artifact_payload))
+            c.execute('UPDATE heavy_request SET status=?,result=?,claim_hash=NULL WHERE id=?',(result['status'],payload,ident))
+            return self._view(c.execute('SELECT * FROM heavy_request WHERE id=?',(ident,)).fetchone())
+
+
+    def artifact(self,owner,ident):
+        owner=self._owner(owner)
+        with self._db() as c:
+            r=c.execute('SELECT a.ref,a.payload FROM heavy_artifact a JOIN heavy_request q ON q.id=a.task_id WHERE q.id=? AND q.owner=?',(ident,owner)).fetchone()
+            if not r:return None
+            expected='sha256:'+hashlib.sha256((ident+'\n'+r['payload']).encode()).hexdigest()
+            if not hmac.compare_digest(expected,r['ref']):raise QueueUnavailable('artifact integrity')
+            return {'artifact_ref':r['ref'],'artifact':json.loads(r['payload'])}

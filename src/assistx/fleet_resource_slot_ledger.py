@@ -200,7 +200,10 @@ class FencedSlotLedger:
         *,
         duration_ms: int = MAX_LEASE_MS,
         now_ms: int | None = None,
+        slot_index: int | None = None,
     ) -> SlotLease:
+        if slot_index is not None and (type(slot_index) is not int or not 0 <= slot_index < self.capacity):
+            raise SlotLeaseDenied("invalid_requested_slot")
         self._identity(task_id, claim_id)
         self._lease_limit(duration_ms)
         now = self._now(now_ms)
@@ -210,6 +213,8 @@ class FencedSlotLedger:
             if any(r[2] is not None and r[3] == task_id and r[5] > now for r in slots):
                 raise SlotLeaseDenied("duplicate_active_task_claim")
             for slot, epoch, token_hash, _task, _claim, expiry in slots:
+                if slot_index is not None and slot != slot_index:
+                    continue
                 if token_hash is None or expiry <= now:
                     if epoch >= MAX_EPOCH:
                         raise SlotLeaseDenied("resource_fence_epoch_exhausted")
