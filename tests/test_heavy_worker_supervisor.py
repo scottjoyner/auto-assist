@@ -37,3 +37,12 @@ def test_unready_supervisor_does_not_claim(queue):
     s=HeavyWorkerSupervisor(queue,[Worker('w',execute)],authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:False)
     assert s.tick()['outcomes']=={'unavailable':1}
     assert queue.get('a',a['task_id'])['status']=='queued'
+
+
+def test_existing_quarantine_remains_visible_in_later_ticks(queue):
+    queue.submit('a','1','task')
+    claim=queue.claim('w',authorize=ALLOW)
+    queue.hold('w',claim['task_id'],claim['claim_token'],authorize=ALLOW)
+    s=HeavyWorkerSupervisor(queue,[Worker('w',lambda *_:None)],authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:True)
+    assert s.tick()['status']=='hold'
+    assert s.tick()['queue']['unresolved_claims']==1

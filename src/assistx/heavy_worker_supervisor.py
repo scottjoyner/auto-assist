@@ -37,7 +37,8 @@ class HeavyWorkerSupervisor:
                 results=list(pool.map(one,self.workers))
             # Do not expose query, task identifiers, owner or worker exception.
             counts={state:results.count(state) for state in set(results)}
-            return {'status':'hold' if any(state in counts for state in ('hold','unconfirmed','unavailable')) else 'ok',
-                    'outcomes':counts,'queue':self.queue.health()}
+            health=self.queue.health()
+            degraded=any(state in counts for state in ('hold','unconfirmed','unavailable','partial','blocked')) or health['unresolved_claims']>0
+            return {'status':'hold' if degraded else 'ok','outcomes':counts,'queue':health}
         finally:
             self._tick_lock.release()
