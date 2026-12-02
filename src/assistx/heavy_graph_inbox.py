@@ -33,7 +33,15 @@ class ExecutionProjectionInbox:
         except FileExistsError:pass
         with self._db() as c:
             c.execute('CREATE TABLE IF NOT EXISTS inbox_checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,event_count INTEGER NOT NULL,last_after INTEGER,last_digest TEXT)')
-            c.execute('CREATE TABLE IF NOT EXISTS inbox_event (event_id TEXT PRIMARY KEY,task_ref TEXT NOT NULL,payload TEXT NOT NULL)')
+            c.execute('CREATE TABLE IF NOT EXISTS inbox_event (seq INTEGER PRIMARY KEY,event_id TEXT NOT NULL UNIQUE,task_ref TEXT NOT NULL,payload TEXT NOT NULL)')
+            # Preserve old rowid cursors and pending batch identities exactly.
+            if 'seq' not in {r['name'] for r in c.execute('PRAGMA table_info(inbox_event)')}:
+                cp=c.execute('SELECT event_count FROM inbox_checkpoint WHERE singleton=1').fetchone()
+                count,low,high=c.execute('SELECT count(*),min(rowid),max(rowid) FROM inbox_event').fetchone()
+                if cp is None or count!=cp['event_count'] or (count and (low!=1 or high!=count)):raise QueueUnavailable('legacy inbox sequence invalid')
+                c.execute('CREATE TABLE inbox_event_v2 (seq INTEGER PRIMARY KEY,event_id TEXT NOT NULL UNIQUE,task_ref TEXT NOT NULL,payload TEXT NOT NULL)')
+                c.execute('INSERT INTO inbox_event_v2 SELECT rowid,event_id,task_ref,payload FROM inbox_event ORDER BY rowid')
+                c.execute('DROP TABLE inbox_event');c.execute('ALTER TABLE inbox_event_v2 RENAME TO inbox_event')
             c.execute('CREATE TABLE IF NOT EXISTS inbox_task (task_ref TEXT PRIMARY KEY,status TEXT NOT NULL)')
             c.execute('INSERT OR IGNORE INTO inbox_checkpoint(singleton,binding,cursor,event_count) VALUES(1,?,0,0)',(self.binding,))
             self._checkpoint(c)
@@ -83,11 +91,11 @@ class ExecutionProjectionInbox:
                 raise QueueUnavailable('checkpoint conflict')
             if not events:return {'status':'idle','cursor':after,'inserted':0}
             if cp['event_count']+len(events)>self.max_events:raise QueueUnavailable('inbox retention capacity')
-            for e,payload in zip(events,payloads):
+            for sequence,(e,payload) in enumerate(zip(events,payloads),cp['event_count']+1):
                 if c.execute('SELECT 1 FROM inbox_event WHERE event_id=?',(e['event_id'],)).fetchone():raise QueueUnavailable('event replay outside checkpoint')
                 old=c.execute('SELECT status FROM inbox_task WHERE task_ref=?',(e['task_ref'],)).fetchone()
                 if (old['status'] if old else None)!=e['previous']:raise QueueUnavailable('task transition conflict')
-                c.execute('INSERT INTO inbox_event VALUES(?,?,?)',(e['event_id'],e['task_ref'],payload))
+                c.execute('INSERT INTO inbox_event(seq,event_id,task_ref,payload) VALUES(?,?,?,?)',(sequence,e['event_id'],e['task_ref'],payload))
                 c.execute('INSERT INTO inbox_task VALUES(?,?) ON CONFLICT(task_ref) DO UPDATE SET status=excluded.status',(e['task_ref'],e['status']))
             c.execute('UPDATE inbox_checkpoint SET cursor=?,event_count=?,last_after=?,last_digest=? WHERE singleton=1',(end,cp['event_count']+len(events),after,digest))
             return {'status':'committed','cursor':end,'inserted':len(events)}

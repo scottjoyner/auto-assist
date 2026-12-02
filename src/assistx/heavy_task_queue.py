@@ -49,6 +49,14 @@ class HeavyTaskQueue:
                 status TEXT NOT NULL, observed_at REAL NOT NULL,
                 FOREIGN KEY(task_id) REFERENCES heavy_request(id))''')
             c.execute('CREATE INDEX IF NOT EXISTS heavy_transition_task ON heavy_transition(task_id,seq)')
+            # One-time transactional backfill preserves existing global cursors.
+            new_index=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='heavy_transition_owner'").fetchone() is None
+            c.execute('CREATE TABLE IF NOT EXISTS heavy_transition_owner (owner TEXT NOT NULL,seq INTEGER NOT NULL UNIQUE,PRIMARY KEY(owner,seq),FOREIGN KEY(seq) REFERENCES heavy_transition(seq)) WITHOUT ROWID')
+            if new_index:
+                c.execute('INSERT INTO heavy_transition_owner SELECT q.owner,t.seq FROM heavy_transition t JOIN heavy_request q ON q.id=t.task_id')
+                if c.execute('SELECT count(*) FROM heavy_transition_owner').fetchone()[0]!=c.execute('SELECT count(*) FROM heavy_transition').fetchone()[0]:raise QueueUnavailable('transition owner index backfill mismatch')
+            c.execute("""CREATE TRIGGER IF NOT EXISTS heavy_transition_owner_insert AFTER INSERT ON heavy_transition
+                BEGIN INSERT INTO heavy_transition_owner(owner,seq) SELECT owner,NEW.seq FROM heavy_request WHERE id=NEW.task_id; END""")
             c.execute('CREATE TABLE IF NOT EXISTS heavy_plan (id TEXT PRIMARY KEY,owner TEXT NOT NULL,idem TEXT NOT NULL,digest TEXT NOT NULL,created REAL NOT NULL,deadline REAL NOT NULL,UNIQUE(owner,idem))')
             c.execute('CREATE TABLE IF NOT EXISTS heavy_task_policy (task_id TEXT PRIMARY KEY,required_context INTEGER NOT NULL,capabilities TEXT NOT NULL,FOREIGN KEY(task_id) REFERENCES heavy_request(id))')
             c.execute('CREATE TABLE IF NOT EXISTS heavy_plan_origin (plan_id TEXT PRIMARY KEY,original_digest TEXT NOT NULL,planner_receipt TEXT NOT NULL,FOREIGN KEY(plan_id) REFERENCES heavy_plan(id))')
@@ -71,10 +79,20 @@ class HeavyTaskQueue:
                 VALUES(NEW.id,OLD.status,NEW.status,(julianday('now')-2440587.5)*86400.0); END''')
 
 
-    @contextmanager
-    def _db(self):
+    def _check_custody(self):
         parent=self.path.parent.lstat();info=self.path.lstat()
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid() or parent.st_mode&0o077 or not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:raise QueueUnavailable('invalid custody')
+    @contextmanager
+    def _read_snapshot(self):
+        self._check_custody()
+        c=sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
+        try:
+            c.execute('PRAGMA query_only=ON');c.execute('BEGIN');yield c;c.commit()
+        except BaseException:c.rollback();raise
+        finally:c.close()
+    @contextmanager
+    def _db(self):
+        self._check_custody()
         c=sqlite3.connect(self.path,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
         try:
             c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA synchronous=FULL');c.execute('BEGIN IMMEDIATE');yield c;c.commit()

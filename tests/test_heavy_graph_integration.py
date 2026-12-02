@@ -113,3 +113,28 @@ def test_graph_revocation_during_ranking_never_returns_evidence(monkeypatch):
     monkeypatch.setattr(module,'_rank_pages',revoke)
     g=GraphContext(read_slice=lambda args,_:page(args['value']),select_traces=lambda *_:['trace-1'],authorize_owner=ALLOW,authorize_trace=lambda *_:allowed[0])
     with pytest.raises(ToolUnavailable):g('a','query')[1]['sensorgraph_evidence'].call()
+
+
+def test_owner_index_migrates_existing_history_and_uses_read_only_snapshot(queue):
+    from assistx.heavy_task_queue import HeavyTaskQueue
+    from assistx.heavy_graph_projection import _PAGE_SQL
+    a=queue.submit('a','one','query');queue.submit('b','two','query')
+    before=export_transition_page(queue,'a',after=0,limit=100,authorize=ALLOW,key=b'x'*32)
+    with sqlite3.connect(queue.path) as db:
+        db.execute('DROP TRIGGER heavy_transition_owner_insert');db.execute('DROP TABLE heavy_transition_owner')
+    reopened=HeavyTaskQueue(queue.path)
+    assert export_transition_page(reopened,'a',after=0,limit=100,authorize=ALLOW,key=b'x'*32)==before
+    with reopened._read_snapshot() as db:
+        plan=' '.join(r[3] for r in db.execute('EXPLAIN QUERY PLAN '+_PAGE_SQL,('a',0,100)))
+        assert 'SEARCH o USING PRIMARY KEY (owner=? AND seq>?)' in plan and 'SCAN t' not in plan
+        with pytest.raises(sqlite3.OperationalError):db.execute('DELETE FROM heavy_transition_owner')
+    reopened.cancel('a',a['task_id']);p=export_transition_page(reopened,'a',after=before['next_after'],limit=100,authorize=ALLOW,key=b'x'*32)
+    assert [e['status'] for e in p['events']]==['cancelled']
+
+
+def test_nonterminal_page_never_loads_terminal_artifact(queue):
+    a=queue.submit('a','one','query');c=queue.claim('w',authorize=ALLOW);r,artifact=evidence(a['task_id']);queue.finish('w',a['task_id'],c['claim_token'],r,authorize=ALLOW,artifact=artifact)
+    with sqlite3.connect(queue.path) as db:db.execute("UPDATE heavy_artifact SET payload='[]'")
+    p=export_transition_page(queue,'a',after=0,limit=2,authorize=ALLOW,key=b'x'*32)
+    assert [e['status'] for e in p['events']]==['queued','running']
+    with pytest.raises(QueueUnavailable):export_transition_page(queue,'a',after=p['next_after'],limit=2,authorize=ALLOW,key=b'x'*32)

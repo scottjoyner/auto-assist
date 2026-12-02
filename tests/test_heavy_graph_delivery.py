@@ -49,3 +49,33 @@ def test_destination_refusal_and_source_revocation_preserve_pending(queue):
     d.authorize=lambda *_:False
     with pytest.raises(QueueUnavailable):d.pending()
     assert delivery(i).pending()==p
+
+
+def test_delivery_sequence_survives_legacy_migration_and_vacuum(queue):
+    seed(queue);i=inbox(queue);i.tick(queue);d=delivery(i);first=d.pending(limit=2)
+    with sqlite3.connect(i.path) as c:
+        c.execute('CREATE TABLE legacy_event(event_id TEXT PRIMARY KEY,task_ref TEXT NOT NULL,payload TEXT NOT NULL)')
+        c.execute('INSERT INTO legacy_event(rowid,event_id,task_ref,payload) SELECT seq,event_id,task_ref,payload FROM inbox_event')
+        c.execute('DROP TABLE inbox_event');c.execute('ALTER TABLE legacy_event RENAME TO inbox_event')
+    reopened=inbox(queue);again=delivery(reopened);assert again.pending()==first
+    with sqlite3.connect(reopened.path) as c:c.execute('VACUUM')
+    assert again.pending()==first
+    def deliver(batch,_):return accept_graph_batch(batch,key=KEY,binding=d.binding,authorize=lambda _:True,commit=lambda *_:True)
+    assert again.tick(deliver)['cursor']==2
+    assert again.tick(deliver)['cursor']==3
+    assert again.pending() is None
+
+
+@pytest.mark.parametrize('field,value',[('through',True),('through',1.0),('event_count',True),('event_count',1.0)])
+def test_ack_type_confusion_rejected(queue,field,value):
+    seed(queue);i=inbox(queue);i.tick(queue);d=delivery(i);p=d.pending(limit=1)
+    payload={'binding':d.binding,'batch_mac':p['mac'],'through':1,'event_count':1,'status':'committed'};payload[field]=value
+    with pytest.raises(QueueUnavailable):d.acknowledge(_envelope(KEY,'heavy-graph-ack.v1',payload))
+    assert d.pending()==p
+
+
+def test_nonfinite_signed_payload_rejected_and_missing_sequence_detected(queue):
+    seed(queue);i=inbox(queue);i.tick(queue);d=delivery(i)
+    with pytest.raises(QueueUnavailable):d.acknowledge({'payload':{'through':float('nan')},'mac':'a'*64})
+    with sqlite3.connect(i.path) as c:c.execute('DELETE FROM inbox_event')
+    with pytest.raises(QueueUnavailable):d.pending()

@@ -25,7 +25,8 @@ def _envelope(key,domain,payload):
 
 def _open(key,domain,value):
     if not isinstance(value,dict) or set(value)!={'payload','mac'} or not isinstance(value['payload'],dict) or not isinstance(value['mac'],str) or not _HEX.fullmatch(value['mac']):raise QueueUnavailable('invalid signed envelope')
-    raw=_canonical(value['payload']).encode()
+    try:raw=_canonical(value['payload']).encode()
+    except (ValueError,TypeError,RecursionError,UnicodeError) as exc:raise QueueUnavailable('invalid signed payload') from exc
     if len(raw)>131072 or not hmac.compare_digest(value['mac'],_mac(key,domain,value['payload'])):raise QueueUnavailable('signed envelope integrity')
     return value['payload']
 
@@ -45,7 +46,7 @@ class GraphDelivery:
     def _state(self,c):
         self.inbox._checkpoint(c)
         r=c.execute('SELECT * FROM inbox_delivery WHERE destination=?',(self.destination,)).fetchone()
-        if r is None or not hmac.compare_digest(r['binding'],self.binding):raise QueueUnavailable('delivery binding mismatch')
+        if r is None or not isinstance(r['binding'],str) or not hmac.compare_digest(r['binding'],self.binding) or type(r['cursor']) is not int or not 0<=r['cursor']<=self.inbox._checkpoint(c)['event_count']:raise QueueUnavailable('delivery binding or cursor mismatch')
         return r
     def pending(self,*,limit=50):
         if type(limit) is not int or not 1<=limit<=100:raise ValueError('invalid delivery limit')
@@ -56,12 +57,14 @@ class GraphDelivery:
                 envelope=json.loads(r['pending']);payload=_open(self.key,'heavy-graph-batch.v1',envelope)
                 if payload.get('binding')!=self.binding or payload.get('after')!=r['cursor']:raise QueueUnavailable('pending batch mismatch')
                 self._check();return envelope
-            rows=c.execute('SELECT rowid,payload FROM inbox_event WHERE rowid>? ORDER BY rowid LIMIT ?',(r['cursor'],limit)).fetchall()
-            if not rows:return None
+            rows=c.execute('SELECT seq,payload FROM inbox_event WHERE seq>? ORDER BY seq LIMIT ?',(r['cursor'],limit)).fetchall()
+            if not rows:
+                if r['cursor']!=self.inbox._checkpoint(c)['event_count']:raise QueueUnavailable('missing staged events')
+                self._check();return None
             events=[json.loads(x['payload']) for x in rows]
             for event in events:ExecutionProjectionInbox._event(event)
-            if [x['rowid'] for x in rows]!=list(range(r['cursor']+1,r['cursor']+1+len(rows))):raise QueueUnavailable('staged event sequence gap')
-            payload={'binding':self.binding,'after':r['cursor'],'through':rows[-1]['rowid'],'events':events}
+            if [x['seq'] for x in rows]!=list(range(r['cursor']+1,r['cursor']+1+len(rows))):raise QueueUnavailable('staged event sequence gap')
+            payload={'binding':self.binding,'after':r['cursor'],'through':rows[-1]['seq'],'events':events}
             envelope=_envelope(self.key,'heavy-graph-batch.v1',payload)
             _open(self.key,'heavy-graph-batch.v1',envelope)
             c.execute('UPDATE inbox_delivery SET pending=? WHERE destination=?',(_canonical(envelope),self.destination));self._check()
@@ -73,7 +76,7 @@ class GraphDelivery:
             if r['pending'] is None:raise QueueUnavailable('no pending batch')
             batch=json.loads(r['pending']);payload=_open(self.key,'heavy-graph-batch.v1',batch)
             expected={'binding':self.binding,'batch_mac':batch['mac'],'through':payload['through'],'event_count':len(payload['events']),'status':'committed'}
-            if value!=expected:raise QueueUnavailable('destination acknowledgement mismatch')
+            if type(value.get('through')) is not int or type(value.get('event_count')) is not int or value!=expected:raise QueueUnavailable('destination acknowledgement mismatch')
             c.execute('UPDATE inbox_delivery SET cursor=?,pending=NULL WHERE destination=?',(payload['through'],self.destination));self._check()
             return {'status':'committed','cursor':payload['through'],'delivered':len(payload['events'])}
     def tick(self,deliver,*,limit=50,seconds=10):
@@ -94,6 +97,7 @@ def accept_graph_batch(batch,*,key,binding,authorize,commit):
     only after durable commit (or exact replay). A process-local successful
     response, SQL row count, or model claim is not a destination receipt.
     """
+    if not isinstance(key,bytes) or len(key)<32 or not isinstance(binding,str) or not _HEX.fullmatch(binding):raise ValueError('invalid destination configuration')
     if authorize(binding) is not True:raise QueueUnavailable('destination not authorized')
     payload=_open(key,'heavy-graph-batch.v1',batch)
     if set(payload)!={'binding','after','through','events'} or payload['binding']!=binding or type(payload['after']) is not int or payload['after']<0 or type(payload['through']) is not int or not isinstance(payload['events'],list) or not 1<=len(payload['events'])<=100 or payload['through']!=payload['after']+len(payload['events']):raise QueueUnavailable('invalid graph batch')
