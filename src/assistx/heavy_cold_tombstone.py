@@ -703,6 +703,7 @@ def _write_segment(
         if count == 0:
             temporary.unlink()
             return None, partition_root, 0
+        assert first is not None and last is not None
         digest = payload_digest.hexdigest()
         filename = f"{digest}.keys"
         target = segments_dir / filename
