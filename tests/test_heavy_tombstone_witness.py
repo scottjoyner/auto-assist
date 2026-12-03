@@ -1,0 +1,423 @@
+import base64
+import hashlib
+import json
+import sqlite3
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
+from assistx.heavy_task_queue import QueueUnavailable
+from assistx.heavy_tombstone_witness import (
+    PinnedWitnessKey,
+    _canonical,
+    _content_root_sha256,
+    _validate_successor,
+    build_successor_payload,
+    publish_successor,
+    verify_local_checkpoint_is_latest,
+    verify_signed_receipt,
+)
+
+NAMESPACE = "inbox_retired_event"
+BINDING = "ab" * 32
+KEY_EPOCH = "cd" * 32
+ARCHIVE_HEAD = "ef" * 32
+REPLICA_RECEIPT = "12" * 32
+
+
+def audit_for(keys):
+    counts = {f"{i:02x}": 0 for i in range(256)}
+    groups = {i: [] for i in range(256)}
+    for key in keys:
+        assert len(key) == 32
+        groups[key[0]].append(key)
+        counts[f"{key[0]:02x}"] += 1
+    roots = {}
+    for partition in range(256):
+        digest = hashlib.sha256()
+        digest.update(b"heavy-exact-tombstone-partition.v1\0")
+        digest.update(NAMESPACE.encode("ascii"))
+        digest.update(bytes.fromhex(BINDING))
+        digest.update(bytes((partition,)))
+        for key in sorted(groups[partition]):
+            digest.update(key)
+        roots[f"{partition:02x}"] = digest.hexdigest()
+    return {
+        "status": "verified",
+        "namespace": NAMESPACE,
+        "binding": BINDING,
+        "partition_count": 256,
+        "active_partitions": sum(value > 0 for value in counts.values()),
+        "rows": len(keys),
+        "partition_rows": {
+            i: value for i, value in enumerate(counts.values()) if value
+        },
+        "partition_roots_sha256": roots,
+        "content_root_sha256": _content_root_sha256(NAMESPACE, BINDING, roots),
+        "root_authentic": False,
+        "external_monotonic_anchor": False,
+        "exact": True,
+        "false_positive_possible": False,
+    }
+
+
+def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
+    return {
+        "schema": "heavy-tombstone-checkpoint.v1",
+        "namespace": NAMESPACE,
+        "binding": BINDING,
+        "key_epoch": KEY_EPOCH,
+        "sequence": sequence,
+        "previous_receipt_sha256": previous,
+        "partition_count": 256,
+        "tombstone_count": audit["rows"],
+        "partition_counts": {
+            f"{i:02x}": audit["partition_rows"].get(i, 0) for i in range(256)
+        },
+        "partition_roots_sha256": audit["partition_roots_sha256"],
+        "content_root_sha256": audit["content_root_sha256"],
+        "archive_cursor": archive_cursor,
+        "archive_head_sha256": ARCHIVE_HEAD,
+        "replica_receipt_sha256": REPLICA_RECEIPT,
+    }
+
+
+def signed_receipt(private_key, key_id, payload):
+    unsigned = {
+        "schema": "heavy-tombstone-witness-receipt.v1",
+        "key_id": key_id,
+        "payload": payload,
+    }
+    signature = private_key.sign(_canonical(unsigned))
+    return _canonical({
+        **unsigned,
+        "signature": base64.b64encode(signature).decode("ascii"),
+    })
+
+
+class FakeWitness:
+    def __init__(self, private_key, pinned_key, genesis_payload):
+        self.private_key = private_key
+        self.pinned_key = pinned_key
+        self.latest = signed_receipt(private_key, pinned_key.key_id, genesis_payload)
+        self.cas_calls = 0
+        self.race_receipt = None
+        self.timeout_after_commit = False
+
+    def read_latest(self):
+        return self.latest
+
+    def compare_and_swap(self, *, expected_sequence, expected_receipt_sha256, payload):
+        self.cas_calls += 1
+        if self.race_receipt is not None:
+            self.latest = self.race_receipt
+            self.race_receipt = None
+        current = verify_signed_receipt(self.latest, pinned_key=self.pinned_key)
+        if (
+            current.payload["sequence"] != expected_sequence
+            or current.digest_sha256 != expected_receipt_sha256
+        ):
+            raise RuntimeError("CAS conflict")
+        _validate_successor(current, payload)
+        self.latest = signed_receipt(self.private_key, self.pinned_key.key_id, payload)
+        if self.timeout_after_commit:
+            self.timeout_after_commit = False
+            raise TimeoutError("response lost after durable commit")
+        return self.latest
+
+
+def setup():
+    private_key = Ed25519PrivateKey.generate()
+    public_bytes = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    key = PinnedWitnessKey(
+        key_id="test-witness-01",
+        public_key_bytes=public_bytes,
+        fingerprint_sha256=hashlib.sha256(public_bytes).hexdigest(),
+    )
+    genesis = payload_from_audit(audit_for([]))
+    witness = FakeWitness(private_key, key, genesis)
+    genesis_raw = witness.latest
+    current = verify_signed_receipt(genesis_raw, pinned_key=key)
+    return private_key, key, witness, genesis_raw, current
+
+
+def candidate(current, keys, *, archive_cursor=10):
+    return build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=audit_for(keys),
+        archive_cursor=archive_cursor,
+        archive_head_sha256=("34" if archive_cursor == 10 else "78") * 32,
+        replica_receipt_sha256=("56" if archive_cursor == 10 else "90") * 32,
+    )
+
+
+def test_publish_successor_and_reject_restored_old_receipt():
+    _, key, witness, genesis_raw, current = setup()
+    next_payload = candidate(current, [b"\x01" + b"a" * 31, b"\xff" + b"b" * 31])
+    committed = publish_successor(witness, next_payload, pinned_key=key)
+    assert committed.payload["sequence"] == 1
+    assert committed.payload["tombstone_count"] == 2
+    latest = verify_local_checkpoint_is_latest(
+        witness.latest, witness, pinned_key=key
+    )
+    assert latest.digest_sha256 == committed.digest_sha256
+    with pytest.raises(QueueUnavailable, match="stale relative"):
+        verify_local_checkpoint_is_latest(genesis_raw, witness, pinned_key=key)
+
+
+def test_valid_signature_does_not_make_old_receipt_latest():
+    _, key, witness, genesis_raw, current = setup()
+    old = verify_signed_receipt(genesis_raw, pinned_key=key)
+    committed = publish_successor(
+        witness, candidate(current, [b"\x09" + b"k" * 31]), pinned_key=key
+    )
+    assert old.payload["sequence"] == 0
+    assert old.digest_sha256 != committed.digest_sha256
+
+
+def test_rejects_noncanonical_json_and_duplicate_keys():
+    _, key, witness, genesis_raw, _ = setup()
+    with pytest.raises(QueueUnavailable, match="canonical"):
+        verify_signed_receipt(b" " + genesis_raw, pinned_key=key)
+    duplicate = b'{"schema":"x","schema":"y"}'
+    with pytest.raises(QueueUnavailable, match="JSON invalid"):
+        verify_signed_receipt(duplicate, pinned_key=key)
+
+
+def test_rejects_signature_tampering_and_wrong_pinned_fingerprint():
+    _, key, _, genesis_raw, _ = setup()
+    envelope = json.loads(genesis_raw)
+    envelope["payload"]["archive_cursor"] = 1
+    tampered = _canonical(envelope)
+    with pytest.raises(QueueUnavailable, match="signature invalid"):
+        verify_signed_receipt(tampered, pinned_key=key)
+    with pytest.raises(ValueError, match="pinned"):
+        PinnedWitnessKey(key.key_id, key.public_key_bytes, "00" * 32)
+
+
+def test_rejects_partition_root_not_matching_content_root():
+    _, key, witness, _, current = setup()
+    payload = candidate(current, [b"\x02" + b"c" * 31])
+    payload["partition_roots_sha256"]["02"] = "99" * 32
+    with pytest.raises(QueueUnavailable, match="content root"):
+        publish_successor(witness, payload, pinned_key=key)
+    assert witness.cas_calls == 0
+
+
+def test_rejects_extra_or_missing_payload_fields():
+    _, key, witness, _, current = setup()
+    payload = candidate(current, [])
+    payload["unreviewed"] = True
+    with pytest.raises(QueueUnavailable, match="schema"):
+        publish_successor(witness, payload, pinned_key=key)
+
+
+def mutate_namespace(payload):
+    payload["namespace"] = "staging_retired_node"
+    payload["content_root_sha256"] = _content_root_sha256(
+        payload["namespace"], BINDING, payload["partition_roots_sha256"]
+    )
+
+
+def mutate_binding(payload):
+    payload["binding"] = "01" * 32
+    payload["content_root_sha256"] = _content_root_sha256(
+        NAMESPACE, payload["binding"], payload["partition_roots_sha256"]
+    )
+
+
+def mutate_partition_counts(payload):
+    payload["tombstone_count"] = 0
+    payload["partition_counts"] = {f"{i:02x}": 0 for i in range(256)}
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        (lambda p: p.update(sequence=0), "genesis"),
+        (lambda p: p.update(previous_receipt_sha256="00" * 32), "successor"),
+        (mutate_namespace, "successor"),
+        (mutate_binding, "successor"),
+        (lambda p: p.update(key_epoch="02" * 32), "successor"),
+        (
+            lambda p: p.update(archive_cursor=0, archive_head_sha256="03" * 32),
+            "archive head",
+        ),
+        (mutate_partition_counts, "partition content changed"),
+    ],
+)
+def test_rejects_nonmonotonic_or_rebound_successors(mutate, message):
+    _, key, witness, _, current = setup()
+    payload = candidate(current, [b"\x03" + b"d" * 31])
+    mutate(payload)
+    with pytest.raises(QueueUnavailable, match=message):
+        publish_successor(witness, payload, pinned_key=key)
+    assert witness.cas_calls == 0
+
+
+def test_rejects_partition_count_decrease_and_same_count_set_change():
+    _, key, witness, _, current = setup()
+    old_key = b"\x04" + b"e" * 31
+    first = candidate(current, [old_key])
+    committed = publish_successor(witness, first, pinned_key=key)
+
+    lower = candidate(committed, [b"\x05" + b"f" * 31, b"\x06" + b"g" * 31])
+    with pytest.raises(QueueUnavailable, match="partition count regressed"):
+        publish_successor(witness, lower, pinned_key=key)
+
+    replacement = candidate(committed, [b"\x04" + b"f" * 31], archive_cursor=11)
+    with pytest.raises(QueueUnavailable, match="partition content changed"):
+        publish_successor(witness, replacement, pinned_key=key)
+
+
+def test_rejects_archive_cursor_regression():
+    _, key, witness, _, current = setup()
+    first = candidate(current, [b"\x05" + b"g" * 31], archive_cursor=10)
+    committed = publish_successor(witness, first, pinned_key=key)
+    older = candidate(committed, [b"\x05" + b"g" * 31], archive_cursor=9)
+    with pytest.raises(QueueUnavailable, match="successor"):
+        publish_successor(witness, older, pinned_key=key)
+
+
+def test_cas_race_fails_closed_and_requires_fresh_read():
+    private_key, key, witness, _, current = setup()
+    candidate_a = candidate(current, [b"\x06" + b"h" * 31], archive_cursor=10)
+    candidate_b = candidate(current, [b"\x07" + b"i" * 31], archive_cursor=10)
+    witness.race_receipt = signed_receipt(private_key, key.key_id, candidate_b)
+    with pytest.raises(QueueUnavailable, match="outcome unknown"):
+        publish_successor(witness, candidate_a, pinned_key=key)
+    stale_raw = signed_receipt(
+        private_key, key.key_id, payload_from_audit(audit_for([]))
+    )
+    with pytest.raises(QueueUnavailable, match="stale relative"):
+        verify_local_checkpoint_is_latest(stale_raw, witness, pinned_key=key)
+
+
+def test_ambiguous_cas_commit_is_not_retried():
+    _, key, witness, _, current = setup()
+    payload = candidate(current, [b"\x08" + b"j" * 31])
+    witness.timeout_after_commit = True
+    with pytest.raises(QueueUnavailable, match="outcome unknown"):
+        publish_successor(witness, payload, pinned_key=key)
+    assert witness.cas_calls == 1
+    latest = verify_signed_receipt(witness.latest, pinned_key=key)
+    assert latest.payload["sequence"] == 1
+    with pytest.raises(QueueUnavailable, match="successor"):
+        publish_successor(witness, payload, pinned_key=key)
+    assert witness.cas_calls == 1
+
+
+def test_uninitialized_or_unavailable_witness_never_bootstraps_locally():
+    _, key, witness, _, current = setup()
+    payload = candidate(current, [])
+
+    class EmptyWitness:
+        def read_latest(self):
+            return None
+
+        def compare_and_swap(self, **kwargs):
+            pytest.fail("must not initialize witness from client")
+
+    with pytest.raises(QueueUnavailable, match="genesis must be enrolled"):
+        publish_successor(EmptyWitness(), payload, pinned_key=key)
+
+    class OfflineWitness:
+        def read_latest(self):
+            raise TimeoutError("offline")
+
+    with pytest.raises(QueueUnavailable, match="unavailable"):
+        verify_local_checkpoint_is_latest(
+            witness.latest, OfflineWitness(), pinned_key=key
+        )
+
+
+def test_builder_requires_exact_non_authoritative_index_audit():
+    _, key, witness, _, current = setup()
+    audit = audit_for([])
+    audit["exact"] = False
+    with pytest.raises(QueueUnavailable, match="exact partitioned"):
+        build_successor_payload(
+            current,
+            namespace=NAMESPACE,
+            binding=BINDING,
+            key_epoch=KEY_EPOCH,
+            index_audit=audit,
+            archive_cursor=0,
+            archive_head_sha256=ARCHIVE_HEAD,
+            replica_receipt_sha256=REPLICA_RECEIPT,
+        )
+
+
+def test_verified_receipt_payload_is_defensively_copied():
+    _, key, witness, _, _ = setup()
+    verified = verify_signed_receipt(witness.latest, pinned_key=key)
+    first = verified.payload
+    first["sequence"] = 99
+    assert verified.payload["sequence"] == 0
+
+
+def test_builder_consumes_partitioned_index_audit_shape():
+    connection = sqlite3.connect(":memory:")
+    index = PartitionedExactTombstoneIndex(NAMESPACE)
+    connection.execute("BEGIN")
+    index.bind(connection, binding=BINDING)
+    index.insert_many(connection, [b"\x0a" + b"m" * 31, b"\xf0" + b"n" * 31])
+    connection.commit()
+    audit = index.audit(connection, expected_count=2)
+    _, key, witness, _, current = setup()
+    payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    assert payload["tombstone_count"] == 2
+    assert payload["partition_counts"]["0a"] == 1
+    assert payload["partition_counts"]["f0"] == 1
+    assert len(payload["partition_roots_sha256"]) == 256
+    connection.close()
+
+
+def test_builder_rejects_audit_from_different_database_binding():
+    _, _, _, _, current = setup()
+    audit = audit_for([])
+    audit["binding"] = "ff" * 32
+    with pytest.raises(QueueUnavailable, match="exact partitioned"):
+        build_successor_payload(
+            current,
+            namespace=NAMESPACE,
+            binding=BINDING,
+            key_epoch=KEY_EPOCH,
+            index_audit=audit,
+            archive_cursor=0,
+            archive_head_sha256=ARCHIVE_HEAD,
+            replica_receipt_sha256=REPLICA_RECEIPT,
+        )
+
+
+def test_rejects_receipt_from_unpinned_key_id():
+    private_key, key, _, genesis_raw, _ = setup()
+    envelope = json.loads(genesis_raw)
+    envelope["key_id"] = "other-witness"
+    unsigned = {
+        "schema": envelope["schema"],
+        "key_id": envelope["key_id"],
+        "payload": envelope["payload"],
+    }
+    envelope["signature"] = base64.b64encode(
+        private_key.sign(_canonical(unsigned))
+    ).decode("ascii")
+    with pytest.raises(QueueUnavailable, match="envelope mismatch"):
+        verify_signed_receipt(_canonical(envelope), pinned_key=key)
