@@ -313,3 +313,36 @@ def test_restore_requires_new_destination_and_trusted_manifest_digest(tmp_path):
         expected_receipt_sha256=verified.receipt_sha256,
     )
     assert restored.manifest_digest_sha256 == source.manifest_digest_sha256
+
+
+def test_segment_verifier_returns_and_binds_partition_root(tmp_path):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x21, 1), key(0x21, 2)]
+    )
+    cold = snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    manifest = cold.manifest
+    descriptor = manifest["segments"]["21"]
+    segment_path = tmp_path / "cold" / "segments" / f"{descriptor['sha256']}.keys"
+
+    actual_root = replica_module._verify_segment(
+        segment_path,
+        digest=descriptor["sha256"],
+        partition=0x21,
+        descriptor=descriptor,
+        manifest=manifest,
+    )
+    assert actual_root == manifest["partition_roots_sha256"]["21"]
+
+    altered = dict(manifest)
+    altered_roots = dict(manifest["partition_roots_sha256"])
+    altered_roots["21"] = "ff" * 32
+    altered["partition_roots_sha256"] = altered_roots
+    with pytest.raises(QueueUnavailable, match="does not match its manifest"):
+        replica_module._verify_segment(
+            segment_path,
+            digest=descriptor["sha256"],
+            partition=0x21,
+            descriptor=descriptor,
+            manifest=altered,
+        )
