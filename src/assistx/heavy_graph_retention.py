@@ -1,6 +1,6 @@
 """Explicit, archive-verified reclamation of a private inbox payload prefix.
 
-Retain event-ID tombstones, task state, global sequence and delivery receipts.
+Retain event-ID tombstones, active task state, terminal task tombstones, global sequence and delivery receipts.
 Only a trusted installer may authorize this operation and pin a separately
 retained archive anchor. No production graph or queue records are touched.
 The compact tombstones and task index still grow; this is not full retention.

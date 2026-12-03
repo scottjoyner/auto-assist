@@ -34,7 +34,7 @@ from assistx.heavy_replica_retention import reclaim_replica_backed_pair
 
 def validate_policy(root,replica,cycles,tasks_per_cycle):
     if not root.is_absolute() or not replica.is_absolute() or root.resolve()==replica.resolve():raise ValueError('independent absolute local and replica paths required')
-    if type(cycles) is not int or not 2<=cycles<=100 or type(tasks_per_cycle) is not int or not 34<=tasks_per_cycle<=300 or cycles*tasks_per_cycle>30000:raise ValueError('bounded synthetic benchmark policy')
+    if type(cycles) is not int or not 2<=cycles<=1200 or type(tasks_per_cycle) is not int or not 34<=tasks_per_cycle<=300 or cycles*tasks_per_cycle>360000:raise ValueError('bounded synthetic benchmark policy')
     if root.exists() or replica.exists():raise ValueError('benchmark destinations must not already exist')
 
 

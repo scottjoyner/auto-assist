@@ -36,7 +36,7 @@ def test_encrypted_retention_benchmark_small_end_to_end(tmp_path):
 
 def test_encrypted_retention_benchmark_refuses_unbounded_or_existing_destinations(tmp_path):
     m=benchmark()
-    for cycles,tasks in ((1,300),(101,300),(100,301),(100,3000)):
+    for cycles,tasks in ((1,300),(1201,300),(1200,301),(1200,3000)):
         try:m.validate_policy(tmp_path/'local',tmp_path/'replica',cycles,tasks)
         except ValueError:pass
         else:raise AssertionError('invalid benchmark policy admitted')
@@ -44,3 +44,8 @@ def test_encrypted_retention_benchmark_refuses_unbounded_or_existing_destination
     try:m.validate_policy(tmp_path/'local',tmp_path/'replica',2,34)
     except ValueError:pass
     else:raise AssertionError('existing benchmark destination admitted')
+
+
+def test_encrypted_retention_benchmark_accepts_one_million_transition_policy(tmp_path):
+    m=benchmark()
+    assert m.validate_policy(tmp_path/'local-1m',tmp_path/'replica-1m',1112,300) is None

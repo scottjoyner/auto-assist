@@ -154,3 +154,52 @@ Hosted CI is the next gate. Terminal task-state rows and graph task nodes now
 leave the hot tables after archive-verified retention. The exact 32-byte task
 tombstone sets still grow with completed-task count, so cold-tier partitioning
 and an exact online lookup policy remain necessary for billion-task scale.
+
+## 90,000-transition encrypted NAS qualification — PASS
+
+A fresh 100-cycle run completed after the fleet pressure guard returned PASS.
+This is separate from, and does not reuse, the earlier incomplete 38-segment
+fixture. The 90,000-transition run used 30,000 synthetic tasks, 100 archive
+segments and the actual mounted NAS CIFS replica destination.
+
+| Measurement | Result |
+| --- | ---: |
+| End-to-end throughput | 1,517 transitions/s |
+| End-to-end benchmark time | 59.32 s |
+| Encrypted replication | 7.67 s |
+| Paired retention | 19.64 s |
+| Independent restore | 20.64 s |
+| Peak process RSS | 103.6 MiB |
+| Plaintext archive segments | 27.24 MB |
+| Encrypted NAS replica | 36.35 MB |
+| Archive segments | 100 |
+
+All 30,000 tasks reached terminal state and were removed from the live inbox
+and staging task-state tables. The exact replay indexes retained 90,000 inbox
+event keys, 30,000 inbox task tombstones, 120,000 staging transition/artifact
+keys, 30,000 staging task tombstones, and 1,000 retired batch receipts. The
+live inbox task index, staging node table and staging edge table were empty
+at the final retained checkpoint.
+
+Source-independent restore ran after the source inbox and staging databases
+were renamed offline. It reconstructed exactly 30,000 task nodes, 90,000
+transition nodes, 30,000 artifact nodes, 120,000 edges and 1,000 batches.
+The encrypted replica was fully read back and verified; encryption, archive
+and transport keys remained off the NAS. Production retention authorization
+was false throughout.
+
+Evidence report:
+`reports/heavy-encrypted-retention-90k-20261202.json`
+
+SHA-256: `1dab684036d08cc46f3062fcd9bfc1ed9aeadacefd0424b43f86eecf4fdc4c8f`
+
+Evidence locations on the X1-370 and NAS:
+- `/home/scott/r9700-evaluation/heavy-encrypted-scale-90k-compact-20261202-2130/report.json`
+- `/nas/backups/assistx-heavy-encrypted-scale-90k-compact-20261202-2130/`
+
+This qualifies 90,000 synthetic transitions, not million- or billion-event
+capacity. The benchmark harness now permits bounded 1-million-transition
+qualification (up to 1,112 cycles of 300 tasks); the next gate is that run with
+the same host/NAS guard, then crash/restart and NAS interruption testing. The earlier
+incomplete 90,000-transition attempt remains preserved separately and is not
+treated as a restore point.

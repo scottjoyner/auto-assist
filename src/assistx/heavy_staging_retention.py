@@ -1,7 +1,8 @@
 """Reclaim only authenticated archived graph staging materialization.
 
 The installer must independently pin the archive and authorize this exact
-operation. Task state, cumulative cursors and compact replay receipts remain;
+operation. Active task state, terminal task tombstones, cumulative cursors and
+compact replay receipts remain;
 no production graph is touched. SQLite free pages are reused, not compacted.
 """
 import hashlib
