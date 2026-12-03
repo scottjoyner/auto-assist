@@ -71,6 +71,7 @@ class GraphSegmentArchive:
     def _source_batches(self,after,*,through=None):
         with self.source._db() as c:
             cp=self.source._checkpoint(c)
+            if after<self.source._retention(c)['through']:raise QueueUnavailable('archive source prefix reclaimed')
             if cp['cursor']<after or (through is not None and cp['cursor']<through):raise QueueUnavailable('source checkpoint behind archive')
             rows=c.execute('SELECT mac,CASE WHEN length(CAST(payload AS BLOB))<=131072 THEN payload END payload,through FROM staging_batch WHERE through>? AND through<=? ORDER BY through LIMIT ?',(after,cp['cursor'] if through is None else through,MAX_BATCHES)).fetchall()
             batches=[];cursor=after
