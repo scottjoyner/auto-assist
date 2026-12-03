@@ -427,3 +427,36 @@ def test_interrupted_restore_removes_staging_and_preserves_replica(
         verified.replica_id,
         expected_receipt_sha256=verified.receipt_sha256,
     ) == verified
+
+
+def test_objects_directory_fsync_failure_blocks_receipt_publication(
+    tmp_path, monkeypatch
+):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x01, 1), key(0x02, 2)]
+    )
+    snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    original_fsync = replica_module._fsync_directory
+
+    def fail_objects_barrier(path):
+        if path.name == "objects":
+            raise QueueUnavailable("simulated objects directory fsync failure")
+        return original_fsync(path)
+
+    monkeypatch.setattr(replica_module, "_fsync_directory", fail_objects_barrier)
+    with pytest.raises(QueueUnavailable, match="objects directory fsync failure"):
+        replicate_cold_snapshot(
+            tmp_path / "cold",
+            replica_root,
+            namespace=NAMESPACE,
+            binding=BINDING,
+            key_epoch=KEY_EPOCH,
+            replica_id="4" * 32,
+        )
+
+    replica_dir = replica_root / "replicas" / ("4" * 32)
+    assert len(list((replica_dir / "objects").glob("*.blob"))) == 3
+    assert not (replica_dir / "RECEIPT.json").exists()
