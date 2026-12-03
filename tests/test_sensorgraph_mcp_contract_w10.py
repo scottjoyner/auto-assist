@@ -21,7 +21,7 @@ SG_COORD_SRC = Path(
     )
 )
 
-# The seven read-only tools declared by the specification.
+# The eleven read-only tools declared by the specification.
 EXPECTED_MCP_TOOLS = frozenset(
     {
         "sg_status",
@@ -31,6 +31,10 @@ EXPECTED_MCP_TOOLS = frozenset(
         "sg_neighbors",
         "sg_agent_list",
         "sg_observations",
+        "sg_utilization_report",
+        "sg_capacity",
+        "sg_capacity_breakdown",
+        "sg_lease_detail",
     }
 )
 
@@ -65,18 +69,18 @@ def _mcp_tool_names(src: str) -> set[str]:
     )
     names: set[str] = set()
     for node in ast.walk(fn):
-        if isinstance(node, ast.Attribute) and node.attr == "extend":
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "extend"):
             for arg in node.args:
                 if isinstance(arg, (ast.Tuple, ast.List, ast.Set)):
                     names.update(
-                        elt.value
-                        for elt in arg.elts
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        elt.id for elt in arg.elts
+                        if isinstance(elt, ast.Name) and isinstance(elt.ctx, ast.Load)
                     )
                 elif isinstance(arg, (ast.ListComp, ast.GeneratorExp)):
                     for sub in ast.walk(arg):
-                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            names.add(sub.value)
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                            names.add(sub.id)
     return names
 
 
@@ -96,7 +100,7 @@ def test_spec_invariants_are_present():
 
 
 def test_read_only_tool_surface_has_no_write_tool():
-    """The seven-tool surface matches the spec; no write verb may leak in."""
+    """The eleven-tool read-only surface matches the spec; no write verb may leak in."""
     doc = _doc()
     for name in EXPECTED_MCP_TOOLS:
         assert f"`{name}`" in doc, name
