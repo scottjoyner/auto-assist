@@ -293,8 +293,49 @@ at `/etc/assistx-witness/owner.auth` using exclusive creation. The parent must
 be `root:root` mode `0700`; the credential must be `root:root` mode `0600`, a
 regular single-link file. Existing credentials are never overwritten. The
 script reports only the path and metadata, never the secret or a secret hash.
-The credential must be copied to and restore-tested from an independent
-offline backup before changing the TPM.
+The credential must be encrypted and restore-tested from an independent
+offline backup before changing the TPM. The dedicated
+`scripts/backup_graph_checkpoint_tpm_owner_auth.py` tool implements that
+custody step without writing the credential in plaintext to removable media
+or a temporary file. It uses GnuPG symmetric AES-256 with SHA-512 S2K, the
+maximum supported S2K work factor, and MDC integrity protection. The passphrase
+is entered twice through `/dev/tty`; it is sent to GnuPG over a private file
+descriptor, never argv or the environment. GnuPG runs with no user config,
+no agent autostart, no symmetric-key cache, and a private temporary home.
+
+The backup command requires the exact USB device serial and filesystem UUID,
+a writable ext4 mount, and an explicit confirmation token. It refuses network
+mounts, non-USB devices, mismatched media, symlinks, non-root-owned backup
+directories, and overwrites. It creates a dedicated `root:root` mode-0700
+directory and a single-link `root:root` mode-0600 encrypted file, fsyncs the
+file and directory, then decrypts the bytes read back from the media in memory
+and compares them to the source credential. No plaintext temp file is created.
+The `verify` command performs the same in-memory restore test from a read-only
+mount after the drive has been unmounted and reconnected. The `restore` command
+can recreate a missing owner-auth file from the encrypted backup, but only
+with an exact explicit confirmation; it never overwrites an existing owner
+credential. Keep the backup passphrase in a separate password manager or other
+independent custody system. Losing both the original credential and this
+passphrase would make the backup unusable.
+
+The Deathstar Seagate Ultra Slim (`ID_SERIAL=Seagate_Ultra_Slim_MT_NA95EK0P-0:0`,
+filesystem UUID `7d918e0b-d116-4349-9961-2250df6657b5`) was initially considered
+as an offline medium: it is ext4, USB-attached, unmounted after inspection,
+and had about 650 GB free. It already contains NAS recovery evidence, so any
+future backup must use only a new isolated encrypted directory and must not
+modify existing recovery files. The separate `BKP` volume is not suitable: it is
+95% full, contains dashcam and Neo4j backup material, and already has an
+existing credentials file. A read-only `e2fsck -fn` on the Seagate reported
+`Free blocks count wrong (194755461, counted=194755193)` (268 blocks, about
+1 MiB); it skipped journal recovery as required for a read-only check. No
+repair was attempted. `smartctl` could not retrieve device identity/health
+through the USB bridge, so there is no SMART health qualification. The
+Seagate is therefore **HOLD** pending an operator-approved filesystem repair
+and a clean second read-only consistency check. Other local candidates are
+also unsuitable: the 4.5 TB `Casa` USB volume is 99% full (58 GB free), the
+8 TB NTFS volume is 98% full (210 GB free), and the 8 TB ext4 recovery volume
+is 90% full (761 GB free) and actively mounted. No medium has been selected
+or written to. The Seagate remains unmounted.
 
 The `set` subcommand requires both an exact owner-change confirmation and an
 explicit offline-backup confirmation. It refuses to run unless the hostname
@@ -349,11 +390,28 @@ The two-stage operator invocation is deliberately not executed by this PR:
 ```sh
 sudo python3 scripts/set_graph_checkpoint_tpm_owner_auth.py generate \
   --confirm-create-owner-auth CREATE-ROOT-ONLY-OWNER-AUTH
-# Securely copy the credential to an independent offline backup and
-# restore-test that backup before proceeding.
+# Mount the explicitly identified Seagate ext4 filesystem read-write only
+# after operator approval, then create and restore-test its encrypted backup.
+sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py backup \
+  --directory /mnt/assistx-backup-audit-ro/assistx-witness-backup \
+  --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
+  --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
+  --confirm-removable-backup ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB
+# Unmount and physically disconnect the drive. Reconnect and mount it
+# read-only, then verify the encrypted backup before changing the TPM.
+sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py verify \
+  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.aesgcm \
+  --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
+  --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5
 sudo python3 scripts/set_graph_checkpoint_tpm_owner_auth.py set \
   --confirm-owner-auth-change SET-EMPTY-OWNER-AUTH-ON-DEATHSTAR \
   --confirm-offline-backup OFFLINE-BACKUP-VERIFIED
+# If the local owner-auth file is later lost, restore it without overwriting.
+sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py restore \
+  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.aesgcm \
+  --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
+  --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
+  --confirm-restore-owner-auth RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP
 ```
 
 No owner credential has been generated and no TPM hierarchy authorization has

@@ -70,6 +70,109 @@
     "read_only": true,
     "timestamp": "2026-12-03T17:39:53-05:00"
   },
+  "offline_backup_media_audit": {
+    "any_media_written": false,
+    "backup_media_selected": false,
+    "bkp_usb": {
+      "available_approx": "120 GiB",
+      "content_categories": [
+        "dashcam archives",
+        "GRAB-GO Neo4j backup parts",
+        "existing credentials.env filename observed; contents not opened"
+      ],
+      "device": "/dev/sdf2",
+      "filesystem": "vfat",
+      "mount_state": "read-only mounted",
+      "parent_serial": "WD-WX42D141DUYY",
+      "selected": false,
+      "usage_percent": 95,
+      "uuid": "DEEB-B790",
+      "volume_size_approx": "2.0 TiB",
+      "written": false
+    },
+    "other_local_media": [
+      {
+        "available_approx": "58 GiB",
+        "device": "/dev/sda2",
+        "filesystem": "ntfs",
+        "label": "Casa",
+        "mount_state": "read-write mounted",
+        "selected": false,
+        "usage_percent": 99
+      },
+      {
+        "available_approx": "210 GiB",
+        "device": "/dev/sdb2",
+        "filesystem": "ntfs",
+        "label": "8TBHDD",
+        "mount_state": "read-write mounted",
+        "selected": false,
+        "usage_percent": 98
+      },
+      {
+        "available_approx": "761 GiB",
+        "device": "/dev/sdc",
+        "filesystem": "ext4",
+        "label": "8TB_2025",
+        "mount_state": "read-write mounted",
+        "selected": false,
+        "usage_percent": 90
+      }
+    ],
+    "seagate_ultra_slim": {
+      "available_approx": "650 GiB",
+      "candidate_backup_directories_absent": [
+        "assistx-witness",
+        "graph-checkpoint-witness",
+        "tpm-backup",
+        "credentials"
+      ],
+      "capacity_bytes": 2000397881344,
+      "device": "/dev/sdd1",
+      "device_serial": "Seagate_Ultra_Slim_MT_NA95EK0P-0:0",
+      "e2fsck_read_only": {
+        "command": "e2fsck -fn /dev/sdd1",
+        "difference_blocks": 268,
+        "exit_code": 0,
+        "finding": "Free blocks count wrong (194755461, counted=194755193)",
+        "journal_recovery": "skipped; read-only check",
+        "repair_attempted": false,
+        "result": "HOLD"
+      },
+      "existing_content": "NAS5 evidence bundle and historical recovery directories; existing files not opened or modified",
+      "filesystem": "ext4",
+      "label": "2TB_HDD_Silver",
+      "mount_state_after_audit": "unmounted",
+      "parent_device": "/dev/sdd",
+      "qualification": "HOLD pending operator-approved filesystem repair and clean read-only recheck",
+      "read_only_mount_options": "ro,nosuid,nodev,noexec,relatime,norecovery",
+      "smart_health": "unavailable; USB bridge returned unsupported SCSI field",
+      "used_approx": "1.1 TiB",
+      "uuid": "7d918e0b-d116-4349-9961-2250df6657b5",
+      "write_attempts": 0
+    },
+    "timestamp": "2026-12-03T18:35:26-05:00"
+  },
+  "owner_auth_backup_gpg_smoke_test": {
+    "ciphertext_bytes": 98,
+    "gpg_binary_mode": "0755",
+    "gpg_binary_owner": "root:root",
+    "gpg_path": "/usr/bin/gpg",
+    "gpg_version": "2.4.4",
+    "host": "deathstar-XPS-8920",
+    "integrity": "MDC forced",
+    "no_agent_autostart": true,
+    "no_symmetric_key_cache": true,
+    "passphrase_transport": "dedicated inherited file descriptor; not argv or environment",
+    "physical_tpm_accessed": false,
+    "plaintext_temp_files": 0,
+    "production_credential_accessed": false,
+    "s2k_count": "65011712",
+    "s2k_digest": "SHA-512",
+    "symmetric_cipher": "AES-256",
+    "synthetic_32_byte_roundtrip": "PASS",
+    "timestamp": "2026-12-03T18:35:26-05:00"
+  },
   "owner_auth_verification_runtime_audit": {
     "device": "/dev/tpmrm0",
     "hr_loaded_after": "0x0",
