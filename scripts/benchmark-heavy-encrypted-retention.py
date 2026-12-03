@@ -97,10 +97,7 @@ def _replicate_and_retain(
             reader.source_binding, str(replica), replica_id, reader.cursor, reader.head,
         ):
             return False
-        try:
-            check()
-        except RuntimeError:
-            return False
+        check()
         return True
 
     def authorize_retention(layer, who, where, archive_binding, cursor, head, replica_path, rid):
@@ -116,10 +113,7 @@ def _replicate_and_retain(
             != (reader.binding, reader.cursor, reader.head, str(replica), replica_id)
         ):
             return False
-        try:
-            check()
-        except RuntimeError:
-            return False
+        check()
         if retention_authorizer is not None and retention_authorizer(
             layer, who, where, archive_binding, cursor, head, replica_path, rid,
         ) is not True:
@@ -262,10 +256,7 @@ def _finish_finalization(custody, root, replica, *, check):
             source_binding, str(replica), replica_id, cursor, head,
         ):
             return False
-        try:
-            check()
-        except RuntimeError:
-            return False
+        check()
         return True
 
     def authorize_import(binding, path, requested_cursor, requested_head):
@@ -273,10 +264,7 @@ def _finish_finalization(custody, root, replica, *, check):
             source_binding, str(root / "imported"), cursor, head,
         ):
             return False
-        try:
-            check()
-        except RuntimeError:
-            return False
+        check()
         return True
 
     started = time.monotonic()
@@ -361,7 +349,7 @@ def run(
 
     def check():
         if guard is not None and guard() is not True:
-            raise RuntimeError("benchmark host or NAS guard HOLD")
+            raise RuntimeError("benchmark guard rejected run")
 
     if resume:
         check()
@@ -678,6 +666,80 @@ def run(
         raise
 
 
+def _wait_for_guard_stability(guard, *, stable_seconds, poll_seconds, sleep_fn, clock_fn):
+    stable_since = None
+    waiting = False
+    while True:
+        if guard() is True:
+            if stable_since is None:
+                stable_since = clock_fn()
+            if clock_fn() - stable_since >= stable_seconds:
+                if waiting:
+                    print("GUARD_PASS: continuous stability window satisfied", flush=True)
+                return
+        else:
+            stable_since = None
+            if not waiting:
+                print("GUARD_HOLD: waiting for pressure and NAS guard", flush=True)
+                waiting = True
+        sleep_fn(poll_seconds)
+
+
+def run_with_guard_retry(
+    root,
+    replica,
+    *,
+    cycles,
+    tasks_per_cycle,
+    passphrase,
+    guard,
+    resume=False,
+    stable_seconds=300,
+    poll_seconds=60,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+    run_fn=run,
+    local_storage_check=is_local_persistent_path,
+):
+    """Keep the passphrase in memory and resume after durable guard pauses."""
+    if not callable(guard):
+        raise ValueError("guard retry requires an explicit guard")
+    if type(stable_seconds) is not int or not 0 <= stable_seconds <= 86400:
+        raise ValueError("guard stability window must be between 0 and 86400 seconds")
+    if type(poll_seconds) is not int or not 1 <= poll_seconds <= 3600:
+        raise ValueError("guard poll interval must be between 1 and 3600 seconds")
+
+    root = Path(root)
+    manifest = root / ".benchmark-key-custody.json"
+    current_resume = resume
+    if stable_seconds:
+        print(
+            f"WAITING_FOR_GUARD: require {stable_seconds}s of continuous PASS",
+            flush=True,
+        )
+    while True:
+        _wait_for_guard_stability(
+            guard, stable_seconds=stable_seconds, poll_seconds=poll_seconds,
+            sleep_fn=sleep_fn, clock_fn=clock_fn,
+        )
+        try:
+            return run_fn(
+                root, replica, cycles=cycles, tasks_per_cycle=tasks_per_cycle,
+                passphrase=passphrase, guard=guard, resume=current_resume,
+                local_storage_check=local_storage_check,
+            )
+        except RuntimeError as exc:
+            if str(exc) != "benchmark guard rejected run":
+                raise
+            current_resume = manifest.is_file()
+            state = "existing durable checkpoint" if current_resume else "before initial checkpoint"
+            print(
+                f"BENCHMARK_GUARD_HOLD: {state} preserved; waiting for "
+                f"{stable_seconds}s of continuous guard PASS",
+                flush=True,
+            )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-root", type=Path, required=True)
@@ -687,34 +749,69 @@ if __name__ == "__main__":
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--require-x1-pressure-pass", action="store_true")
     parser.add_argument("--require-nas-cifs", action="store_true")
+    parser.add_argument("--wait-for-guard", action="store_true")
+    parser.add_argument("--guard-stable-seconds", type=int, default=300)
+    parser.add_argument("--guard-poll-seconds", type=int, default=60)
     args = parser.parse_args()
     os.umask(0o077)
+    if args.wait_for_guard and not (args.require_x1_pressure_pass or args.require_nas_cifs):
+        parser.error("--wait-for-guard requires at least one guard")
+    if not 0 <= args.guard_stable_seconds <= 86400:
+        parser.error("--guard-stable-seconds must be between 0 and 86400")
+    if not 1 <= args.guard_poll_seconds <= 3600:
+        parser.error("--guard-poll-seconds must be between 1 and 3600")
+
+    guard_cache = {"checked_at": float("-inf"), "ok": False}
 
     def guard():
-        pressure = subprocess.run(
-            ["/usr/bin/python3", "/home/scott/.local/libexec/fleet-launch-pressure-guard-v1.py"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if pressure.returncode or pressure.stdout.strip() != "FLEET_LAUNCH_PASS":
-            return False
-        if args.require_nas_cifs:
-            mount = subprocess.run(
-                ["findmnt", "-n", "-o", "TARGET,SOURCE,FSTYPE", "-T", str(args.replica.parent)],
-                capture_output=True, text=True, timeout=5,
-            )
-            lines = [line.split() for line in mount.stdout.splitlines() if line.strip()]
-            if not mount.returncode or not lines or lines[-1] != [
-                "/nas", "//192.168.1.202/fileserver", "cifs",
-            ]:
-                return False
-        return True
+        now = time.monotonic()
+        if now - guard_cache["checked_at"] < 5:
+            return guard_cache["ok"]
+        ok = True
+        if args.require_x1_pressure_pass:
+            try:
+                pressure = subprocess.run(
+                    ["/usr/bin/python3", "/home/scott/.local/libexec/fleet-launch-pressure-guard-v1.py"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                ok = (
+                    pressure.returncode == 0
+                    and pressure.stdout.strip() == "FLEET_LAUNCH_PASS"
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+        if ok and args.require_nas_cifs:
+            try:
+                mount = subprocess.run(
+                    ["findmnt", "-n", "-o", "TARGET,SOURCE,FSTYPE", "-T", str(args.replica.parent)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                lines = [line.split() for line in mount.stdout.splitlines() if line.strip()]
+                ok = (
+                    mount.returncode == 0 and bool(lines)
+                    and lines[-1] == ["/nas", "//192.168.1.202/fileserver", "cifs"]
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+        guard_cache.update(checked_at=now, ok=ok)
+        return ok
+
     passphrase = getpass.getpass("Benchmark custody passphrase: ")
     if not args.resume and getpass.getpass("Confirm benchmark custody passphrase: ") != passphrase:
         raise SystemExit("Passphrases did not match")
-    report = run(
-        args.output_root, args.replica, cycles=args.cycles,
-        tasks_per_cycle=args.tasks_per_cycle,
-        guard=guard if args.require_x1_pressure_pass or args.require_nas_cifs else None,
-        resume=args.resume, passphrase=passphrase,
-    )
+    run_kwargs = {
+        "cycles": args.cycles,
+        "tasks_per_cycle": args.tasks_per_cycle,
+        "guard": guard if args.require_x1_pressure_pass or args.require_nas_cifs else None,
+        "resume": args.resume,
+        "passphrase": passphrase,
+    }
+    if args.wait_for_guard:
+        report = run_with_guard_retry(
+            args.output_root, args.replica, **run_kwargs,
+            stable_seconds=args.guard_stable_seconds,
+            poll_seconds=args.guard_poll_seconds,
+        )
+    else:
+        report = run(args.output_root, args.replica, **run_kwargs)
     print(json.dumps(report, sort_keys=True))
