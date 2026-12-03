@@ -695,7 +695,7 @@ def run_with_guard_retry(
     guard,
     resume=False,
     stable_seconds=300,
-    poll_seconds=60,
+    poll_seconds=5,
     sleep_fn=time.sleep,
     clock_fn=time.monotonic,
     run_fn=run,
@@ -751,7 +751,7 @@ if __name__ == "__main__":
     parser.add_argument("--require-nas-cifs", action="store_true")
     parser.add_argument("--wait-for-guard", action="store_true")
     parser.add_argument("--guard-stable-seconds", type=int, default=300)
-    parser.add_argument("--guard-poll-seconds", type=int, default=60)
+    parser.add_argument("--guard-poll-seconds", type=int, default=5)
     args = parser.parse_args()
     os.umask(0o077)
     if args.wait_for_guard and not (args.require_x1_pressure_pass or args.require_nas_cifs):

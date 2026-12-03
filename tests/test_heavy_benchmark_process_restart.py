@@ -1,7 +1,10 @@
 import importlib.util
 import os
+import signal
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "benchmark-heavy-encrypted-retention.py"
@@ -132,6 +135,7 @@ module.run(
     process.stdin.write(TEST_PHRASE + "\n")
     process.stdin.flush()
     process.stdin.close()
+    process.stdin = None
 
     deadline = time.monotonic() + 30
     while not marker.is_file():

@@ -281,7 +281,7 @@ is checkpointed before source databases are renamed offline. A later
 restore without reopening the original source databases.
 
 The CLI also supports `--wait-for-guard`: it requires 300 seconds of continuous
-PASS by default (60-second polling), then starts the run. If the pressure or CIFS
+PASS by default (5-second polling), then starts the run. If the pressure or CIFS
 guard changes to HOLD, the run persists its safe checkpoint, waits for the stable
 window again, and resumes in-process with the passphrase retained only in memory.
 Only the explicit guard-rejection exception is retried; database, integrity and
@@ -321,21 +321,22 @@ The focused local regression selection now covers:
 - acceptance of a configured 1,000,800-event restore capacity and rejection
   above the 1,080,000-event hard limit (the fixture itself remains small).
 
-The subprocess `os._exit` test exercises a real process exit and fresh-process
-resume. The optional CIFS test checks path unavailability on the live mount but
-does not disconnect or unmount it. Actual SIGKILL, power-loss and NAS-disconnect
-qualification remain mandatory before the million-transition run.
+The subprocess `os._exit` and SIGKILL tests both exercise process death followed
+by fresh-process resume from a durable checkpoint. The optional CIFS test
+checks replica-path unavailability on the live mount but does not disconnect
+or unmount it. Power-loss and an actual SMB network-disconnect qualification
+remain mandatory before the million-transition run.
 
-All 270 tests across the 44 `test_heavy_*.py` files pass locally (1 skipped),
-including custody, process-death recovery, paired retention, encrypted import
-and restore. Python compilation, local secret detection and `git diff --check`
-pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not
-installed in the current X1-370 environment; the corrected hosted revision has
-passed Ruff, formatting, mypy, secret detection, recovery canary and handoff.
-The immediately preceding hosted revision (`52c7aa3`) completed successfully:
-2,422 passed, 19 skipped, 60 deselected and 10 warnings in the full
-non-integration suite. Push and PR CI, recovery canary, implementer handoff and
-runtime-image build/smoke all passed. The guard-stability/retry follow-up below
+All 271 tests across the 44 `test_heavy_*.py` files pass locally (1 skipped),
+including custody, SIGKILL/process-death recovery, guard retry, paired retention,
+encrypted import and restore. Python compilation, targeted Ruff checks, local
+secret detection and `git diff --check` pass. The run emitted one unrelated
+Starlette/httpx deprecation warning. Full local repository collection still
+reports six API-module errors because `langgraph` is absent from the host Python
+environment. The immediately preceding hosted revision (`52c7aa3`) completed
+successfully: 2,422 passed, 19 skipped, 60 deselected and 10 warnings in the
+full non-integration suite. Push and PR CI, recovery canary, implementer handoff
+and runtime-image build/smoke all passed. The guard-stability/retry follow-up below
 has passed the full local heavy suite and live-CIFS smoke, but needs a fresh
 hosted run before review.
 
@@ -356,21 +357,25 @@ Example command shape (paths must be new and preflighted):
 
 ```bash
 python3 scripts/benchmark-heavy-encrypted-retention.py \
-  --output-root /home/scott/r9700-evaluation/heavy-encrypted-scale-1m-resumable \
+  --output-root /home/scott/.cache/heavy-encrypted-scale-1m-resumable \
   --replica /nas/backups/assistx-heavy-encrypted-scale-1m-resumable \
   --cycles 1112 --tasks-per-cycle 300 \
   --require-x1-pressure-pass --require-nas-cifs \
-  --wait-for-guard --guard-stable-seconds 300 --guard-poll-seconds 60
+  --wait-for-guard --guard-stable-seconds 300 --guard-poll-seconds 15
 ```
 
 Resume the same fixture with the identical arguments and add `--resume`.
 Do not reuse the old incomplete replica. Do not enable production retention.
-The intended benchmark root under `/home/scott/r9700-evaluation` is on the
-local root ext4 filesystem (72% used, 235 GB free in the latest snapshot); the
-NAS has 25 TB free. The separate 4 TB SSD is 95% used but is not the target
-filesystem for this benchmark. The pressure guard returned PASS at one point
-in time; require a sustained I/O-headroom window before starting the new
-million-transition run.
+The custody ancestor-permission gate rejects the earlier
+`/home/scott/r9700-evaluation` path because it is group-writable (0775). Use a
+private directory under `/home/scott/.cache` (0700, local root ext4) instead.
+The NAS has 25 TB free. The separate 4 TB SSD is 95% used with approximately
+207 GB free, only 7 GB above the pressure guard's 200 GB floor. The guard passed
+at individual checks, but the million-transition run remains HOLD until the
+pressure guard and I/O reserve remain healthy for the full 300-second stability
+window. `--wait-for-guard` now preserves the in-memory passphrase and retries
+from the durable checkpoint after a guard HOLD; after a process restart, rerun
+with the same passphrase and add `--resume`.
 
 
 
@@ -405,5 +410,15 @@ directory contains only the two encrypted segment files; the key manifest,
 source databases, imported archive and restored graph are local.
 
 This is a successful small-volume live-CIFS path-interruption smoke. It does
-not simulate a network disconnect, mount loss, power failure or million-event
-throughput.
+not simulate an SMB network disconnect, mount loss, power failure or
+million-event throughput.
+
+### SIGKILL recovery follow-up — 2026-12-03
+
+A separate test now sends `SIGKILL` to the benchmark subprocess immediately
+after its first durable cycle checkpoint. The parent verifies the kernel
+releases the custody lease, SQLite recovers the committed inbox/staging state
+at cursor 102, and a fresh process resumes to 204 transitions. The original
+encrypted replica segment remains byte-identical. This closes the process-kill
+recovery gate for the small fixture; power-loss and a true SMB disconnect remain
+unqualified.
