@@ -9,10 +9,7 @@ import pytest
 
 import assistx.heavy_cold_tombstone as cold_module
 import assistx.heavy_cold_tombstone_replica as replica_module
-from assistx.heavy_cold_tombstone import (
-    ColdTombstoneSnapshot,
-    compact_partitioned_index_to_cold,
-)
+from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
 from assistx.heavy_cold_tombstone_replica import (
     replicate_cold_snapshot,
     restore_cold_replica,
@@ -76,17 +73,22 @@ def test_replica_readback_restore_and_exact_content_match(tmp_path):
         key_epoch=KEY_EPOCH,
         replica_id="a" * 32,
     )
-    assert verified.freshness_anchored is True
+    assert verified.freshness_anchored is False
     assert verified.manifest_sha256 == source.manifest_digest_sha256
     assert verified.object_count >= 4
 
     reverified = verify_cold_replica(
         replica_root,
         verified.replica_id,
-        expected_manifest_sha256=source.manifest_digest_sha256,
         expected_receipt_sha256=verified.receipt_sha256,
     )
     assert reverified == verified
+    anchored = verify_cold_replica(
+        replica_root,
+        verified.replica_id,
+        expected_manifest_sha256=source.manifest_digest_sha256,
+    )
+    assert anchored.freshness_anchored is True
 
     restored = restore_cold_replica(
         replica_root,
@@ -186,11 +188,13 @@ def test_interrupted_new_replica_does_not_damage_previous_verified_copy(
     failed_dir = replica_root / "replicas" / ("d" * 32)
     assert failed_dir.is_dir()
     assert not (failed_dir / "RECEIPT.json").exists()
-    assert verify_cold_replica(
+    still_good = verify_cold_replica(
         replica_root,
         good.replica_id,
         expected_manifest_sha256=good.manifest_sha256,
-    ) == good
+    )
+    assert still_good.receipt_sha256 == good.receipt_sha256
+    assert still_good.manifest_sha256 == good.manifest_sha256
 
 
 def test_replica_rejects_corrupt_object_and_stale_manifest_anchor(tmp_path):
