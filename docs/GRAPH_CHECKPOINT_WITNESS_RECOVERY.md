@@ -263,6 +263,55 @@ Do not reuse values between these credentials, place them in source control,
 put them on command lines, or print them into logs. The owner authorization
 must never be mounted into the long-running witness service.
 
+### Deathstar owner-authorization ceremony
+
+`scripts/set_graph_checkpoint_tpm_owner_auth.py` implements a separate,
+operator-invoked ceremony. It is not called by systemd, the witness service,
+or the NV provisioner.
+
+The `generate` subcommand creates exactly 32 cryptographically random bytes
+at `/etc/assistx-witness/owner.auth` using exclusive creation. The parent must
+be `root:root` mode `0700`; the credential must be `root:root` mode `0600`, a
+regular single-link file. Existing credentials are never overwritten. The
+script reports only the path and metadata, never the secret or a secret hash.
+The credential must be copied to and restore-tested from an independent
+offline backup before changing the TPM.
+
+The `set` subcommand requires both an exact owner-change confirmation and an
+explicit offline-backup confirmation. It refuses to run unless the hostname
+is exactly `deathstar-XPS-8920`, the TPM manufacturer/firmware match the
+physically qualified Intel TPM, `ownerAuthSet=0`, `lockoutAuthSet=1`,
+`inLockout=0`, and the reserved NV range remains clear. It sets only the owner
+authorization, explicitly supplies the old empty authorization through
+`file:/dev/null`, and passes the new credential to `tpm2-tools` using its
+`file:` password input. The credential bytes therefore do not appear in argv,
+process listings, or shell history.
+
+After the change, the script re-queries the TPM and requires `ownerAuthSet=1`.
+It then proves the new credential by creating an ephemeral ECC primary under
+the owner hierarchy and flushing that transient object. It does not create a
+persistent object, modify lockout or endorsement authorization, or touch NV.
+If the change may have succeeded but verification is incomplete, it reports
+HOLD and explicitly instructs the operator to preserve the credential; it
+never attempts TPM clear/reset or an automatic rollback.
+
+The two-stage operator invocation is deliberately not executed by this PR:
+
+```sh
+sudo python3 scripts/set_graph_checkpoint_tpm_owner_auth.py generate \
+  --confirm-create-owner-auth CREATE-ROOT-ONLY-OWNER-AUTH
+# Securely copy the credential to an independent offline backup and
+# restore-test that backup before proceeding.
+sudo python3 scripts/set_graph_checkpoint_tpm_owner_auth.py set \
+  --confirm-owner-auth-change SET-EMPTY-OWNER-AUTH-ON-DEATHSTAR \
+  --confirm-offline-backup OFFLINE-BACKUP-VERIFIED
+```
+
+No owner credential has been generated and no TPM hierarchy authorization has
+been changed. The explicit confirmation tokens are safety interlocks, not a
+substitute for reviewing the backup and accepting the consequences of losing
+the owner credential.
+
 `scripts/provision_graph_checkpoint_tpm_extend.py` requires root, a root-owned
 private owner-auth file, a service-owned private index-auth file, an index in
 the dedicated range, and an exact numeric `--confirm-index` match. Immediately
@@ -284,11 +333,12 @@ Outstanding gates:
 
 1. Complete the read-only physical GetCapability preflight on X1-370; Deathstar
    has passed, with its full report preserved in the repository.
-2. Establish a root-only owner-authorization secret and deliberately set the
-   TPM owner hierarchy from its current empty state; verify `ownerAuthSet=1`.
-   Establish the separate service-owned index-auth secret. This hierarchy
-   change and subsequent NV provisioning both require explicit operator
-   approval. Never touch the already-set lockout authorization.
+2. Review and explicitly execute the two-stage Deathstar owner-auth ceremony
+   only after the 32-byte credential has an independently restore-tested
+   offline backup. The ceremony verifies the owner credential with a transient
+   primary. Establish the separate service-owned index-auth secret. The owner
+   hierarchy change and subsequent NV provisioning both require explicit
+   operator approval. Never touch the already-set lockout authorization.
 3. Install and qualify the production witness service on Deathstar, preserving
    its `graph-witness` plus `tss` access boundary. The production service
    remains uninstalled.
