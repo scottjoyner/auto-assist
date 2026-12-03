@@ -16,6 +16,7 @@ from assistx.heavy_tombstone_witness import (
     _validate_successor,
     build_successor_payload,
     publish_successor,
+    verify_index_audit_matches_receipt,
     verify_local_checkpoint_is_latest,
     verify_signed_receipt,
 )
@@ -65,7 +66,7 @@ def audit_for(keys):
 
 def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
     return {
-        "schema": "heavy-tombstone-checkpoint.v1",
+        "schema": "heavy-tombstone-checkpoint.v2",
         "namespace": NAMESPACE,
         "binding": BINDING,
         "key_epoch": KEY_EPOCH,
@@ -81,6 +82,8 @@ def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
         "archive_cursor": archive_cursor,
         "archive_head_sha256": ARCHIVE_HEAD,
         "replica_receipt_sha256": REPLICA_RECEIPT,
+        "cold_manifest_generation": None,
+        "cold_manifest_sha256": None,
     }
 
 
@@ -126,6 +129,16 @@ class FakeWitness:
             self.timeout_after_commit = False
             raise TimeoutError("response lost after durable commit")
         return self.latest
+
+
+def make_cold_source(path, keys):
+    connection = sqlite3.connect(path)
+    index = PartitionedExactTombstoneIndex(NAMESPACE)
+    connection.execute("BEGIN")
+    index.bind(connection, binding=BINDING)
+    index.insert_many(connection, keys)
+    connection.commit()
+    return connection, index
 
 
 def setup():
@@ -371,7 +384,7 @@ def test_builder_consumes_partitioned_index_audit_shape():
     index.bind(connection, binding=BINDING)
     index.insert_many(connection, [b"\x0a" + b"m" * 31, b"\xf0" + b"n" * 31])
     connection.commit()
-    audit = index.audit(connection, expected_count=2)
+    audit = index.audit(connection)
     _, key, witness, _, current = setup()
     payload = build_successor_payload(
         current,
@@ -435,3 +448,113 @@ def test_rejects_boolean_and_overflow_checkpoint_counters():
     payload["partition_counts"]["00"] = True
     with pytest.raises(QueueUnavailable, match="partition inventory invalid"):
         publish_successor(witness, payload, pinned_key=key)
+
+
+
+def test_witness_receipt_binds_cold_manifest_and_detects_local_manifest_rollback(
+    tmp_path,
+):
+    from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
+
+    connection, index = make_cold_source(
+        tmp_path / "source.db", [b"\x0b" + b"p" * 31]
+    )
+    connection.execute("BEGIN")
+    cold = compact_partitioned_index_to_cold(
+        tmp_path / "cold", index, connection, key_epoch=KEY_EPOCH
+    )
+    connection.commit()
+    audit = cold.audit()
+
+    _, key, witness, _, current = setup()
+    payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    committed = publish_successor(witness, payload, pinned_key=key)
+    assert committed.payload["cold_manifest_generation"] == 0
+    assert committed.payload["cold_manifest_sha256"] == cold.manifest_digest_sha256
+    verify_index_audit_matches_receipt(audit, committed)
+    with pytest.raises(QueueUnavailable, match="cold manifest audit required"):
+        verify_local_checkpoint_is_latest(witness.latest, witness, pinned_key=key)
+
+    stale_audit = dict(audit)
+    stale_audit["manifest_sha256"] = "99" * 32
+    with pytest.raises(QueueUnavailable, match="cold manifest differs"):
+        verify_local_checkpoint_is_latest(
+            witness.latest, witness, pinned_key=key, index_audit=stale_audit
+        )
+    connection.close()
+
+
+def test_witness_rejects_cold_manifest_generation_rollback(tmp_path):
+    from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
+
+    first_connection, first_index = make_cold_source(
+        tmp_path / "first.db", [b"\x0c" + b"q" * 31]
+    )
+    first_connection.execute("BEGIN")
+    first_cold = compact_partitioned_index_to_cold(
+        tmp_path / "cold", first_index, first_connection, key_epoch=KEY_EPOCH
+    )
+    first_connection.commit()
+    first_audit = first_cold.audit()
+
+    _, key, witness, _, current = setup()
+    first_payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    first_receipt = publish_successor(witness, first_payload, pinned_key=key)
+
+    delta_connection, delta_index = make_cold_source(
+        tmp_path / "delta.db", [b"\x0c" + b"r" * 31]
+    )
+    delta_connection.execute("BEGIN")
+    second_cold = compact_partitioned_index_to_cold(
+        tmp_path / "cold", delta_index, delta_connection, key_epoch=KEY_EPOCH
+    )
+    delta_connection.commit()
+    second_audit = second_cold.audit()
+    second_payload = build_successor_payload(
+        first_receipt,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=second_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    second_receipt = publish_successor(witness, second_payload, pinned_key=key)
+    assert second_receipt.payload["cold_manifest_generation"] == 1
+
+    stale_audit = dict(second_audit)
+    stale_audit["manifest_generation"] = first_audit["manifest_generation"]
+    stale_audit["manifest_sha256"] = first_audit["manifest_sha256"]
+    stale_payload = build_successor_payload(
+        second_receipt,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=stale_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    with pytest.raises(QueueUnavailable, match="cold manifest generation"):
+        publish_successor(witness, stale_payload, pinned_key=key)
+    first_connection.close()
+    delta_connection.close()

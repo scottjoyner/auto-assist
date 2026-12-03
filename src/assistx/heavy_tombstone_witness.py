@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from .heavy_task_queue import QueueUnavailable
 
 _RECEIPT_SCHEMA = "heavy-tombstone-witness-receipt.v1"
-_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v1"
+_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v2"
 _PARTITIONS = 256
 _MAX_COUNTER = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -44,6 +44,8 @@ _PAYLOAD_FIELDS = frozenset(
         "archive_cursor",
         "archive_head_sha256",
         "replica_receipt_sha256",
+        "cold_manifest_generation",
+        "cold_manifest_sha256",
     }
 )
 
@@ -135,6 +137,21 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
         or not _is_digest(payload["content_root_sha256"])
     ):
         raise QueueUnavailable("tombstone checkpoint payload fields invalid")
+
+    manifest_generation = payload["cold_manifest_generation"]
+    manifest_digest = payload["cold_manifest_sha256"]
+    if (
+        (manifest_generation is None) != (manifest_digest is None)
+        or (
+            manifest_generation is not None
+            and (
+                type(manifest_generation) is not int
+                or not 0 <= manifest_generation <= _MAX_COUNTER
+                or not _is_digest(manifest_digest)
+            )
+        )
+    ):
+        raise QueueUnavailable("cold manifest checkpoint identity invalid")
 
     previous = payload["previous_receipt_sha256"]
     if payload["sequence"] == 0:
@@ -320,6 +337,21 @@ def _validate_successor(
         candidate["content_root_sha256"] == previous["content_root_sha256"]
     ):
         raise QueueUnavailable("tombstone cardinality advanced without content change")
+
+    old_generation = previous["cold_manifest_generation"]
+    new_generation = candidate["cold_manifest_generation"]
+    old_manifest = previous["cold_manifest_sha256"]
+    new_manifest = candidate["cold_manifest_sha256"]
+    if old_generation is None:
+        if new_generation not in (None, 0):
+            raise QueueUnavailable("cold manifest generation must start at zero")
+    elif (
+        new_generation is None
+        or new_generation not in (old_generation, old_generation + 1)
+        or (new_generation == old_generation and new_manifest != old_manifest)
+        or (new_generation == old_generation + 1 and new_manifest == old_manifest)
+    ):
+        raise QueueUnavailable("cold manifest generation or digest regressed")
     return candidate
 
 
@@ -371,6 +403,20 @@ def build_successor_payload(
         or index_audit["rows"] > _MAX_COUNTER
     ):
         raise QueueUnavailable("partition audit row count invalid")
+    cold_manifest_digest = index_audit.get("manifest_sha256")
+    cold_manifest_generation = index_audit.get("manifest_generation")
+    if (
+        (cold_manifest_digest is None) != (cold_manifest_generation is None)
+        or (
+            cold_manifest_digest is not None
+            and (
+                not _is_digest(cold_manifest_digest)
+                or type(cold_manifest_generation) is not int
+                or not 0 <= cold_manifest_generation <= _MAX_COUNTER
+            )
+        )
+    ):
+        raise QueueUnavailable("cold manifest audit identity invalid")
     payload = {
         "schema": _PAYLOAD_SCHEMA,
         "namespace": namespace,
@@ -386,8 +432,64 @@ def build_successor_payload(
         "archive_cursor": archive_cursor,
         "archive_head_sha256": archive_head_sha256,
         "replica_receipt_sha256": replica_receipt_sha256,
+        "cold_manifest_generation": cold_manifest_generation,
+        "cold_manifest_sha256": cold_manifest_digest,
     }
     return _validate_payload(payload)
+
+
+def verify_index_audit_matches_receipt(
+    index_audit: Mapping[str, Any],
+    receipt: VerifiedWitnessReceipt,
+) -> None:
+    """Reject a local exact index or cold manifest that differs from its receipt."""
+    payload = receipt.payload
+    if (
+        not isinstance(index_audit, Mapping)
+        or index_audit.get("status") != "verified"
+        or index_audit.get("exact") is not True
+        or index_audit.get("false_positive_possible") is not False
+        or index_audit.get("root_authentic") is not False
+        or index_audit.get("external_monotonic_anchor") is not False
+        or index_audit.get("namespace") != payload["namespace"]
+        or index_audit.get("binding") != payload["binding"]
+        or index_audit.get("partition_count") != _PARTITIONS
+    ):
+        raise QueueUnavailable("local index audit identity or exactness mismatch")
+    raw_counts = index_audit.get("partition_rows")
+    roots = index_audit.get("partition_roots_sha256")
+    if not isinstance(raw_counts, Mapping) or not isinstance(roots, Mapping):
+        raise QueueUnavailable("local index audit inventory missing")
+    counts = {f"{partition:02x}": 0 for partition in range(_PARTITIONS)}
+    for partition, count in raw_counts.items():
+        if (
+            type(partition) is not int
+            or not 0 <= partition < _PARTITIONS
+            or type(count) is not int
+            or not 0 <= count <= _MAX_COUNTER
+        ):
+            raise QueueUnavailable("local index audit partition invalid")
+        counts[f"{partition:02x}"] = count
+    manifest_digest = index_audit.get("manifest_sha256")
+    manifest_generation = index_audit.get("manifest_generation")
+    if (
+        type(index_audit.get("rows")) is not int
+        or not 0 <= index_audit["rows"] <= _MAX_COUNTER
+        or type(manifest_generation) not in (int, type(None))
+        or (
+            manifest_generation is not None
+            and not 0 <= manifest_generation <= _MAX_COUNTER
+        )
+        or index_audit["rows"] != payload["tombstone_count"]
+        or counts != payload["partition_counts"]
+        or dict(roots) != payload["partition_roots_sha256"]
+        or index_audit.get("content_root_sha256") != payload["content_root_sha256"]
+        or manifest_digest != payload["cold_manifest_sha256"]
+        or manifest_generation != payload["cold_manifest_generation"]
+    ):
+        raise QueueUnavailable(
+            "local index or cold manifest differs from witnessed checkpoint"
+        )
 
 
 def publish_successor(
@@ -429,6 +531,7 @@ def verify_local_checkpoint_is_latest(
     witness: MonotonicCheckpointWitness,
     *,
     pinned_key: PinnedWitnessKey,
+    index_audit: Mapping[str, Any] | None = None,
 ) -> VerifiedWitnessReceipt:
     """Reject a valid but stale local receipt against the live witness head."""
     try:
@@ -443,4 +546,11 @@ def verify_local_checkpoint_is_latest(
         raise QueueUnavailable(
             "local checkpoint is stale relative to witness high-water"
         )
+    if (
+        local.payload["cold_manifest_generation"] is not None
+        and index_audit is None
+    ):
+        raise QueueUnavailable("local cold manifest audit required")
+    if index_audit is not None:
+        verify_index_audit_matches_receipt(index_audit, local)
     return local

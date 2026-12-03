@@ -35,7 +35,7 @@ PR. No fleet TPM has been promoted to a production authority.
 
 ## Receipt format
 
-A witness-signed canonical JSON envelope contains:
+The receipt envelope remains v1; its checkpoint payload is versioned as v2. A witness-signed canonical JSON envelope contains:
 
 - receipt schema and externally pinned witness key ID;
 - exact checkpoint payload;
@@ -48,13 +48,19 @@ The payload binds:
 - all 256 partition counts and partition SHA-256 roots;
 - total tombstone count and the aggregate content root;
 - archive cursor and archive-chain head digest;
-- verified encrypted-replica receipt digest.
+- verified encrypted-replica receipt digest;
+- optional cold-manifest generation and content-addressed manifest digest.
 
 The aggregate content-root calculation intentionally matches
 `PartitionedExactTombstoneIndex.audit()`. The index audit now includes its
 namespace and database binding so the builder rejects an audit from a different
 index binding. The checkpoint builder also requires an exact audit and refuses
-an audit that claims to already be authenticated or externally anchored.
+an audit that claims to already be authenticated or externally anchored. When
+a cold snapshot is present, its manifest generation and SHA-256 content address
+are included in the witness payload. Local admission can compare the cold audit
+(counts, roots, content root, manifest generation, and manifest digest) with
+the signed receipt, not merely compare the local receipt file with the witness
+head.
 
 ## Monotonic rules
 
@@ -71,6 +77,9 @@ A successor must:
 7. Never move the archive cursor backwards. An unchanged cursor must retain its
    archive head; an advancing cursor must have a new archive head and replica
    receipt digest.
+8. A cold manifest starts at generation zero. Thereafter its generation may
+   remain unchanged only with the same digest, or advance by exactly one with
+   a different digest. It may never disappear, skip a generation, or roll back.
 
 Key rotation and index rebinding are not supported by this v1 protocol. They
 require a separate migration and witness enrollment procedure, not a silent
@@ -116,6 +125,12 @@ validation service or a source-owner attestation protocol.
   Re-read the external latest head and reconcile before attempting a new
   successor.
 - A witness response that signs a different payload: reject.
+- A cold manifest generation rollback, skipped generation, or changed digest
+  without generation advancement: reject.
+- A local cold audit whose counts, roots, content root, or manifest identity
+  differs from the signed receipt: reject.
+- A checkpoint that names a cold manifest but is verified without a local cold
+  audit: HOLD.
 
 The client does not fall back to a local sequence file, a fleet-host TPM, or a
 second SQLite database if the witness is unavailable.
@@ -127,7 +142,8 @@ fingerprint pinning, canonical JSON and duplicate-key rejection, root
 recomputation, exact audit binding, stale local receipt rejection, append-only
 partition/count invariants, archive cursor/head invariants, CAS races, and an
 ambiguous commit timeout with no automatic retry. It also checks the actual
-partitioned-index audit shape in the hosted test suite.
+partitioned-index audit shape and the cold-manifest digest/generation binding in
+the hosted test suite.
 
 These are software-contract tests with an in-memory fake witness and ephemeral
 test-only signing key. They do not establish an independently administered
@@ -142,9 +158,9 @@ physical NAS interruption behavior, or production admission.
    rotation, revocation, recovery, and administrator separation.
 3. Implement a witness service whose durable CAS high-water is outside the
    fleet failure and administrative domains.
-4. Define and independently validate source-owner archive and replica evidence
-   before the witness signs a tombstone checkpoint.
-5. Test old-database restoration while the witness retains a newer head,
+4. Define and independently validate source-owner archive, replica, and cold
+   manifest evidence before the witness signs a tombstone checkpoint.
+5. Test old-database and old-cold-manifest restoration while the witness retains a newer head,
    competing writers, lost CAS acknowledgements, custodian outage, and recovery
    after NAS disconnection.
 6. Only then design a separate review for shadow migration and cold-tier
