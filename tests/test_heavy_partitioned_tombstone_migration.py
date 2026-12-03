@@ -222,3 +222,73 @@ def test_shadow_migration_revocation_rolls_back_partial_copy_to_savepoint(tmp_pa
     assert connection.execute("SELECT count(*) FROM inbox_retired_event").fetchone()[0] == 1000
     connection.commit()
     connection.close()
+
+
+def test_shadow_migration_against_real_inbox_retention_output(tmp_path):
+    from test_heavy_graph_archive import open_archive, setup
+    from test_heavy_graph_restore import reader
+
+    from assistx.heavy_graph_retention import reclaim_archived_inbox_segment
+    from assistx.heavy_task_queue import HeavyTaskQueue
+
+    private = tmp_path / "private-inbox"
+    private.mkdir(mode=0o700)
+    queue = HeavyTaskQueue(private / "queue.sqlite")
+    inbox, delivery, staging, root = setup(queue)
+    archive = open_archive(staging, root)
+    archive.tick()
+    archive_reader = reader(archive, staging)
+    reclaimed = reclaim_archived_inbox_segment(delivery, archive_reader, authorize=lambda *_: True)
+    assert reclaimed["removed_payloads"] == 3
+
+    index = PartitionedExactTombstoneIndex("inbox_retired_event")
+    with sqlite3.connect(inbox.path, isolation_level=None) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        result = shadow_copy_retired_tombstones(
+            connection,
+            source_table="inbox_retired_event",
+            index=index,
+            binding=inbox.binding,
+            authorize=lambda *_: True,
+            synthetic_only=True,
+        )
+        connection.commit()
+        assert result["source_rows"] == 3
+        assert result["exact_set_match"] is True
+        assert connection.execute("SELECT count(*) FROM inbox_retired_event").fetchone()[0] == 3
+    assert index.audit(connection, expected_count=3)["rows"] == 3
+
+
+def test_shadow_migration_against_real_staging_retention_output(tmp_path):
+    from test_heavy_graph_archive import open_archive, setup
+    from test_heavy_graph_restore import reader
+
+    from assistx.heavy_staging_retention import reclaim_archived_staging_segment
+    from assistx.heavy_task_queue import HeavyTaskQueue
+
+    private = tmp_path / "private-staging"
+    private.mkdir(mode=0o700)
+    queue = HeavyTaskQueue(private / "queue.sqlite")
+    inbox, delivery, staging, root = setup(queue)
+    archive = open_archive(staging, root)
+    archive.tick()
+    archive_reader = reader(archive, staging)
+    reclaimed = reclaim_archived_staging_segment(staging, archive_reader, authorize=lambda *_: True)
+    assert reclaimed["removed_events"] == 3
+
+    index = PartitionedExactTombstoneIndex("staging_retired_node")
+    with sqlite3.connect(staging.path, isolation_level=None) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        result = shadow_copy_retired_tombstones(
+            connection,
+            source_table="staging_retired_node",
+            index=index,
+            binding=staging.binding,
+            authorize=lambda *_: True,
+            synthetic_only=True,
+        )
+        connection.commit()
+        assert result["source_rows"] == 4
+        assert result["exact_set_match"] is True
+        assert connection.execute("SELECT count(*) FROM staging_retired_node").fetchone()[0] == 4
+    assert index.audit(connection, expected_count=4)["rows"] == 4

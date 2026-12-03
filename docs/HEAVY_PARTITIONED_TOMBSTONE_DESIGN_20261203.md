@@ -140,10 +140,11 @@ monolithic table is never deleted or rewritten. A partial destination, binding
 mismatch, source schema drift, trigger, or mid-copy authorization revocation
 fails closed and rolls back the entire shadow copy to the savepoint.
 
-The shadow-migration helper has eight focused cases covering both actual source
-table shapes, exact-copy preservation, idempotence, partial-destination holds,
+The shadow-migration helper has ten focused cases covering both source table
+shapes, exact-copy preservation, idempotence, partial-destination holds,
 synthetic-only and owner-authorization gates, source-trigger rejection,
-binding mismatch, and mid-copy authorization revocation with savepoint rollback.
+binding mismatch, mid-copy authorization revocation with savepoint rollback,
+and end-to-end copies from actual synthetic inbox and staging retention output.
 It is a qualification path, not yet wired into either retention transaction. It
 does not change the authoritative lookup path or production schemas.
 
