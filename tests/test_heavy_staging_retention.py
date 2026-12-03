@@ -18,7 +18,12 @@ def test_retire_replay_reopen_and_continue(queue):
     i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s);batch=next(r.segments())[0];ack=s.accept(batch)
     assert reclaim(s,r)['removed_events']==3
     s=ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=lambda *_:True)
-    assert s.accept(batch)==ack and s.health()['hot_events']==0 and s.health()['nodes']=={'task':1}
+    assert s.accept(batch)==ack and s.health()['hot_events']==0 and s.health()['nodes']=={}
+    with sqlite3.connect(s.path) as c:assert c.execute('SELECT count(*) FROM staging_retired_task').fetchone()[0]==1
+    from assistx.heavy_graph_delivery import _envelope
+    event=dict(batch['payload']['events'][0],event_id='c'*64,observed_at=batch['payload']['events'][0]['observed_at']+100)
+    replay={'binding':s.binding,'after':s.health()['cursor'],'through':s.health()['cursor']+1,'events':[event]}
+    with pytest.raises(QueueUnavailable,match='retired task replay'):s.accept(_envelope(s.key,'heavy-graph-batch.v1',replay))
     assert s.audit_counts()['status']=='verified'
     queue.submit('a','new','query');i.tick(queue);d.tick(lambda b,_:s.accept(b));a.tick()
     assert reclaim(s,reader(a,s))['through']==4 and s.health()['events']==4 and s.health()['hot_events']==0
@@ -67,7 +72,7 @@ def test_keyed_retired_node_index_migration_and_archive_audit(queue):
     i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s)
     assert reclaim(s,r)['removed_events']==3
     report=audit_staging_retention(s,r,authorize=lambda *_:True)
-    assert report['status']=='verified' and report['retired_events']==3 and report['retired_nodes']==4 and report['retired_artifacts']==1 and report['retired_batches']==3
+    assert report['status']=='verified' and report['retired_events']==3 and report['retired_nodes']==4 and report['retired_artifacts']==1 and report['retired_batches']==3 and report['retired_tasks']==1
     with sqlite3.connect(s.path) as c:
         node_key=c.execute('SELECT node_key FROM staging_retired_node LIMIT 1').fetchone()[0]
         corrupt=bytes([node_key[0]^1])+node_key[1:]
@@ -125,4 +130,22 @@ def test_legacy_staging_graph_node_and_edge_ids_migrate_transactionally(queue):
         assert c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(reopened._node_key(task),)).fetchone()==('task','{"status":"queued"}')
         assert c.execute('SELECT src,dst,relation FROM staging_edge').fetchone()==(reopened._node_key(task),reopened._node_key(event),'HAS_TRANSITION')
         assert c.execute('PRAGMA foreign_key_check').fetchall()==[]
+    assert reopened.audit_counts()['status']=='verified'
+
+
+def test_legacy_staging_database_without_retired_task_table_reopens(queue):
+    _,_,s,_=setup(queue)
+    with sqlite3.connect(s.path) as c:c.execute('DROP TABLE staging_retired_task')
+    reopened=ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=lambda *_:True)
+    with sqlite3.connect(reopened.path) as c:
+        assert c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='staging_retired_task'").fetchone() is not None
+    assert reopened.audit_counts()['status']=='verified'
+
+
+def test_legacy_empty_staging_schema_without_counts_and_task_tombstones_reopens(queue):
+    _,_,s,_=setup(queue)
+    with sqlite3.connect(s.path) as c:
+        c.execute('DROP TABLE staging_counts')
+        c.execute('DROP TABLE staging_retired_task')
+    reopened=ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=lambda *_:True)
     assert reopened.audit_counts()['status']=='verified'

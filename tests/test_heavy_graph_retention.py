@@ -22,7 +22,11 @@ def test_retention_preserves_sequence_task_state_and_replay(queue):
     with sqlite3.connect(i.path) as c:
         assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==0
         assert c.execute('SELECT count(*) FROM inbox_retired_event').fetchone()[0]==3
-        assert c.execute('SELECT status FROM inbox_task').fetchone()[0]=='completed'
+        assert c.execute('SELECT count(*) FROM inbox_task').fetchone()[0]==0
+        assert c.execute('SELECT count(*) FROM inbox_retired_task').fetchone()[0]==1
+    old_event=next(r.segments())[0]['payload']['events'][0]
+    replay=dict(old_event,event_id='c'*64,observed_at=old_event['observed_at']+100)
+    with pytest.raises(QueueUnavailable,match='task replay'):i.apply_page(old,{'events':[replay],'next_after':old+1,'has_more':False,'delivery':'requires_idempotent_destination_ack'})
     assert reclaim(d,r)['status']=='idle'
     queue.submit('a','new','query');i.tick(queue);assert d.pending()['payload']['after']==3;d.tick(lambda b,_:s.accept(b));a.tick()
     assert reclaim(d,reader(a,s))['through']==4 and s.health()['events']==4

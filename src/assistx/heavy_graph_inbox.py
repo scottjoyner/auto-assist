@@ -22,6 +22,7 @@ _HEX=re.compile(r'[0-9a-f]{64}\Z')
 _EDGES={None:{'queued'},'queued':{'running','cancelled','expired'},'running':{'completed','partial','blocked','hold'},'hold':{'cancelled'}}
 _TERMINAL={'completed','partial','blocked'}
 _TASK_STATUSES={'queued','running','cancelled','expired','completed','partial','blocked','hold'}
+_FINAL_STATUSES={'completed','partial','blocked','cancelled','expired'}
 
 class ExecutionProjectionInbox:
     def __init__(self,path,*,source_id,owner,key,authorize,max_events=32768):
@@ -59,6 +60,8 @@ class ExecutionProjectionInbox:
                 if c.execute('SELECT count(*) FROM inbox_task_v2').fetchone()[0]!=count:raise QueueUnavailable('legacy inbox task index migration mismatch')
                 c.execute('DROP TABLE inbox_task');c.execute('ALTER TABLE inbox_task_v2 RENAME TO inbox_task')
             elif task_columns!={'task_key','status'}:raise QueueUnavailable('unknown inbox task index schema')
+            c.execute('CREATE TABLE IF NOT EXISTS inbox_retired_task (task_key BLOB PRIMARY KEY CHECK(length(task_key)=32)) WITHOUT ROWID')
+            if {r['name']:r['type'].upper() for r in c.execute('PRAGMA table_info(inbox_retired_task)')}!={'task_key':'BLOB'}:raise QueueUnavailable('unknown inbox retired-task index schema')
             c.execute('INSERT OR IGNORE INTO inbox_checkpoint(singleton,binding,cursor,event_count) VALUES(1,?,0,0)',(self.binding,))
             c.execute('CREATE TABLE IF NOT EXISTS inbox_retention (id INTEGER PRIMARY KEY CHECK(id=1),through INTEGER NOT NULL,archive_binding TEXT,archive_head TEXT)')
             c.execute('INSERT OR IGNORE INTO inbox_retention VALUES(1,0,NULL,NULL)')
@@ -141,10 +144,12 @@ class ExecutionProjectionInbox:
             if cp['event_count']-self._retention(c)['through']+len(events)>self.max_events:raise QueueUnavailable('inbox retention capacity')
             for sequence,(e,payload) in enumerate(zip(events,payloads),cp['event_count']+1):
                 if c.execute('SELECT 1 FROM inbox_event WHERE event_id=? UNION ALL SELECT 1 FROM inbox_retired_event WHERE event_key=? LIMIT 1',(e['event_id'],self._retired_event_key(e['event_id']))).fetchone():raise QueueUnavailable('event replay outside checkpoint')
-                old=c.execute('SELECT status FROM inbox_task WHERE task_key=?',(self._task_key(e['task_ref']),)).fetchone()
+                task_key=self._task_key(e['task_ref'])
+                if c.execute('SELECT 1 FROM inbox_retired_task WHERE task_key=?',(task_key,)).fetchone():raise QueueUnavailable('task replay outside checkpoint')
+                old=c.execute('SELECT status FROM inbox_task WHERE task_key=?',(task_key,)).fetchone()
                 if (old['status'] if old else None)!=e['previous']:raise QueueUnavailable('task transition conflict')
                 c.execute('INSERT INTO inbox_event(seq,event_id,task_ref,payload) VALUES(?,?,?,?)',(sequence,e['event_id'],e['task_ref'],payload))
-                c.execute('INSERT INTO inbox_task VALUES(?,?) ON CONFLICT(task_key) DO UPDATE SET status=excluded.status',(self._task_key(e['task_ref']),e['status']))
+                c.execute('INSERT INTO inbox_task VALUES(?,?) ON CONFLICT(task_key) DO UPDATE SET status=excluded.status',(task_key,e['status']))
             c.execute('UPDATE inbox_checkpoint SET cursor=?,event_count=?,last_after=?,last_digest=? WHERE singleton=1',(end,cp['event_count']+len(events),after,digest))
             return {'status':'committed','cursor':end,'inserted':len(events)}
     def tick(self,queue,*,limit=50):

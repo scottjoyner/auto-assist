@@ -110,17 +110,19 @@ complete replica or restore point.
 The next storage slice replaces plaintext 64-character retired identifiers
 with domain-separated HMAC-SHA256 BLOB keys (32 bytes):
 
-- inbox retired event IDs and current task-state keys use separate keys derived
-  from the inbox owner/source binding;
+- inbox retired event IDs and task-state keys use separate keys derived from
+  the inbox owner/source binding; terminal task states move to an exact keyed
+  task tombstone when their final event is archived;
 - staging task, transition and artifact node IDs, plus graph-edge endpoints,
   use binding-scoped HMAC-SHA256 BLOB keys derived from the graph transport key;
 - staging retired transition and artifact node IDs reuse the same fixed-width
-  node key, so the live and retired indexes cannot disagree about identity;
+  node key, and terminal task nodes move to a separate exact keyed tombstone;
 - retired staging batch MACs and payload digests are stored as 32-byte BLOBs
   rather than 64-character hexadecimal strings;
 - the existing archive remains the authoritative source for identity audits;
-- an explicit staging-retention audit now checks archived event, artifact,
-  batch-receipt and tombstone identity, plus the hot suffix;
+- explicit inbox and staging retention audits now check archived event,
+  artifact, batch-receipt, terminal-task and tombstone identity, plus the hot
+  suffix;
 - legacy TEXT task, node, edge, tombstone and batch-index tables are migrated
   transactionally, streaming rows rather than materializing the old index in
   RAM; malformed identities, unexpected schemas and digest collisions fail
@@ -144,10 +146,11 @@ is rejected rather than silently accepted.
 The existing 27,000-transition benchmark predates these index changes, so no
 large-run storage reduction percentage is claimed yet. A small end-to-end
 benchmark fixture now records exact replay-index and graph-index key payload
-bytes; it asserts 32 bytes per event/task/node key and 64 bytes per edge or
-retired batch receipt. The complete heavy-graph, archive, retention and replica
-regression selection passes (98 tests), along with Ruff import ordering,
-syntax/undefined-name checks, compileall and `git diff --check`. Hosted CI is
-the next gate. The task-state rows themselves remain persistent and grow with
-the number of distinct tasks; a separate lifecycle/cold-tier policy is still
-required. This slice reduces key width but does not bound that row count.
+bytes; it asserts 32 bytes per event/task/node/tombstone key and 64 bytes per
+edge or retired batch receipt. The complete heavy-graph, archive, retention
+and replica regression selection passes (100 tests), along with Ruff import
+ordering, syntax/undefined-name checks, compileall and `git diff --check`.
+Hosted CI is the next gate. Terminal task-state rows and graph task nodes now
+leave the hot tables after archive-verified retention. The exact 32-byte task
+tombstone sets still grow with completed-task count, so cold-tier partitioning
+and an exact online lookup policy remain necessary for billion-task scale.

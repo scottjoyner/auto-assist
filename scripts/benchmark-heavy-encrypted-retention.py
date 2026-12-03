@@ -97,11 +97,12 @@ def run(root,replica,*,cycles=10,tasks_per_cycle=300,guard=None):
             columns={row[1] for row in c.execute(f'PRAGMA table_info({table})')}
             if columns=={'event_key'}:key_bytes=c.execute(f'SELECT coalesce(sum(length(event_key)),0) FROM {table}').fetchone()[0]
             elif columns=={'node_key'}:key_bytes=c.execute(f'SELECT coalesce(sum(length(node_key)),0) FROM {table}').fetchone()[0]
+            elif columns=={'task_key'}:key_bytes=c.execute(f'SELECT coalesce(sum(length(task_key)),0) FROM {table}').fetchone()[0]
             elif columns=={'mac','through','digest'}:key_bytes=c.execute(f'SELECT coalesce(sum(length(mac)+length(digest)),0) FROM {table}').fetchone()[0]
             else:raise RuntimeError('unexpected replay-index schema')
             page_size=c.execute('PRAGMA page_size').fetchone()[0];pages=c.execute('PRAGMA page_count').fetchone()[0];free=c.execute('PRAGMA freelist_count').fetchone()[0]
             return {'rows':rows,'key_payload_bytes':key_bytes,'page_bytes':page_size*pages,'free_page_bytes':page_size*free}
-    replay_indexes={'inbox_retired_event':db_stats(inbox.path,'inbox_retired_event'),'staging_retired_node':db_stats(sink.path,'staging_retired_node'),'staging_retired_batch':db_stats(sink.path,'staging_retired_batch')}
+    replay_indexes={'inbox_retired_event':db_stats(inbox.path,'inbox_retired_event'),'inbox_retired_task':db_stats(inbox.path,'inbox_retired_task'),'staging_retired_node':db_stats(sink.path,'staging_retired_node'),'staging_retired_task':db_stats(sink.path,'staging_retired_task'),'staging_retired_batch':db_stats(sink.path,'staging_retired_batch')}
     def key_bytes(path,table,expression):
         with sqlite3.connect(path) as c:return {'rows':c.execute(f'SELECT count(*) FROM {table}').fetchone()[0],'key_payload_bytes':c.execute(f'SELECT coalesce(sum({expression}),0) FROM {table}').fetchone()[0]}
     graph_indexes={'inbox_task':key_bytes(inbox.path,'inbox_task','length(task_key)'),'staging_node':key_bytes(sink.path,'staging_node','length(id)'),'staging_edge':key_bytes(sink.path,'staging_edge','length(src)+length(dst)')}

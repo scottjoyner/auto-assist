@@ -32,8 +32,10 @@ class ExecutionGraphStagingSink:
             # Never attach this schema to an existing unrelated database.
             existing={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
             allowed={'staging_checkpoint','staging_node','staging_edge','staging_batch'}
-            retention={'staging_retention','staging_retired_batch','staging_retired_node'}
-            if existing and existing not in (allowed,allowed|{'staging_counts'},allowed|{'staging_counts'}|retention,allowed|retention):raise QueueUnavailable('not an isolated graph staging database')
+            retention_legacy={'staging_retention','staging_retired_batch','staging_retired_node'}
+            retention=retention_legacy|{'staging_retired_task'}
+            valid_existing=(allowed,allowed|{'staging_counts'},allowed|{'staging_counts'}|retention_legacy,allowed|retention_legacy,allowed|{'staging_counts'}|retention,allowed|retention)
+            if existing and existing not in valid_existing:raise QueueUnavailable('not an isolated graph staging database')
             c.execute('CREATE TABLE IF NOT EXISTS staging_checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,event_count INTEGER NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS staging_node (id BLOB PRIMARY KEY CHECK(length(id)=32),kind TEXT NOT NULL,payload TEXT NOT NULL) WITHOUT ROWID')
             c.execute('CREATE TABLE IF NOT EXISTS staging_edge (src BLOB NOT NULL CHECK(length(src)=32),dst BLOB NOT NULL CHECK(length(dst)=32),relation TEXT NOT NULL,PRIMARY KEY(src,dst,relation),FOREIGN KEY(src) REFERENCES staging_node(id),FOREIGN KEY(dst) REFERENCES staging_node(id)) WITHOUT ROWID')
@@ -62,7 +64,7 @@ class ExecutionGraphStagingSink:
             elif node_columns!={'id':'BLOB','kind':'TEXT','payload':'TEXT'} or edge_columns!={'src':'BLOB','dst':'BLOB','relation':'TEXT'}:raise QueueUnavailable('unknown staging graph identifier schema')
             c.execute('INSERT OR IGNORE INTO staging_checkpoint VALUES(1,?,0,0)',(binding,));self._checkpoint(c)
             if 'staging_counts' not in existing:
-                if retention<=existing and (c.execute('SELECT through FROM staging_retention WHERE id=1').fetchone()[0]!=0 or c.execute('SELECT 1 FROM staging_retired_batch LIMIT 1').fetchone() or c.execute('SELECT 1 FROM staging_retired_node LIMIT 1').fetchone()):raise QueueUnavailable('retired staging counter reconstruction requires audit')
+                if retention_legacy<=existing and (c.execute('SELECT through FROM staging_retention WHERE id=1').fetchone()[0]!=0 or c.execute('SELECT 1 FROM staging_retired_batch LIMIT 1').fetchone() or c.execute('SELECT 1 FROM staging_retired_node LIMIT 1').fetchone() or ('staging_retired_task' in existing and c.execute('SELECT 1 FROM staging_retired_task LIMIT 1').fetchone())):raise QueueUnavailable('retired staging counter reconstruction requires audit')
                 c.execute('CREATE TABLE staging_counts (kind TEXT PRIMARY KEY,n INTEGER NOT NULL CHECK(n>=0))')
                 c.execute('INSERT INTO staging_counts VALUES(?,?)',('edges',c.execute('SELECT count(*) FROM staging_edge').fetchone()[0]))
                 c.execute('INSERT INTO staging_counts VALUES(?,?)',('batches',c.execute('SELECT count(*) FROM staging_batch').fetchone()[0]))
@@ -84,6 +86,8 @@ class ExecutionGraphStagingSink:
                 c.execute('DROP TABLE staging_retired_batch');c.execute('ALTER TABLE staging_retired_batch_v2 RENAME TO staging_retired_batch')
             elif batch_columns!={'mac':'BLOB','through':'INTEGER','digest':'BLOB'}:raise QueueUnavailable('unknown staging batch replay index schema')
             c.execute('CREATE TABLE IF NOT EXISTS staging_retired_node (node_key BLOB PRIMARY KEY CHECK(length(node_key)=32)) WITHOUT ROWID')
+            c.execute('CREATE TABLE IF NOT EXISTS staging_retired_task (task_key BLOB PRIMARY KEY CHECK(length(task_key)=32)) WITHOUT ROWID')
+            if {r['name']:r['type'].upper() for r in c.execute('PRAGMA table_info(staging_retired_task)')}!={'task_key':'BLOB'}:raise QueueUnavailable('unknown staging retired-task index schema')
             columns={r['name'] for r in c.execute('PRAGMA table_info(staging_retired_node)')}
             if columns=={'id'}:
                 self._migration_headroom()
@@ -154,6 +158,7 @@ class ExecutionGraphStagingSink:
             for e in payload['events']:
                 task='task:'+e['task_ref'];event='transition:'+e['event_id']
                 task_key=self._node_key(task);event_key=self._node_key(event)
+                if c.execute('SELECT 1 FROM staging_retired_task WHERE task_key=?',(task_key,)).fetchone():raise QueueUnavailable('retired task replay')
                 prior=c.execute('SELECT payload FROM staging_node WHERE id=? AND kind=?',(task_key,'task')).fetchone()
                 previous=json.loads(prior['payload'])['status'] if prior else None
                 if previous!=e['previous']:raise QueueUnavailable('destination transition conflict')

@@ -14,6 +14,7 @@ import stat
 
 from .heavy_graph_archive import ZERO
 from .heavy_graph_delivery import GraphDelivery, _canonical, _mac
+from .heavy_graph_inbox import _FINAL_STATUSES
 from .heavy_graph_restore import GraphArchiveReader
 from .heavy_task_queue import QueueUnavailable
 
@@ -55,12 +56,20 @@ def reclaim_archived_inbox_segment(delivery,reader,*,authorize,verify_before_com
         sealed=reader._read(after)
         if sealed is None or sealed[1]!=digest:raise QueueUnavailable('retention segment changed')
         c.executemany('INSERT INTO inbox_retired_event VALUES(?)',[(inbox._retired_event_key(e['event_id']),) for e in events])
+        retired_tasks=0
+        for event in events:
+            if event['status'] in _FINAL_STATUSES:
+                task_key=inbox._task_key(event['task_ref']);state_row=c.execute('SELECT status FROM inbox_task WHERE task_key=?',(task_key,)).fetchone()
+                if state_row is None or state_row['status']!=event['status']:raise QueueUnavailable('terminal task state mismatch during retention')
+                c.execute('INSERT INTO inbox_retired_task VALUES(?)',(task_key,))
+                if c.execute('DELETE FROM inbox_task WHERE task_key=?',(task_key,)).rowcount!=1:raise QueueUnavailable('terminal task state reclamation mismatch')
+                retired_tasks+=1
         n=c.execute('DELETE FROM inbox_event WHERE seq>? AND seq<=?',(after,through)).rowcount
         if n!=len(events):raise QueueUnavailable('retention delete mismatch')
         c.execute('UPDATE inbox_retention SET through=?,archive_binding=?,archive_head=? WHERE id=1',(through,reader.binding,digest))
         if verify_before_commit is not None and verify_before_commit() is not True:raise QueueUnavailable('retention evidence not confirmed')
         check()
-        return {'status':'reclaimed','through':through,'removed_payloads':n,'archive_segment_sha256':digest,'production_graph':False}
+        return {'status':'reclaimed','through':through,'removed_payloads':n,'retired_tasks':retired_tasks,'archive_segment_sha256':digest,'production_graph':False}
 
 def audit_inbox_retention(delivery,reader,*,authorize):
     """Audit retained payload continuity and exact archived replay tombstones.
@@ -86,7 +95,7 @@ def audit_inbox_retention(delivery,reader,*,authorize):
         if c.execute('SELECT count(*) FROM inbox_retired_event').fetchone()[0]!=retired:raise QueueUnavailable('retention tombstone count mismatch')
         for row in c.execute('SELECT event_id FROM inbox_event'):
             if c.execute('SELECT 1 FROM inbox_retired_event WHERE event_key=?',(inbox._retired_event_key(row['event_id']),)).fetchone():raise QueueUnavailable('retention duplicate live event')
-        cursor=0;previous=ZERO;boundary=retired==0
+        cursor=0;previous=ZERO;boundary=retired==0;expected_retired_tasks=0
         for batches in reader.segments():
             check()
             payload=reader._payload(cursor,previous,batches)
@@ -96,14 +105,22 @@ def audit_inbox_retention(delivery,reader,*,authorize):
                     cursor+=1
                     if cursor<=retired:
                         if c.execute('SELECT 1 FROM inbox_retired_event WHERE event_key=?',(inbox._retired_event_key(event['event_id']),)).fetchone() is None:raise QueueUnavailable('retention tombstone identity mismatch')
+                        if event['status'] in _FINAL_STATUSES:
+                            task_key=inbox._task_key(event['task_ref'])
+                            if c.execute('SELECT 1 FROM inbox_retired_task WHERE task_key=?',(task_key,)).fetchone() is None or c.execute('SELECT 1 FROM inbox_task WHERE task_key=?',(task_key,)).fetchone():raise QueueUnavailable('retention terminal task identity mismatch')
+                            expected_retired_tasks+=1
                     else:
                         row=c.execute('SELECT event_id,task_ref,payload FROM inbox_event WHERE seq=?',(cursor,)).fetchone()
                         if row is None or tuple(row)!=(event['event_id'],event['task_ref'],inbox._event(event)):raise QueueUnavailable('retention archived hot evidence mismatch')
+                        if event['status'] in _FINAL_STATUSES:
+                            task_state=c.execute('SELECT status FROM inbox_task WHERE task_key=?',(inbox._task_key(event['task_ref']),)).fetchone()
+                            if task_state is None or task_state['status']!=event['status']:raise QueueUnavailable('retention hot terminal task state mismatch')
             if cursor==retired:
                 if digest!=r['archive_head']:raise QueueUnavailable('retention boundary digest mismatch')
                 boundary=True
             previous=digest
         if not boundary:raise QueueUnavailable('retention boundary missing')
+        if c.execute('SELECT count(*) FROM inbox_retired_task').fetchone()[0]!=expected_retired_tasks:raise QueueUnavailable('retention terminal task index cardinality mismatch')
         seq=retired
         for row in c.execute('SELECT seq,event_id,task_ref,payload FROM inbox_event ORDER BY seq'):
             seq+=1
@@ -114,6 +131,6 @@ def audit_inbox_retention(delivery,reader,*,authorize):
         if seq!=total:raise QueueUnavailable('retention hot sequence incomplete')
         page_bytes=c.execute('PRAGMA page_size').fetchone()[0];free_pages=c.execute('PRAGMA freelist_count').fetchone()[0]
         check();c.commit()
-        return {'status':'verified','retired_payloads':retired,'hot_payloads':total-retired,'total_events':total,'hot_capacity_remaining':max(0,inbox.max_events-(total-retired)),'archive_cursor':reader.cursor,'sqlite_reusable_page_bytes':page_bytes*free_pages,'production_graph':False,'filesystem_compacted':False}
+        return {'status':'verified','retired_payloads':retired,'retired_tasks':expected_retired_tasks,'hot_payloads':total-retired,'total_events':total,'hot_capacity_remaining':max(0,inbox.max_events-(total-retired)),'archive_cursor':reader.cursor,'sqlite_reusable_page_bytes':page_bytes*free_pages,'production_graph':False,'filesystem_compacted':False}
     except BaseException:c.rollback();raise
     finally:c.close()

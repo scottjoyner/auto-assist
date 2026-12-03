@@ -4,19 +4,20 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import resource
 import secrets
 import sqlite3
 import subprocess
 import time
-from assistx.heavy_graph_inbox import ExecutionProjectionInbox
-from assistx.heavy_graph_delivery import GraphDelivery
-from assistx.heavy_graph_staging_sink import ExecutionGraphStagingSink
+from pathlib import Path
+
 from assistx.heavy_graph_archive import GraphSegmentArchive
-from assistx.heavy_graph_restore import GraphArchiveReader,restore_archive
-from assistx.heavy_graph_retention import reclaim_archived_inbox_segment,audit_inbox_retention
-from assistx.heavy_staging_retention import reclaim_archived_staging_segment
+from assistx.heavy_graph_delivery import GraphDelivery
+from assistx.heavy_graph_inbox import ExecutionProjectionInbox
+from assistx.heavy_graph_restore import GraphArchiveReader, restore_archive
+from assistx.heavy_graph_retention import audit_inbox_retention, reclaim_archived_inbox_segment
+from assistx.heavy_graph_staging_sink import ExecutionGraphStagingSink
+from assistx.heavy_staging_retention import audit_staging_retention, reclaim_archived_staging_segment
 
 
 def run(root,*,cycles=10,tasks_per_cycle=300,guard=None):
@@ -54,14 +55,16 @@ def run(root,*,cycles=10,tasks_per_cycle=300,guard=None):
         ir=reclaim_archived_inbox_segment(delivery,reader,authorize=allow);sr=reclaim_archived_staging_segment(sink,reader,authorize=allow)
         assert ir['removed_payloads']==sr['removed_events']==cap
         assert sink.accept(last[0])==last[1] and delivery.pending() is None
-        inbox,delivery,sink,archive=open_pipeline();h=sink.health();assert h['hot_events']==0 and h['events']==cursor and h['nodes']=={'task':(cycle+1)*tasks_per_cycle}
+        inbox,delivery,sink,archive=open_pipeline();h=sink.health();assert h['hot_events']==0 and h['events']==cursor and h['nodes']=={}
+        with sqlite3.connect(inbox.path) as c:assert c.execute('SELECT count(*) FROM inbox_task').fetchone()[0]==0 and c.execute('SELECT count(*) FROM inbox_retired_task').fetchone()[0]==(cycle+1)*tasks_per_cycle
+        with sqlite3.connect(sink.path) as c:assert c.execute('SELECT count(*) FROM staging_retired_task').fetchone()[0]==(cycle+1)*tasks_per_cycle
         with sqlite3.connect(inbox.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==0
         reports.append({'cycle':cycle+1,'cursor':cursor,'seconds':time.monotonic()-start,'inbox_bytes':inbox.path.stat().st_size,'staging_bytes':sink.path.stat().st_size})
-    elapsed=time.monotonic()-began;check();ia=audit_inbox_retention(delivery,reader,authorize=allow);sa=sink.audit_counts();aa=archive.audit()
-    assert ia['hot_payloads']==0 and ia['total_events']==cursor and sa['status']=='verified' and aa['cursor']==cursor
+    elapsed=time.monotonic()-began;check();ia=audit_inbox_retention(delivery,reader,authorize=allow);sa=sink.audit_counts();sta=audit_staging_retention(sink,reader,authorize=allow);aa=archive.audit()
+    assert ia['hot_payloads']==0 and ia['total_events']==cursor and sa['status']=='verified' and sta['status']=='verified' and sta['retired_tasks']==cycles*tasks_per_cycle and aa['cursor']==cursor
     check();sink.path.rename(root/'staging.offline.db');t=time.monotonic();restored=restore_archive(reader,root/'restored.db',authorize=allow);restore_seconds=time.monotonic()-t
     assert restored['cursor']==cursor and restored['counts']['transition']==cursor and restored['counts']['artifact']==cycles*tasks_per_cycle and restored['counts']['edges']==4*cycles*tasks_per_cycle
-    report={'schema':'heavy-rolling-retention-benchmark.v1','synthetic_source':True,'production_graph':False,'synthetic_keys_ephemeral':True,'hot_event_capacity_per_layer':cap,'cycles':cycles,'tasks':cycles*tasks_per_cycle,'transitions':cursor,'capacity_multiple':cursor/cap,'elapsed_seconds':elapsed,'transitions_per_second':cursor/elapsed,'restore_seconds':restore_seconds,'archive_segments':aa['segments'],'archive_bytes':sum(p.stat().st_size for p in (root/'archive').glob('segment-*.json')),'inbox_reusable_bytes':ia['sqlite_reusable_page_bytes'],'inbox_hot_events':ia['hot_payloads'],'staging_hot_events':0,'restored_counts':restored['counts'],'peak_rss_kib_linux':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'source_unavailable_during_restore':True,'content_audit':restored['status'],'cycle_measurements':reports}
+    report={'schema':'heavy-rolling-retention-benchmark.v1','synthetic_source':True,'production_graph':False,'synthetic_keys_ephemeral':True,'hot_event_capacity_per_layer':cap,'cycles':cycles,'tasks':cycles*tasks_per_cycle,'transitions':cursor,'capacity_multiple':cursor/cap,'elapsed_seconds':elapsed,'transitions_per_second':cursor/elapsed,'restore_seconds':restore_seconds,'archive_segments':aa['segments'],'archive_bytes':sum(p.stat().st_size for p in (root/'archive').glob('segment-*.json')),'inbox_reusable_bytes':ia['sqlite_reusable_page_bytes'],'inbox_hot_events':ia['hot_payloads'],'staging_hot_events':0,'retired_tasks':sta['retired_tasks'],'restored_counts':restored['counts'],'peak_rss_kib_linux':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'source_unavailable_during_restore':True,'content_audit':restored['status'],'cycle_measurements':reports}
     (root/'report.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n');return report
 
 if __name__=='__main__':
