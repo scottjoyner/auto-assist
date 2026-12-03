@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from assistx.r9700_admission import (  # noqa: E402
     inspect_bonsai_service_policy,
+    inspect_gpu_memory,
     inspect_launch_fingerprint,
     parse_systemd_properties,
 )
@@ -42,6 +43,7 @@ def main() -> int:
         "service_policy": None,
         "launch_configuration": None,
         "neo4j_policy": None,
+        "gpu_memory": None,
         "metrics_bytes": None,
         "budgets_provisional": True,
     }
@@ -62,6 +64,13 @@ def main() -> int:
             reasons.append("BASE_HOST_GUARD_HOLD")
 
         metrics, neo4j = LEGACY["collect"]()
+        gtt_total = int((LEGACY["PCI"] / "mem_info_gtt_total").read_text().strip())
+        gpu_memory = inspect_gpu_memory(
+            metrics[1], metrics[2], gtt_total, metrics[3]
+        )
+        report["gpu_memory"] = gpu_memory
+        if gpu_memory["status"] != "PASS":
+            reasons.extend(gpu_memory["reasons"])
         neo_swap = int(neo4j.get("child", {}).get("memory.swap.current", "-1"))
         neo_limit = neo4j.get("scope_swap_max")
         neo_reasons = list(neo4j.get("blockers", []))
