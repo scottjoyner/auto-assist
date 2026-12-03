@@ -38,3 +38,38 @@ def test_replica_gate_failures_leave_payloads_intact(queue,layer,failure,monkeyp
     with pytest.raises(QueueUnavailable):reclaim_replica_backed_segment(target,r,**args)
     with sqlite3.connect(i.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==3 and c.execute('SELECT through FROM inbox_retention').fetchone()[0]==0
     assert s.health()['events']==3 and s.health()['nodes']['transition']==3
+
+
+def test_paired_retention_converges_both_layers(queue):
+    from assistx.heavy_replica_retention import reclaim_replica_backed_pair
+    i,d,s,r,rep,args=prepare(queue)
+    result=reclaim_replica_backed_pair(d,s,r,**args)
+    assert result['status']=='complete' and result['through']==3 and result['completed_segments']==1
+    with sqlite3.connect(i.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==0
+    assert s.health()['hot_events']==0
+
+
+def test_paired_retention_resumes_one_database_commit(queue,monkeypatch):
+    import assistx.heavy_replica_retention as mod
+    i,d,s,r,rep,args=prepare(queue);original=mod.reclaim_replica_backed_segment;calls=[]
+    def fail_staging_once(target,*a,**kw):
+        if target is s and not calls:calls.append(1);raise QueueUnavailable('injected staging commit interruption')
+        return original(target,*a,**kw)
+    monkeypatch.setattr(mod,'reclaim_replica_backed_segment',fail_staging_once)
+    with pytest.raises(QueueUnavailable,match='interruption'):mod.reclaim_replica_backed_pair(d,s,r,**args)
+    with sqlite3.connect(i.path) as c:assert c.execute('SELECT through FROM inbox_retention').fetchone()[0]==3
+    with sqlite3.connect(s.path) as c:assert c.execute('SELECT through FROM staging_retention').fetchone()[0]==0
+    monkeypatch.setattr(mod,'reclaim_replica_backed_segment',original)
+    result=mod.reclaim_replica_backed_pair(d,s,r,**args)
+    assert result['status']=='complete' and result['through']==3 and result['reconciled_layers']==1
+    with sqlite3.connect(i.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==0
+    assert s.health()['hot_events']==0
+
+
+def test_paired_retention_rejects_multi_segment_or_wrong_head_lead(queue):
+    from assistx.heavy_replica_retention import reclaim_replica_backed_pair
+    i,d,s,r,rep,args=prepare(queue)
+    with sqlite3.connect(i.path) as c:c.execute("UPDATE inbox_retention SET through=2,archive_binding=?,archive_head=? WHERE id=1",(r.binding,'f'*64))
+    with pytest.raises(QueueUnavailable):reclaim_replica_backed_pair(d,s,r,**args)
+    with sqlite3.connect(i.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==3
+    assert s.health()['events']==3
