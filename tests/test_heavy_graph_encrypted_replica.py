@@ -238,6 +238,7 @@ def test_encrypted_replica_recovers_after_atomic_link_before_cleanup(queue,monke
         )
     assert final.is_file() and pending.is_file()
     published=final.read_bytes()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
 
     monkeypatch.setattr(replica_module.os,'link',original_link)
     result=replicate_encrypted_archive(
