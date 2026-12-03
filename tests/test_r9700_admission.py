@@ -5,6 +5,7 @@ import pytest
 from assistx.r9700_admission import (
     BONSAI_SERVICE_POLICY,
     inspect_bonsai_service_policy,
+    inspect_gpu_memory,
     inspect_launch_fingerprint,
     parse_systemd_properties,
 )
@@ -161,3 +162,38 @@ def test_effective_cgroup_policy_is_not_inferred_from_unit_configuration(tmp_pat
     assert result["configured"]["status"] == "PASS"
     assert result["effective"]["status"] == "NOT_ACTIVE"
     assert result["effective"]["values"] is None
+
+
+
+def test_gpu_memory_report_exposes_available_vram_and_gtt():
+    result = inspect_gpu_memory(1024, 256, 8192, 1024)
+    assert result == {
+        "status": "PASS",
+        "vram_total_bytes": 1024,
+        "vram_used_bytes": 256,
+        "vram_available_bytes": 768,
+        "gtt_total_bytes": 8192,
+        "gtt_used_bytes": 1024,
+        "gtt_available_bytes": 7168,
+        "reasons": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "counters",
+    [
+        (0, 0, 100, 0),
+        (100, 101, 100, 0),
+        (100, 0, 0, 0),
+        (100, 0, 100, 101),
+        (-1, 0, 100, 0),
+        (True, 0, 100, 0),
+        ("100", 0, 100, 0),
+    ],
+)
+def test_gpu_memory_rejects_invalid_or_inconsistent_counters(counters):
+    result = inspect_gpu_memory(*counters)
+    assert result == {
+        "status": "HOLD",
+        "reasons": ["GPU_MEMORY_METRICS_INVALID"],
+    }
