@@ -33,7 +33,7 @@ def test_lfm3_delegation_reaches_heavy_tool_loop_and_returns_custody():
         broker=broker,evidence_tools={},heavy_delegate=adapter)
     r=runner('Delegate a detailed technical design to the heavy worker.')
     assert r['status']=='completed' and 'Validated result' in r['answer']
-    assert [x[0] for x in calls]==['controller','heavy','heavy']
+    assert [x[0] for x in calls]==['heavy','heavy']
     assert 'artifact-123' in r['answer'] and 'not independently verified' in r['answer']
     assert artifacts[0]['observations'][0]['data']['status']=='ready'
 

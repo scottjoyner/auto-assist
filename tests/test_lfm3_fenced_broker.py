@@ -140,7 +140,7 @@ def test_two_runtime_standard_runner_integration(setup):
     r=runner("Delegate this calculation to the other worker: sum integers 1 to 100.")
     StandardAgentResponse.model_validate(r)
     assert r["status"]=="completed" and r["verification"]["status"]=="verified"
-    assert calls==["r1","r2","r1"]
+    assert calls==["r2"]
     assert not marker(d)
     for ledger in (l,worker_ledger):
         with sqlite3.connect(ledger.path) as c:
@@ -149,4 +149,65 @@ def test_two_runtime_standard_runner_integration(setup):
     (d/brokers._brokers["r2"].name).write_text("unresolved")
     assert not runner.ready()
     with pytest.raises(AdmissionUnavailable):runner("Hello!")
-    assert calls==["r1","r2","r1"]
+    assert calls==["r2"]
+
+def test_legacy_checks_heavy_marker_even_without_maintenance(setup):
+    l,d,t,b=setup
+    broker=FencedBroker(l,d,lambda _:True,lambda *_:pytest.fail("dispatch"))
+    (d/(broker.prefix+".slot-0.inflight")).write_text("unresolved")
+    assert not broker.ready(t)
+    with pytest.raises(AdmissionUnavailable):broker(t,b)
+
+def test_legacy_drain_blocks_dispatch_and_survives_reopen(setup):
+    from assistx.heavy_agent_drain import Drain
+    l,d,t,b=setup
+    m=Drain(l,d,lambda *_:True).begin()
+    broker=FencedBroker(l,d,lambda _:True,lambda *_:pytest.fail("dispatch"))
+    assert not broker.ready(t)
+    with pytest.raises(AdmissionUnavailable,match="maintenance"):broker(t,b)
+    r=Drain(l,d,lambda *_:True).status(m["drain_id"])
+    assert r["status"]=="broker_drained" and not r["all_client_dispatch_drain_verified"]
+
+def test_active_legacy_call_finishes_after_drain_begins(setup):
+    from assistx.heavy_agent_drain import Drain
+    l,d,t,b=setup
+    entered,finish=Event(),Event()
+    def upstream(*_):
+        entered.set()
+        assert finish.wait(5)
+        return result(t)
+    broker=FencedBroker(l,d,lambda _:True,upstream)
+    drain=Drain(l,d,lambda *_:True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f=pool.submit(broker,t,b)
+        try:
+            assert entered.wait(5)
+            m=drain.begin()
+            assert drain.status(m["drain_id"])["status"]=="draining_or_unresolved"
+            assert not broker.ready(t)
+        finally:finish.set()
+        assert f.result(timeout=5).finish_reason=="stop"
+    assert drain.status(m["drain_id"])["status"]=="broker_drained"
+
+def test_pre_dispatch_release_failure_keeps_legacy_marker(setup,monkeypatch):
+    l,d,t,b=setup
+    def fail(*_):raise RuntimeError("release unavailable")
+    monkeypatch.setattr(l,"validate_effect",fail)
+    monkeypatch.setattr(l,"release",fail)
+    broker=FencedBroker(l,d,lambda _:True,lambda *_:pytest.fail("dispatch"))
+    with pytest.raises(RuntimeError):broker(t,b)
+    assert marker(d) and not broker.ready(t)
+
+
+def test_expired_slot_lease_is_not_reclaimed_by_legacy_broker(setup):
+    l,d,t,b=setup
+    now=int(time.time()*1000)
+    l.acquire("expired-task","expired-claim",duration_ms=1,now_ms=now)
+    time.sleep(.01)
+    broker=FencedBroker(l,d,lambda _:True,lambda *_:pytest.fail("expired slot must not dispatch"))
+    assert not broker.ready(t)
+    with pytest.raises(AdmissionUnavailable):broker(t,b)
+    assert not marker(d)
+    with sqlite3.connect(l.path) as conn:
+        row=conn.execute("SELECT token_sha256,task_id FROM resource_slot WHERE slot=0").fetchone()
+    assert row[0] is not None and row[1]=="expired-task"

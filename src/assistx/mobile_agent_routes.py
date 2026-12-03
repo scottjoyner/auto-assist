@@ -20,6 +20,7 @@ import httpx
 
 from .mobile_standard_agent import StandardAgentRequest, StandardAgentResponse
 from .lfm3_admitted_runner import AdmissionUnavailable
+from .lfm3_exact_tools import ExactTools
 from .heavy_task_queue import QueueConflict, QueueUnavailable
 
 
@@ -668,11 +669,14 @@ def register_mobile_agent_routes(
     router: APIRouter, auth_dependency: Callable[..., str], *,
     standard_runner: Callable[[str], dict] | None = None,
     standard_ready: Callable[[], bool] | None = None,
+    standard_exact_tools: ExactTools | None = None,
     heavy_queue=None, heavy_ready: Callable[[], bool] | None = None,
 ) -> None:
     # Process-local single-flight gate. Held by the worker thread until it
     # actually finishes, even if the HTTP client disconnects.
     standard_lock = threading.Lock()
+    if standard_exact_tools is not None and not isinstance(standard_exact_tools, ExactTools):
+        raise ValueError("invalid exact tools registration")
     def mobile_auth(
         request: Request,
         credentials: HTTPBasicCredentials | None = Depends(_mobile_security),
@@ -697,8 +701,11 @@ def register_mobile_agent_routes(
         if identity is None or identity[0].lower() not in allowed:
             raise HTTPException(status_code=403, detail={"error": "standard_agent_not_authorized"})
 
+    def canary_enabled() -> bool:
+        return os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() == "1"
+
     def standard_enabled() -> bool:
-        if standard_runner is None or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
+        if standard_runner is None or not canary_enabled():
             return False
         try:
             return standard_ready is None or standard_ready() is True
@@ -708,20 +715,40 @@ def register_mobile_agent_routes(
     @router.get("/api/v1/agent/standard/capabilities", tags=["kipnerter-mobile"])
     def standard_agent_capabilities(request: Request, user: str = Depends(mobile_auth)):
         standard_identity(request)
-        return JSONResponse(content={"schema_version": "agent-response.v1",
-                            "available": standard_enabled(), "streaming": False,
-                            "read_only": True, "conversation_history": False},
-                            headers={"Cache-Control": "no-store"})
+        capabilities={"schema_version":"agent-response.v1",
+                      "available":standard_enabled(),"streaming":False,
+                      "read_only":True,"conversation_history":False}
+        if standard_exact_tools is not None:
+            capabilities["exact_arithmetic_available"]=canary_enabled()
+        return JSONResponse(content=capabilities,headers={"Cache-Control":"no-store"})
 
     @router.post("/api/v1/agent/standard/responses", tags=["kipnerter-mobile"])
     async def standard_agent_response(
         body: StandardAgentRequest, request: Request, user: str = Depends(mobile_auth),
     ):
         standard_identity(request)
-        if standard_runner is None or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
+        if (standard_runner is None and standard_exact_tools is None) or not canary_enabled():
             raise HTTPException(status_code=503, detail={"error": "standard_agent_disabled"})
 
         def execute():
+            # Exact arithmetic is bounded and independent of model single-flight
+            # contention. The same allowlist and feature flag apply.
+            standard_identity(request)
+            if not canary_enabled():
+                raise HTTPException(status_code=503, detail={"error":"standard_agent_disabled"})
+            if standard_exact_tools is not None:
+                try:
+                    exact=standard_exact_tools.direct_answer(body.query)
+                    if exact is not None:
+                        result=StandardAgentResponse.model_validate(exact)
+                        standard_identity(request)
+                        if not canary_enabled():
+                            raise HTTPException(status_code=503, detail={"error":"standard_agent_disabled"})
+                        return result
+                except HTTPException:
+                    raise
+                except Exception:
+                    raise HTTPException(status_code=502, detail={"error":"standard_agent_invalid_response"}) from None
             if not standard_lock.acquire(blocking=False):
                 raise HTTPException(status_code=429, detail={"error": "standard_agent_busy"})
             try:
@@ -746,40 +773,50 @@ def register_mobile_agent_routes(
     def heavy_owner(request: Request) -> str:
         standard_identity(request)
         if heavy_queue is None or os.getenv("KIPNERTER_HEAVY_AGENT_CANARY", "").strip() != "1":
-            raise HTTPException(503, detail={"error":"heavy_agent_disabled"})
+            raise HTTPException(503, detail={"error": "heavy_agent_disabled"})
         identity = _tailnet_identity(request)
         assert identity is not None
         return identity[0].lower()
 
     @router.post("/api/v1/agent/heavy/tasks", tags=["kipnerter-mobile"], status_code=202)
     def heavy_submit(body: HeavyTaskRequest, request: Request, user: str = Depends(mobile_auth)):
-        owner=heavy_owner(request)
+        owner = heavy_owner(request)
         try:
-            result=heavy_queue.submit(owner,body.idempotency_key,body.query,ready=heavy_ready or (lambda:False))
+            result = heavy_queue.submit(owner, body.idempotency_key, body.query,
+                                        ready=heavy_ready or (lambda: False))
         except ValueError:
-            raise HTTPException(422,detail={"error":"invalid_heavy_request"}) from None
+            raise HTTPException(422, detail={"error": "invalid_heavy_request"}) from None
         except QueueConflict:
-            raise HTTPException(409,detail={"error":"heavy_request_conflict"}) from None
+            raise HTTPException(409, detail={"error": "heavy_request_conflict"}) from None
+        except QueueUnavailable:
+            raise HTTPException(503, detail={"error": "heavy_queue_unavailable"}) from None
         except Exception:
-            raise HTTPException(503,detail={"error":"heavy_queue_unavailable"}) from None
-        return JSONResponse(status_code=202,content=result,headers={"Cache-Control":"no-store"})
+            raise HTTPException(503, detail={"error": "heavy_queue_unavailable"}) from None
+        return JSONResponse(status_code=202, content=result, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/v1/agent/heavy/tasks/{task_id}", tags=["kipnerter-mobile"])
-    def heavy_status(task_id: str,request: Request,user: str = Depends(mobile_auth)):
-        owner=heavy_owner(request)
-        try: result=heavy_queue.get(owner,task_id)
-        except Exception: raise HTTPException(503,detail={"error":"heavy_queue_unavailable"}) from None
-        if result is None:raise HTTPException(404,detail={"error":"heavy_task_not_found"})
-        return JSONResponse(content=result,headers={"Cache-Control":"no-store"})
+    def heavy_status(task_id: str, request: Request, user: str = Depends(mobile_auth)):
+        owner = heavy_owner(request)
+        try:
+            result = heavy_queue.get(owner, task_id)
+        except Exception:
+            raise HTTPException(503, detail={"error": "heavy_queue_unavailable"}) from None
+        if result is None:
+            raise HTTPException(404, detail={"error": "heavy_task_not_found"})
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     @router.post("/api/v1/agent/heavy/tasks/{task_id}/cancel", tags=["kipnerter-mobile"])
-    def heavy_cancel(task_id: str,request: Request,user: str = Depends(mobile_auth)):
-        owner=heavy_owner(request)
-        try: result=heavy_queue.cancel(owner,task_id)
-        except Exception: raise HTTPException(503,detail={"error":"heavy_queue_unavailable"}) from None
-        if result is None:raise HTTPException(404,detail={"error":"heavy_task_not_found"})
-        if result["status"]!="cancelled":raise HTTPException(409,detail={"error":"heavy_task_not_queued"})
-        return JSONResponse(content=result,headers={"Cache-Control":"no-store"})
+    def heavy_cancel(task_id: str, request: Request, user: str = Depends(mobile_auth)):
+        owner = heavy_owner(request)
+        try:
+            result = heavy_queue.cancel(owner, task_id)
+        except Exception:
+            raise HTTPException(503, detail={"error": "heavy_queue_unavailable"}) from None
+        if result is None:
+            raise HTTPException(404, detail={"error": "heavy_task_not_found"})
+        if result["status"] != "cancelled":
+            raise HTTPException(409, detail={"error": "heavy_task_not_queued"})
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/v1/auth/whoami", tags=["kipnerter-mobile"])
     def tailnet_whoami(

@@ -39,7 +39,8 @@ FINAL = ("Speak naturally to the user, not about the query. For a greeting, gree
          "Return exactly JSON with a single answer string. Use Markdown math if useful.")
 
 def parse_json(raw: str, *, max_length: int = 16000) -> dict:
-    if not isinstance(raw, str) or len(raw) > max_length:
+    if (type(max_length) is not int or not 1 <= max_length <= 131072
+            or not isinstance(raw, str) or len(raw) > max_length):
         raise AgentError("invalid output length")
     def pairs(items):
         result = {}

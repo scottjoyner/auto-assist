@@ -3,7 +3,7 @@
 @@ -440,6 +440,12 @@
          {"id", oaicompat_cmpl_id}
      };
- 
+
 +    // Minimal terminal execution attestation for an exclusive owner broker.
 +    // Do not return prompts, generated token arrays, or raw reasoning here.
 +    res["fleet_slot_receipt"] = {

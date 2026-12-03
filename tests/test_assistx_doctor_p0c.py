@@ -147,3 +147,40 @@ def test_compose_project_filter_and_skip_semantics(doctor, tmp_path, monkeypatch
     monkeypatch.setattr(doctor, "SKIP_COMPOSE_CHECK", True)
     report = doctor.findings(**kwargs)
     assert not any(f["check"].startswith("compose:") for f in report)
+
+
+@pytest.mark.parametrize("manifest_state", ["malformed-json", "missing-file"])
+def test_configured_unreadable_compose_manifest_fails_closed(
+    doctor, tmp_path, manifest_state
+):
+    """A configured-but-unreadable manifest must be a FAIL, never silence.
+
+    Regression guard for the P0-C compose reproducibility check (PR #602):
+    that check exists to close the blind spot where compose evidence is
+    silently ignored. If an operator explicitly configures a provenance
+    manifest that is malformed or absent, the doctor must surface a
+    ``compose:manifest`` failure rather than an empty, healthy-looking
+    compose report.
+    """
+    manifest = tmp_path / "compose-manifest.json"
+    if manifest_state == "malformed-json":
+        manifest.write_text("{not valid json")
+    else:
+        assert not manifest.exists()
+
+    projects, error = doctor.load_compose_projects(manifest)
+    assert projects == {}
+    assert error, "unreadable manifest must yield a diagnostic, not silence"
+
+    report = doctor.findings(
+        compose_manifest=manifest,
+        http_probe=_stub_http,
+        docker_env={},
+        freshness_checks=[],
+        held=(set(), ""),
+    )
+    compose = [f for f in report if f["check"].startswith("compose:")]
+    assert len(compose) == 1
+    assert compose[0]["check"] == "compose:manifest"
+    assert compose[0]["status"] == "fail"
+    assert manifest.name in compose[0]["detail"]

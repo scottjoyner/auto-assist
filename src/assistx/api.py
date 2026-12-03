@@ -1316,9 +1316,15 @@ def _fetch_auto_router_fleet_report() -> dict[str, Any]:
             "task_profiles": [],
         }
 
-    report = summary.get("fleet_loadout_report") or {}
+    raw_report = summary.get("fleet_loadout_report") if isinstance(summary, dict) else None
+    report = raw_report if isinstance(raw_report, dict) else {}
+    summary = summary if isinstance(summary, dict) else {}
+    # Fail closed: a router report that carries its own verdict is only green
+    # when that verdict is affirmative. A truthy string/int/null verdict must
+    # not be reinterpreted as success by this endpoint.
+    report_ok = bool(report) and ("ok" not in report or report.get("ok") is True)
     return {
-        "ok": bool(report),
+        "ok": report_ok,
         "configured": True,
         "source_url": source_url,
         "captured_at": report.get("captured_at"),

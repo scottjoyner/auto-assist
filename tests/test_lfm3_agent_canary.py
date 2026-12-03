@@ -1,3 +1,5 @@
+import pytest
+from assistx.lfm3_agent_canary import AgentError, parse_json
 import unittest
 from assistx.lfm3_agent_canary import AgentError, Tool, ToolUnavailable, run_agent
 
@@ -66,3 +68,10 @@ class CanaryTests(unittest.TestCase):
             run_agent("Hi", scripted('{"action":"delegate","args":{"task":12}}'), {"delegate":Tool("delegate",lambda _: {})})
 
 if __name__ == "__main__": unittest.main()
+
+
+def test_parse_json_explicit_max_length_is_bounded():
+    assert parse_json('{"ok":true}', max_length=32) == {"ok": True}
+    with pytest.raises(AgentError): parse_json('{"ok":true}', max_length=4)
+    with pytest.raises(AgentError): parse_json('{"ok":true}', max_length=131073)
+    with pytest.raises(AgentError): parse_json('{"ok":true}', max_length=True)

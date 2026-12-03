@@ -12,8 +12,9 @@ from typing import Callable
 from .lfm3_agent_canary import Tool, ToolUnavailable, parse_json, final_answer
 from .lfm3_standard_agent import NEXT, Limits, run_standard_agent
 from .lfm3_agent_verification import integer_range_task, parse_integer_result, verify_integer_range
-from .lfm3_fleet_evidence import operational_requirements, render_fleet_report
+from .lfm3_route_guard import route_constraints, render_guarded
 from .lfm3_knowledge_evidence import knowledge_topic, render_knowledge
+from .lfm3_exact_tools import ExactTools
 
 
 class AdmissionUnavailable(RuntimeError):
@@ -95,7 +96,8 @@ class BrokerResult:
 class AdmittedRunner:
     def __init__(self, *, controller: RuntimePin, worker: RuntimePin,
                  projection: Callable, policy: Callable, broker: Callable,
-                 evidence_tools: dict[str, Tool], broker_ready: Callable | None = None, heavy_delegate: Callable | None = None):
+                 evidence_tools: dict[str, Tool], broker_ready: Callable | None = None,
+                 exact_tools: ExactTools | None = None, heavy_delegate: Callable | None = None):
         if (controller.node_id == worker.node_id or
                 controller.runtime_instance_id == worker.runtime_instance_id):
             raise ValueError("controller and worker must be separate nodes")
@@ -106,6 +108,9 @@ class AdmittedRunner:
         self.evidence_tools = dict(evidence_tools)
         self.broker_ready = broker_ready
         self.heavy_delegate = heavy_delegate
+        self.exact_tools = ExactTools() if exact_tools is None else exact_tools
+        if not isinstance(self.exact_tools,ExactTools):
+            raise ValueError("invalid trusted exact tool registry")
 
     def _target(self, pin):
         try:
@@ -120,10 +125,12 @@ class AdmittedRunner:
         except Exception:
             return False
 
-    def _complete(self, pin, system, query, schema):
-        # Recheck before EVERY call; the broker independently enforces current
-        # admission and the authoritative slot at acceptance and completion.
+    def _complete(self, pin, system, query, schema, *, expected_target=None):
+        # Recheck before EVERY call and bind the whole turn to its initial
+        # generation/model identity; a fresh but different generation is drift.
         target = self._target(pin)
+        if expected_target is not None and target != expected_target:
+            raise ToolUnavailable("identity_mismatch")
         result = self.broker(target, {
             "model": target.provider_model,
             "messages": [{"role":"system","content":system},{"role":"user","content":query}],
@@ -135,7 +142,7 @@ class AdmittedRunner:
                 not isinstance(result.slot_receipt,str) or not result.slot_receipt.strip()):
             raise ToolUnavailable("identity_mismatch")
         fresh = self._target(pin)
-        if fresh.pin != target.pin or fresh.generation != target.generation or fresh.provider_model != target.provider_model:
+        if fresh != target or (expected_target is not None and fresh != expected_target):
             raise ToolUnavailable("identity_mismatch")
         if result.finish_reason != "stop":
             raise ToolUnavailable("incomplete")
@@ -148,16 +155,39 @@ class AdmittedRunner:
     def _schema(key, prop):
         return {"type":"object","properties":{key:prop},"required":[key],"additionalProperties":False}
 
+    def run_exact_filter(self, principal, grant):
+        # Trusted server interface only; not a mobile or model tool action.
+        return self.exact_tools.filter(principal,grant)
+
+    def historical_exact_filter(self, principal, grant):
+        return self.exact_tools.historical_filter(principal,grant)
+
     def __call__(self, query):
-        # Reject requests before any inference if the configured pair is not admitted.
-        if not self.ready():
-            raise AdmissionUnavailable("runner not ready")
+        # Exact arithmetic does not require a model or fleet admission.
+        # Authentication still belongs to the caller/server.
+        exact=self.exact_tools.direct_answer(query)
+        if exact is not None:
+            return exact
+        # Pin both approved runtime generations for the complete turn. A later
+        # valid projection is not permission to silently continue on a new epoch.
+        controller_target = self._target(self.controller)
+        worker_target = self._target(self.worker)
+        if self.broker_ready is not None:
+            try:
+                if (self.broker_ready(controller_target) is not True
+                        or self.broker_ready(worker_target) is not True):
+                    raise AdmissionUnavailable("runner not ready")
+            except AdmissionUnavailable:
+                raise
+            except Exception as exc:
+                raise AdmissionUnavailable("runner not ready") from exc
         def model(system, payload):
             if system == NEXT:
                 schema = self._schema("action", {"type":"string","enum":list(parse_json(payload)["available"])})
             else:
                 schema = self._schema("answer", {"type":"string"})
-            return self._complete(self.controller,system,payload,schema)
+            return self._complete(self.controller,system,payload,schema,
+                                  expected_target=controller_target)
         def delegate(args):
             task = integer_range_task(args["task"])
             if task is not None:
@@ -165,26 +195,38 @@ class AdmittedRunner:
                 content = self._complete(self.worker,
                     "Return only integer_result. Inclusive sum = (last-first+1)*(first+last)/2.",
                     f"Sum every integer from {first} through {last}.",
-                    self._schema("integer_result", {"type":"integer"}))
+                    self._schema("integer_result", {"type":"integer"}),
+                    expected_target=worker_target)
                 return {"integer_result":parse_integer_result(content)}
             if self.heavy_delegate is not None:
                 target = self._target(self.worker)
+                if target != worker_target:
+                    raise ToolUnavailable("identity_mismatch")
                 evidence = self.heavy_delegate(target, args["task"])
-                if self._target(self.worker) != target or not isinstance(evidence, dict):
+                if (self._target(self.worker) != worker_target
+                        or self._target(self.controller) != controller_target
+                        or not isinstance(evidence, dict)):
                     raise ToolUnavailable("identity_mismatch")
                 return evidence
             content = self._complete(self.worker,"Answer directly as JSON with one answer string.",
-                args["task"],self._schema("answer",{"type":"string"}))
+                args["task"],self._schema("answer",{"type":"string"}),
+                expected_target=worker_target)
             return {"answer":final_answer(content)}
         tools = {**self.evidence_tools, "delegate":Tool("Delegate to the admitted worker",delegate)}
-        required = ("knowledge_search",) if knowledge_topic(query) is not None else operational_requirements(query)
-        from .heavy_delegation_adapter import render_delegated_result
+        required, excluded = route_constraints(query)
+        if knowledge_topic(query) is not None:
+            required = ("knowledge_search",)
+        delegated_renderer = None
+        if self.heavy_delegate is not None:
+            from .heavy_delegation_adapter import render_delegated_result
+            delegated_renderer = render_delegated_result
         result = run_standard_agent(query,model,tools,verifier=verify_integer_range,
                     limits=Limits(max_tools=min(4,max(3,len(required)))), required_actions=required,
-                    evidence_renderer=render_knowledge if knowledge_topic(query) is not None else render_fleet_report,
-                    delegated_renderer=render_delegated_result if self.heavy_delegate is not None else None)
+                    evidence_renderer=render_knowledge if knowledge_topic(query) is not None else render_guarded,
+                    delegated_renderer=delegated_renderer,
+                    deterministic_required=True, excluded_actions=excluded)
         # If either approved identity vanished during the turn, do not publish
         # an apparently completed response.
-        self._target(self.controller)
-        self._target(self.worker)
+        if self._target(self.controller) != controller_target or self._target(self.worker) != worker_target:
+            raise AdmissionUnavailable("runtime identity changed during request")
         return result

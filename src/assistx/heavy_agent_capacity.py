@@ -21,6 +21,7 @@ class Profile:
     full_gpu: bool
     context_verified: bool
     tool_contract_verified: bool
+    reasoning_mode: str = 'strict'
 
 def select_profiles(profiles, *, prompt_tokens, output_tokens, parallel_jobs,
                     vram_bytes, reserve_bytes, min_pass_rate=0.95):
@@ -37,6 +38,8 @@ def select_profiles(profiles, *, prompt_tokens, output_tokens, parallel_jobs,
         ints = (p.trained_context,p.measured_context_per_slot,p.measured_slots,
                 p.measured_peak_vram_bytes,p.task_passes,p.task_total)
         if any(type(v) is not int or v <= 0 for v in ints):
+            continue
+        if p.reasoning_mode not in {"strict","isolated"}:
             continue
         if not (p.full_gpu is True and p.context_verified is True and p.tool_contract_verified is True):
             continue

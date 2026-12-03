@@ -71,7 +71,7 @@ def test_broker_contract_and_delegation():
     StandardAgentResponse.model_validate(r)
     assert r["verification"]["status"]=="verified"
     assert "5,050" in r["answer"]
-    assert [t.pin for t,_ in calls]==[CONTROLLER,WORKER,CONTROLLER]
+    assert [t.pin for t,_ in calls]==[WORKER]
 
 def test_no_broker_when_unadmitted():
     doc=snapshot();doc["providers"]=[]
@@ -105,3 +105,55 @@ def test_generation_change_during_call():
     runner=make_runner(doc,broker)
     with pytest.raises(ToolUnavailable):
         runner._complete(CONTROLLER,"system","query",runner._schema("answer",{"type":"string"}))
+
+def test_plain_sum_bypasses_unavailable_inference_but_explicit_delegation_does_not():
+    doc=snapshot();doc["providers"]=[]
+    runner=make_runner(doc,lambda *_:pytest.fail("must not call"))
+    assert not runner.ready()
+    r=runner("Sum integers 1 to 100.")
+    StandardAgentResponse.model_validate(r)
+    assert r["metrics"]["model_calls"]==0 and "5,050" in r["answer"]
+    with pytest.raises(AdmissionUnavailable):
+        runner("Delegate this calculation to the other worker: sum integers 1 to 100.")
+
+def test_runner_typed_filter_is_separate_from_model_actions():
+    from assistx.lfm3_exact_tools import ExactTools,FilterGrant
+    from assistx.heavy_agent_exact_filter import ExactFilter
+    import hashlib
+    raw=b'[{"id":0,"batch":"T","units":42}]'
+    doc=snapshot();doc["providers"]=[]
+    grant=FilterGrant("p","r","source",ExactFilter(hashlib.sha256(raw).hexdigest(),1,"T"),1000,2000)
+    runner=AdmittedRunner(controller=CONTROLLER,worker=WORKER,projection=lambda:doc,
+        policy=policy,broker=lambda *_:pytest.fail("dispatch"),evidence_tools={},
+        exact_tools=ExactTools(authorize=lambda p,g:p=="p" and g==grant,
+            load_source=lambda source:raw,clock=lambda:1500))
+    assert runner.run_exact_filter("p",grant)["result"]["total_units"]==42
+    with pytest.raises(AdmissionUnavailable):runner("Filter arbitrary source")
+
+
+def test_heavy_delegate_uses_pinned_worker_and_preserves_artifact_reference():
+    doc=snapshot();calls=[];broker_calls=[]
+    def heavy(target,task):
+        calls.append((target,task))
+        return {"answer":"Reviewed the requested code path.","model":"ornith-35b",
+                "artifact_ref":"artifact-20261203-001","worker_receipt_count":4}
+    runner=AdmittedRunner(controller=CONTROLLER,worker=WORKER,projection=lambda:doc,
+        policy=policy,broker=lambda *a:broker_calls.append(a),evidence_tools={},heavy_delegate=heavy)
+    result=runner("Delegate a thorough investigation of the Python application and its race conditions.")
+    StandardAgentResponse.model_validate(result)
+    assert result["status"]=="completed"
+    assert "Reviewed the requested code path." in result["answer"]
+    assert calls and calls[0][0].pin==WORKER and "race conditions" in calls[0][1]
+    assert broker_calls==[]  # the admitted heavy adapter owns worker transport
+
+
+def test_heavy_delegate_identity_change_fails_closed():
+    doc=snapshot()
+    def heavy(target,task):
+        doc["generation"]+=1
+        return {"answer":"untrusted","model":"ornith-35b",
+                "artifact_ref":"artifact-1","worker_receipt_count":1}
+    runner=AdmittedRunner(controller=CONTROLLER,worker=WORKER,projection=lambda:doc,
+        policy=policy,broker=lambda *_:pytest.fail("direct broker"),evidence_tools={},heavy_delegate=heavy)
+    with pytest.raises(AdmissionUnavailable):
+        runner("Delegate a thorough investigation of the Python application and its race conditions.")

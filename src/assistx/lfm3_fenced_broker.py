@@ -3,14 +3,16 @@
 No network transport, grant creation, or deployment wiring. The injected
 upstream must be the exclusive owner-mediated inference path and attest
 terminal execution. A durable marker blocks reuse after an ambiguous outcome.
-This deliberately serializes each runtime, including multi-slot runtimes.
+This legacy broker serializes its runtime-wide calls and is mutually exclusive
+with the shared-lock multi-slot heavy broker.
 """
 from dataclasses import dataclass
-import hashlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import time
 from typing import Callable
 import uuid
@@ -18,6 +20,7 @@ import uuid
 from .fleet_resource_slot_ledger import FencedSlotLedger, SlotLeaseDenied
 from .lfm3_admitted_runner import AdmittedTarget, BrokerResult, AdmissionUnavailable
 from .lfm3_agent_canary import ToolUnavailable
+from .heavy_agent_drain import runtime_gate,check_drain,pending
 
 
 @dataclass(frozen=True)
@@ -37,7 +40,8 @@ class FencedBroker:
         self.directory = Path(marker_dir)
         self.authorize = authorize
         self.upstream = upstream
-        self.name = hashlib.sha256(ledger.runtime_id.encode()).hexdigest() + ".inflight"
+        self.prefix = hashlib.sha256(ledger.runtime_id.encode()).hexdigest()
+        self.name = self.prefix + ".inflight"
 
     def _directory_fd(self):
         if not self.directory.is_absolute():
@@ -53,13 +57,23 @@ class FencedBroker:
         return fd
 
     def _mode_lock(self, fd, *, shared):
-        lockfd = os.open(self.name + ".mode", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        """Cross-broker mode fence; heavy multi-slot calls share, legacy calls exclude."""
+        lockfd = os.open(self.name + ".mode", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                         0o600, dir_fd=fd)
         try:
-            fcntl.flock(lockfd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            info = os.fstat(lockfd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise AdmissionUnavailable("invalid runtime mode-lock custody")
+            operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(lockfd, operation | fcntl.LOCK_NB)
+            return lockfd
         except BlockingIOError as exc:
             os.close(lockfd)
             raise AdmissionUnavailable("incompatible runtime broker active") from exc
-        return lockfd
+        except Exception:
+            os.close(lockfd)
+            raise
 
     def _current(self, target):
         if (target.pin.runtime_instance_id != self.ledger.runtime_id
@@ -73,11 +87,9 @@ class FencedBroker:
             self._current(target)
             fd = self._directory_fd()
             try:
-                try:
-                    os.stat(self.name, dir_fd=fd, follow_symlinks=False)
-                    return False
-                except FileNotFoundError:
-                    return True
+                with runtime_gate(fd,self.prefix):
+                    check_drain(fd,self.prefix)
+                    return not pending(fd,self.prefix) and bool(self.ledger.free_slots())
             finally:
                 os.close(fd)
         except Exception:
@@ -98,29 +110,31 @@ class FencedBroker:
         dispatch_started = False
         terminal_released = False
         call_id = uuid.uuid4().hex
+        lease = None
         try:
             modefd = self._mode_lock(fd, shared=False)
-            if any(name.startswith(self.name + ".slot-") and name.endswith(".inflight") for name in os.listdir(fd)):
-                raise AdmissionUnavailable("heavy runtime unresolved")
-            try:
+            with runtime_gate(fd,self.prefix):
+                check_drain(fd,self.prefix)
+                if pending(fd,self.prefix):
+                    raise AdmissionUnavailable("runtime busy or unresolved inference")
                 mark = os.open(self.name, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,
                                0o600, dir_fd=fd)
-            except FileExistsError as exc:
-                raise AdmissionUnavailable("runtime busy or unresolved inference") from exc
-            created = True
-            with os.fdopen(mark,"w") as f:
-                # No prompt, response, credential or lease token on disk.
-                json.dump({"call_id":call_id,"generation":target.generation},f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.fsync(fd)
+                created = True
+                with os.fdopen(mark,"w") as f:
+                    json.dump({"call_id":call_id,"generation":target.generation},f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.fsync(fd)
             self._current(target)
-            lease = self.ledger.acquire("agent-"+call_id,"claim-"+call_id,duration_ms=25000)
+            try:
+                lease = self.ledger.acquire("agent-"+call_id,"claim-"+call_id,
+                    duration_ms=25000,allow_expired_reclaim=False)
+            except SlotLeaseDenied as exc:
+                raise AdmissionUnavailable("no safely reusable runtime slot") from exc
             self.ledger.validate_effect(lease)
             self._current(target)
             remaining = min(lease.expires_at_ms,target.expires_at_ms)-int(time.time()*1000)
             if remaining < 2000:
-                self.ledger.release(lease)
                 raise AdmissionUnavailable("insufficient lease lifetime")
             # Once the transport starts, failures are ambiguous unless the
             # exclusive upstream returns an attested terminal result.
@@ -138,9 +152,16 @@ class FencedBroker:
             return BrokerResult(target,result.content,result.finish_reason,receipt,result.reasoning_present)
         finally:
             try:
-                if created and (not dispatch_started or terminal_released):
-                    os.unlink(self.name,dir_fd=fd)
-                    os.fsync(fd)
+                with runtime_gate(fd,self.prefix):
+                    if lease is not None and not dispatch_started and not terminal_released:
+                        try:
+                            self.ledger.release(lease)
+                            terminal_released=True
+                        except Exception:
+                            pass
+                    if created and (lease is None or terminal_released):
+                        os.unlink(self.name,dir_fd=fd)
+                        os.fsync(fd)
             finally:
                 if modefd is not None:
                     os.close(modefd)

@@ -73,8 +73,10 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(r["metrics"]["tool_calls"],2)
         StandardAgentResponse.model_validate(r)
 
+
 def test_standalone_location_ingestion_question_requires_receipt():
     assert operational_requirements('Why are no location points populating the graph?') == ('sync_receipts',)
-    report,partial=render_fleet_report([{'action':'sync_receipts','status':'ok','data':receipt_summary({'schema_version':1,'stored_event_count':0,'projection_pending_count':0,'projection_enabled':True})}],('sync_receipts',))
-    assert 'Durably received: 0' in report and 'Physical iPhone delivery' in report and partial
+    payload={'schema_version':1,'stored_event_count':12,'projection_pending_count':3,'projection_enabled':True}
+    report,partial=render_fleet_report([{'action':'sync_receipts','status':'ok','data':receipt_summary(payload)}],('sync_receipts',))
+    assert 'Durably received: 12' in report and 'Physical iPhone delivery' in report and partial
     assert 'unknown' in render_fleet_report([],('sync_receipts',))[0]

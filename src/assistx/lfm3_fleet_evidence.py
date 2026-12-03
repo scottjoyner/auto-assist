@@ -87,7 +87,8 @@ def operational_requirements(query: str) -> tuple[str,...]:
     if not fleet_report_intent(query):
         if storage_intent(query):
             return ("storage_inventory",)
-        if re.search(r"\b(location|phonelog)\b", query.casefold()) and re.search(r"\b(sync|ingest\w*|deliver\w*|queue\w*|points?|graph|status|logging)\b", query.casefold()):
+        if (re.search(r"\b(location|phonelog)\b", query.casefold())
+                and re.search(r"\b(sync|ingest\w*|deliver\w*|queue\w*|points?|graph|status|logging)\b", query.casefold())):
             return ("sync_receipts",)
         return ()
     required=["fleet_status","runtime_health"]
@@ -106,7 +107,6 @@ def render_fleet_report(observations: list[dict], required: tuple[str,...]) -> t
     if required == ("storage_inventory",):
         return render_storage(observations, required)
     data={x["action"]:x.get("data",{}) for x in observations if x.get("status")=="ok"}
-    missing=False
     if required == ("sync_receipts",):
         receipt=data.get("sync_receipts")
         if receipt is None:
@@ -115,29 +115,33 @@ def render_fleet_report(observations: list[dict], required: tuple[str,...]) -> t
                 f"Durably received: {receipt['stored_event_count']:,}; pending graph projection: {receipt['projection_pending_count']:,}.\n\n"
                 f"Projection enabled: {'yes' if receipt['projection_enabled'] else 'no'}. "
                 "Physical iPhone delivery, local queue, and individual graph records are not verified by this aggregate."), True
-    lines=["## Fleet status"]
-    presence=data.get("fleet_status",{})
-    nodes=presence.get("nodes")
-    if not isinstance(nodes,list):
-        lines.append("Tailnet presence: unavailable.")
-        missing=True
-    else:
-        for state in ("online","offline","unknown"):
-            names=[x["name"] for x in nodes if x["presence"]==state]
-            if names:
-                lines.append(f"**{state.title()} ({len(names)}):** "+", ".join(names))
-        lines.append("Counts are tailnet records, not deduplicated physical devices. Tailnet presence does not establish service health.")
-    lines.append("## Inference endpoints")
-    endpoints=data.get("runtime_health",{}).get("endpoints")
-    if not isinstance(endpoints,list) or not endpoints:
-        lines.append("Endpoint health: unavailable.")
-        missing=True
-    else:
-        for row in endpoints:
-            lines.append(f"- {row['role']}: {row['health']} (configured model: {row['configured_model']})")
-            if row["health"]!="healthy":
-                missing=True
-        lines.append("HTTP health is not model admission or fleet-wide runtime coverage.")
+    missing=False
+    lines=[]
+    if "fleet_status" in required:
+        lines.append("## Fleet status")
+        presence=data.get("fleet_status",{})
+        nodes=presence.get("nodes")
+        if not isinstance(nodes,list):
+            lines.append("Tailnet presence: unavailable.")
+            missing=True
+        else:
+            for state in ("online","offline","unknown"):
+                names=[x["name"] for x in nodes if x["presence"]==state]
+                if names:
+                    lines.append(f"**{state.title()} ({len(names)}):** "+", ".join(names))
+            lines.append("Counts are tailnet records, not deduplicated physical devices. Tailnet presence does not establish service health.")
+    if "runtime_health" in required:
+        lines.append("## Inference endpoints")
+        endpoints=data.get("runtime_health",{}).get("endpoints")
+        if not isinstance(endpoints,list) or not endpoints:
+            lines.append("Endpoint health: unavailable.")
+            missing=True
+        else:
+            for row in endpoints:
+                lines.append(f"- {row['role']}: {row['health']} (configured model: {row['configured_model']})")
+                if row["health"]!="healthy":
+                    missing=True
+            lines.append("HTTP health is not model admission or fleet-wide runtime coverage.")
     if "sync_receipts" in required:
         lines.append("## Location delivery and sync")
         receipt=data.get("sync_receipts")

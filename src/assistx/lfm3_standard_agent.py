@@ -66,17 +66,21 @@ def run_standard_agent(query: str, model: Callable[[str, str], str],
                        verifier: Callable[[str, list[dict], str], Verification] | None = None,
                        required_actions: tuple[str, ...] = (),
                        evidence_renderer: Callable[[list[dict], tuple[str,...]], tuple[str,bool]] | None = None,
-                       delegated_renderer: Callable[[list[dict]], str | None] | None = None) -> dict:
+                       delegated_renderer: Callable[[list[dict]], str | None] | None = None,
+                       deterministic_required: bool = False,
+                       excluded_actions: tuple[str, ...] = ()) -> dict:
     if not isinstance(query, str) or not query.strip() or len(query) > 3000:
         raise AgentError("invalid query")
     allowed = {"fleet_status", "runtime_health", "delegate", "sync_receipts", "knowledge_search", "storage_inventory", "compute_inventory"}
     if not set(required_actions) <= allowed or len(set(required_actions)) != len(required_actions):
         raise AgentError("invalid required actions")
+    if not set(excluded_actions) <= allowed or set(required_actions)&set(excluded_actions):
+        raise AgentError("invalid action exclusions")
     if not set(tools) <= allowed:
         raise AgentError("unsupported canary tool")
     began = time.monotonic()
     remaining = {name: tool for name, tool in tools.items()
-                 if (not required_actions and name not in {"knowledge_search", "storage_inventory", "compute_inventory"}) or name in required_actions}
+                 if name not in excluded_actions and ((not required_actions and name not in {"knowledge_search", "storage_inventory", "compute_inventory"}) or name in required_actions)}
     observations = []
     receipts = []
     stop = None
@@ -92,20 +96,23 @@ def run_standard_agent(query: str, model: Callable[[str, str], str],
         return model(system, _json(payload))
     while len(receipts) < limits.max_tools and remaining:
         try:
-            catalog = {name: tool.description for name, tool in remaining.items()}
-            catalog["final"] = "Finish if all requested evidence collected or no tools needed"
-            route = parse_json(call_model(NEXT, {
-                "query": query, "available": catalog,
-                "observations": observations,
-            }))
-            action = route.get("action")
-            if set(route) != {"action"} or not isinstance(action, str) or action not in catalog:
-                raise AgentError("invalid action")
-            if action == "final":
-                outstanding = [name for name in required_actions if name in remaining]
-                if not outstanding:
-                    break
-                action = outstanding[0]  # server-owned required read-only check
+            if deterministic_required and required_actions:
+                action = next(name for name in required_actions if name in remaining)
+            else:
+                catalog = {name: tool.description for name, tool in remaining.items()}
+                catalog["final"] = "Finish if all requested evidence collected or no tools needed"
+                route = parse_json(call_model(NEXT, {
+                    "query": query, "available": catalog,
+                    "observations": observations,
+                }))
+                action = route.get("action")
+                if set(route) != {"action"} or not isinstance(action, str) or action not in catalog:
+                    raise AgentError("invalid action")
+                if action == "final":
+                    outstanding = [name for name in required_actions if name in remaining]
+                    if not outstanding:
+                        break
+                    action = outstanding[0]  # server-owned required read-only check
             if elapsed() >= limits.soft_seconds:
                 stop = "elapsed_budget"
                 break
@@ -135,16 +142,18 @@ def run_standard_agent(query: str, model: Callable[[str, str], str],
     # A limit that leaves tools available is an uncertainty, never a success claim.
     if stop is None and remaining and len(receipts) >= limits.max_tools:
         stop = "tool_budget"
+    if required_actions and not set(required_actions) <= {r["action"] for r in receipts if r["status"]=="ok"}:
+        stop = stop or "evidence_incomplete"
     rendered_delegation = False
     if delegated_renderer is not None and not required_actions:
         try:
             rendered = delegated_renderer(observations)
             if rendered is not None:
-                answer = final_answer(_json({"answer":rendered}))
+                answer = final_answer(_json({"answer": rendered}))
                 rendered_delegation = True
         except Exception:
             stop = stop or "final_unavailable"
-            rendered_delegation = True  # fail closed instead of allowing model to rewrite
+            rendered_delegation = True  # never let the controller rewrite a malformed heavy receipt
     if not rendered_delegation and (evidence_renderer is None or not required_actions):
         try:
             answer = final_answer(call_model(SYNTHESIZE, {"query": query,

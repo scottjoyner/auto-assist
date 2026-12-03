@@ -12,12 +12,12 @@ PATH = "/api/v1/agent/standard/responses"
 CAPS = "/api/v1/agent/standard/capabilities"
 
 
-def app(runner=None, ready=None):
+def app(runner=None, ready=None, exact=None):
     a = FastAPI()
     router = APIRouter()
     def auth(request, credentials):
         raise HTTPException(401)
-    register_mobile_agent_routes(router, auth, standard_runner=runner, standard_ready=ready)
+    register_mobile_agent_routes(router, auth, standard_runner=runner, standard_ready=ready, standard_exact_tools=exact)
     a.include_router(router)
     return a
 
@@ -110,18 +110,15 @@ def test_busy_does_not_dispatch_twice():
 
 
 def _canonical_schema(value):
-    """Pydantic versions emit singleton Literal as either enum or const.
-    Normalize only that equivalent JSON Schema keyword, leaving all constraints,
-    types, required fields, and other enums subject to strict equality.
-    """
-    if isinstance(value,list):
+    """Normalize only equivalent singleton Literal enum/const encodings."""
+    if isinstance(value, list):
         return [_canonical_schema(item) for item in value]
-    if not isinstance(value,dict):
+    if not isinstance(value, dict):
         return value
-    normalized={key:_canonical_schema(item) for key,item in value.items()}
-    values=normalized.get("enum")
-    if "const" not in normalized and isinstance(values,list) and len(values)==1:
-        normalized["const"]=normalized.pop("enum")[0]
+    normalized = {key: _canonical_schema(item) for key, item in value.items()}
+    values = normalized.get("enum")
+    if "const" not in normalized and isinstance(values, list) and len(values) == 1:
+        normalized["const"] = normalized.pop("enum")[0]
     return normalized
 
 
@@ -162,3 +159,42 @@ def test_admission_revocation_is_503_not_provider_error():
     assert r.status_code==503
     assert r.json()["detail"]["error"]=="standard_agent_admission_unavailable"
     assert "internal" not in r.text
+
+def test_opt_in_exact_arithmetic_works_when_models_unavailable():
+    from assistx.lfm3_exact_tools import ExactTools
+    c=TestClient(app(lambda _:pytest.fail("inference"),lambda:False,ExactTools()))
+    caps=c.get(CAPS,headers=HEADER).json()
+    assert caps["available"] is False and caps["exact_arithmetic_available"] is True
+    r=c.post(PATH,headers=HEADER,json={"query":"Sum integers 1 to 100."})
+    assert r.status_code==200 and "5,050" in r.json()["answer"]
+    assert r.json()["metrics"]["model_calls"]==0
+    assert c.post(PATH,headers=HEADER,json={"query":"Hello"}).status_code==503
+    assert c.post(PATH,headers=HEADER,json={"query":"Delegate this calculation to the other worker: sum integers 1 to 100."}).status_code==503
+
+def test_exact_only_registration_respects_canary_and_identity(monkeypatch):
+    from assistx.lfm3_exact_tools import ExactTools
+    c=TestClient(app(exact=ExactTools()))
+    body={"query":"Sum integers 1 to 100."}
+    assert c.post(PATH,headers=HEADER,json=body).status_code==200
+    assert c.post(PATH,json=body).status_code==401
+    assert c.post(PATH,headers={"Tailscale-User-Login":"other@example.test"},json=body).status_code==403
+    monkeypatch.delenv("KIPNERTER_STANDARD_AGENT_CANARY")
+    assert c.post(PATH,headers=HEADER,json=body).status_code==503
+    assert c.get(CAPS,headers=HEADER).json()["exact_arithmetic_available"] is False
+
+def test_exact_arithmetic_not_blocked_by_active_model_turn():
+    from assistx.lfm3_exact_tools import ExactTools
+    entered,release=threading.Event(),threading.Event()
+    def slow(q):
+        entered.set()
+        assert release.wait(5)
+        return reply(q)
+    c=TestClient(app(slow,exact=ExactTools()))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f=pool.submit(c.post,PATH,headers=HEADER,json={"query":"Hello"})
+        try:
+            assert entered.wait(5)
+            r=c.post(PATH,headers=HEADER,json={"query":"Sum integers 1 to 100."})
+            assert r.status_code==200 and r.json()["metrics"]["model_calls"]==0
+        finally:release.set()
+        assert f.result(timeout=5).status_code==200
