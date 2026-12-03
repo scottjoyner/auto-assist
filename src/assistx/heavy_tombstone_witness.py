@@ -546,6 +546,11 @@ def verify_local_checkpoint_is_latest(
         raise QueueUnavailable(
             "local checkpoint is stale relative to witness high-water"
         )
+    if (
+        local.payload["cold_manifest_generation"] is not None
+        and index_audit is None
+    ):
+        raise QueueUnavailable("local cold manifest audit required")
     if index_audit is not None:
         verify_index_audit_matches_receipt(index_audit, local)
     return local
