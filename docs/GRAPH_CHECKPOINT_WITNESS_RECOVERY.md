@@ -331,6 +331,19 @@ verification is ambiguous, it reports HOLD and explicitly instructs the
 operator to preserve the credential; it never attempts TPM clear/reset or an
 automatic rollback.
 
+The exact file-backed owner-auth transition was also exercised end-to-end on
+an isolated `swtpm` instance: the simulator's lockout authorization was set
+first, the owner authorization was changed from empty to a separate 32-byte
+file-backed value, the old empty authorization was rejected, and the new
+value successfully created an ECC primary. The direct simulator TCTI retained
+a transient handle across process exit, so the test enumerated and flushed
+that exact handle (not the saved context filename); a wrong new authorization
+was then rejected. Lockout remained set without dictionary lockout, and no NV
+or persistent objects were created. This simulator test validates the
+`tpm2-tools` authorization semantics; it does not replace the physical
+`/dev/tpmrm0` resource-manager cleanup check above. Results are preserved in
+the evidence JSON under `software_tpm_owner_auth_integration`.
+
 The two-stage operator invocation is deliberately not executed by this PR:
 
 ```sh

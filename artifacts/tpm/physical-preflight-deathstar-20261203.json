@@ -168,6 +168,23 @@
   ],
   "provisioning_status": "HOLD",
   "schema": "assistx.physical-tpm-preflight-evidence.v1",
+  "software_tpm_owner_auth_integration": {
+    "dictionary_attack_lockout": "NO",
+    "exact_transient_handle_flush": "PASS",
+    "lockout_auth_remained_set": "PASS",
+    "lockout_auth_set_before_owner_change_for_precondition": "PASS",
+    "new_owner_auth_ecc_primary_creation": "PASS",
+    "nv_indices_created": 0,
+    "old_empty_owner_auth_rejected_after_change": "PASS",
+    "owner_auth_change_from_empty_to_file_backed_32_byte_value": "PASS",
+    "persistent_objects_created": 0,
+    "platform": "isolated swtpm 2.0 simulator; private temporary state and TCP sockets",
+    "production_tpm_state_modified": false,
+    "scope_note": "Simulator validates tpm2-tools auth semantics only; physical /dev/tpmrm0 cleanup is separately qualified in owner_auth_verification_runtime_audit.",
+    "timestamp": "2026-12-03T18:02:00-05:00",
+    "tpm2_tools": "5.6 extracted test binaries; not installed system-wide",
+    "wrong_new_owner_auth_rejected": "PASS"
+  },
   "system_package_installed": false,
   "system_service_installed": false,
   "systemd_sandbox_validation": {
