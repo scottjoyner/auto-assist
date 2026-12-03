@@ -35,7 +35,7 @@ PR. No fleet TPM has been promoted to a production authority.
 
 ## Receipt format
 
-A witness-signed canonical JSON envelope contains:
+The receipt envelope remains v1; its checkpoint payload is versioned as v2. A witness-signed canonical JSON envelope contains:
 
 - receipt schema and externally pinned witness key ID;
 - exact checkpoint payload;
