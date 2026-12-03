@@ -49,11 +49,15 @@ class GraphArchiveReader:
             yield c;self._check();c.commit()
         except BaseException:c.rollback();raise
         finally:c.close()
-    def segments(self):
-        """Stream a pinned prefix, never a moving archive tail."""
+    def segments(self,*,after=0,previous=ZERO):
+        """Stream a pinned prefix or suffix from an independently trusted boundary."""
+        if type(after) is not int or not 0<=after<=self.cursor or not isinstance(previous,str) or not _HEX.fullmatch(previous) or (after==0)!=(previous==ZERO):raise ValueError('invalid archive boundary')
         with self._snapshot() as c:
-            cursor=0;previous=ZERO
-            for row in c.execute('SELECT * FROM archive_segment WHERE start_after<? ORDER BY start_after',(self.cursor,)):
+            if after:
+                anchor=c.execute('SELECT digest FROM archive_segment WHERE through=?',(after,)).fetchone()
+                if anchor is None or anchor['digest']!=previous:raise QueueUnavailable('archive suffix boundary mismatch')
+            cursor=after
+            for row in c.execute('SELECT * FROM archive_segment WHERE start_after>=? AND start_after<? ORDER BY start_after',(after,self.cursor)):
                 self._check();sealed=self._read(cursor)
                 if sealed is None:raise QueueUnavailable('archive segment missing')
                 envelope,digest=sealed;p=envelope['payload'];batches=p.get('batches');start=cursor

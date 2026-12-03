@@ -33,3 +33,26 @@ def test_history_authority_and_pinned_checkpoint(queue):
     with pytest.raises(QueueUnavailable):GraphHistoryIndex(h.path,reader=reader(a,s),authorize=lambda *_:True)
     h.authorize=lambda *_:False
     with pytest.raises(QueueUnavailable):h.task_page('a'*64)
+
+
+def test_incremental_extension_only_reads_new_suffix(queue,monkeypatch):
+    i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s);h=GraphHistoryIndex(queue.path.parent/'history.db',reader=r,authorize=lambda *_:True);h.build()
+    queue.submit('a','new','query');i.tick(queue);d.tick(lambda b,_:s.accept(b));a.tick();new=reader(a,s)
+    seen=[];original=new._read
+    def read(after):seen.append(after);return original(after)
+    monkeypatch.setattr(new,'_read',read)
+    result=h.extend(new);assert result['indexed_new_events']==1 and result['cursor']==4 and seen and set(seen)=={3}
+    assert h.catch_up()['indexed_new_events']==0 and h.build()['cursor']==4
+    with pytest.raises(ValueError):h.extend(r)
+
+
+def test_time_range_pagination_and_equal_time_cursor(queue):
+    _,_,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s);h=GraphHistoryIndex(queue.path.parent/'history.db',reader=r,authorize=lambda *_:True);h.build()
+    events=[];after=None
+    while True:
+        p=h.time_page(start=0,end=10**10,after=after,limit=1);events.extend(p['events']);after=p['next_after']
+        if not p['has_more']:break
+    assert len(events)==3 and len({e['seq'] for e in events})==3 and [(e['event']['observed_at'],e['seq']) for e in events]==sorted((e['event']['observed_at'],e['seq']) for e in events)
+    assert h.time_page(start=0,end=1)['events']==[]
+    with sqlite3.connect(h.path) as c:assert 'history_time_seq' in ' '.join(x[3] for x in c.execute('EXPLAIN QUERY PLAN SELECT * FROM history_event WHERE observed_at>=? AND observed_at<? AND (observed_at,seq)>(?,?) ORDER BY observed_at,seq LIMIT ?', (0,10,0,0,10)))
+    with pytest.raises(ValueError):h.time_page(start=float('nan'),end=1)
