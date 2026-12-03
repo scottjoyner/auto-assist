@@ -150,6 +150,7 @@ def _copy_atomic(
     expected_sha256: str,
     expected_bytes: int,
     mode: int | None = None,
+    sync_directory: bool = True,
 ) -> None:
     """Copy one object, atomically install it, then hash the installed bytes."""
     source_fd = _open_regular(source)
@@ -182,7 +183,8 @@ def _copy_atomic(
             raise QueueUnavailable("replica object destination already exists")
         os.replace(temporary_path, destination)
         temporary_path = None
-        _fsync_directory(destination.parent)
+        if sync_directory:
+            _fsync_directory(destination.parent)
         if _hash_path(destination, expected_bytes=expected_bytes) != expected_sha256:
             raise QueueUnavailable("replica read-back digest mismatch")
     except QueueUnavailable:
@@ -542,7 +544,10 @@ def replicate_cold_snapshot(
             _object_path(replica_dir, record["kind"], record["sha256"]),
             expected_sha256=record["sha256"],
             expected_bytes=record["bytes"],
+            sync_directory=False,
         )
+    # The receipt is not published until this single directory barrier succeeds.
+    _fsync_directory(objects_dir)
 
     current_manifest = snapshot.manifest
     payload = {
@@ -764,6 +769,7 @@ def restore_cold_replica(
                 expected_sha256=item["sha256"],
                 expected_bytes=item["bytes"],
                 mode=0o444,
+                sync_directory=False,
             )
         _write_atomic(
             stage / "CURRENT",
