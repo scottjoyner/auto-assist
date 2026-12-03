@@ -27,7 +27,6 @@ _PARTITIONS = 256
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _NAMESPACE = re.compile(r"[a-z][a-z0-9_]{0,27}\Z")
 _KEY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_PARTITION_KEYS = tuple(f"{partition:02x}" for partition in range(_PARTITIONS))
 _PAYLOAD_FIELDS = frozenset(
     {
         "schema",
@@ -103,7 +102,8 @@ def _content_root_sha256(
     root.update(namespace.encode("ascii"))
     root.update(bytes.fromhex(binding))
     root.update(_PARTITIONS.to_bytes(2, "big"))
-    for partition, key in enumerate(_PARTITION_KEYS):
+    for partition in range(_PARTITIONS):
+        key = f"{partition:02x}"
         root.update(bytes((partition,)))
         root.update(bytes.fromhex(partition_roots_sha256[key]))
     return root.hexdigest()
@@ -143,11 +143,11 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
     roots = payload["partition_roots_sha256"]
     if (
         not isinstance(counts, dict)
-        or set(counts) != set(_PARTITION_KEYS)
+        or set(counts) != {f"{partition:02x}" for partition in range(_PARTITIONS)}
         or any(type(value) is not int or value < 0 for value in counts.values())
         or sum(counts.values()) != payload["tombstone_count"]
         or not isinstance(roots, dict)
-        or set(roots) != set(_PARTITION_KEYS)
+        or set(roots) != {f"{partition:02x}" for partition in range(_PARTITIONS)}
         or any(not _is_digest(value) for value in roots.values())
     ):
         raise QueueUnavailable("tombstone checkpoint partition inventory invalid")
@@ -295,7 +295,8 @@ def _validate_successor(
     new_counts = candidate["partition_counts"]
     old_roots = previous["partition_roots_sha256"]
     new_roots = candidate["partition_roots_sha256"]
-    for key in _PARTITION_KEYS:
+    for partition in range(_PARTITIONS):
+        key = f"{partition:02x}"
         if new_counts[key] < old_counts[key]:
             raise QueueUnavailable("append-only tombstone partition count regressed")
         if new_counts[key] == old_counts[key] and new_roots[key] != old_roots[key]:
@@ -352,7 +353,7 @@ def build_successor_payload(
     roots = index_audit.get("partition_roots_sha256")
     if not isinstance(raw_counts, Mapping) or not isinstance(roots, Mapping):
         raise QueueUnavailable("partition audit inventory missing")
-    counts = {key: 0 for key in _PARTITION_KEYS}
+    counts = {f"{partition:02x}": 0 for partition in range(_PARTITIONS)}
     for partition, count in raw_counts.items():
         if type(partition) is not int or not 0 <= partition < _PARTITIONS:
             raise QueueUnavailable("partition audit contains invalid partition")
