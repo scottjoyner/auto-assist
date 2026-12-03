@@ -181,3 +181,151 @@ def test_encrypted_import_resumes_after_interrupted_segment_publication(queue,mo
         rep,destination,authorize_import=lambda *_:True,**args,
     )
     assert imported.cursor==r.cursor and imported.audit()['status']=='verified'
+
+
+def test_encrypted_replica_recovers_interrupted_temporary_write(queue,monkeypatch):
+    import assistx.heavy_graph_encrypted_replica as replica_module
+
+    _,r,rep,args=prepare(queue)
+    original_write=replica_module.os.write
+    state={'writes':0}
+
+    def interrupted_write(fd,data):
+        state['writes']+=1
+        if state['writes']==1:
+            return original_write(fd,data[:max(1,len(data)//3)])
+        if state['writes']==2:
+            raise OSError('simulated process interruption during pending write')
+        return original_write(fd,data)
+
+    monkeypatch.setattr(replica_module.os,'write',interrupted_write)
+    with pytest.raises(OSError,match='simulated process interruption'):
+        replicate_encrypted_archive(
+            r,rep,replica_id=args['replica_id'],
+            encryption_key=args['encryption_key'],authorize=args['authorize'],
+        )
+    final=rep/'segment-00000000000000000000.json'
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    assert pending.is_file() and not final.exists()
+
+    monkeypatch.setattr(replica_module.os,'write',original_write)
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==1
+    assert final.is_file() and not pending.exists()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+
+
+def test_encrypted_replica_recovers_after_atomic_link_before_cleanup(queue,monkeypatch):
+    import assistx.heavy_graph_encrypted_replica as replica_module
+
+    _,r,rep,args=prepare(queue)
+    original_link=replica_module.os.link
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    final=rep/'segment-00000000000000000000.json'
+
+    def interrupt_after_link(*link_args,**link_kwargs):
+        original_link(*link_args,**link_kwargs)
+        raise RuntimeError('simulated interruption after atomic link')
+
+    monkeypatch.setattr(replica_module.os,'link',interrupt_after_link)
+    with pytest.raises(RuntimeError,match='after atomic link'):
+        replicate_encrypted_archive(
+            r,rep,replica_id=args['replica_id'],
+            encryption_key=args['encryption_key'],authorize=args['authorize'],
+        )
+    assert final.is_file() and pending.is_file()
+    published=final.read_bytes()
+
+    monkeypatch.setattr(replica_module.os,'link',original_link)
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==0
+    assert final.read_bytes()==published
+    assert not pending.exists()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+
+
+def test_encrypted_replica_sigkill_after_pending_fsync_resumes(queue,tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from assistx.heavy_graph_archive import ZERO
+    from assistx.heavy_graph_delivery import _canonical, _mac
+    from assistx.heavy_graph_replica import _policy
+
+    _,r,rep,args=prepare(queue)
+    batches=next(r.segments(after=0,previous=ZERO))
+    payload=r._payload(0,ZERO,batches)
+    raw=_canonical({'payload':payload,'mac':_mac(r.key,'heavy-archive-segment.v1',payload)}).encode()
+    raw_path=tmp_path/'segment-payload.json'
+    raw_path.write_bytes(raw)
+    archive_binding=_policy(r.source_binding,r.source_key,r.key,r.cursor,r.head,args['replica_id'])
+    marker=tmp_path/'pending-fsynced.ready'
+    child=r"""
+import sys
+import time
+from pathlib import Path
+import assistx.heavy_graph_encrypted_replica as module
+
+replica=Path(sys.argv[1])
+raw=Path(sys.argv[2]).read_bytes()
+source_binding=sys.argv[3]
+archive_binding=sys.argv[4]
+replica_id=sys.argv[5]
+encryption_key=bytes.fromhex(sys.argv[6])
+marker=Path(sys.argv[7])
+
+def pause_before_atomic_link(*args,**kwargs):
+    marker.write_text('pending-fsynced',encoding='ascii')
+    while True:
+        time.sleep(1)
+
+module.os.link=pause_before_atomic_link
+with module._directory(replica) as fd:
+    module._publish_encrypted(
+        fd,'segment-00000000000000000000.json',raw,
+        source_binding=source_binding,archive_binding=archive_binding,
+        replica_id=replica_id,encryption_key=encryption_key,after=0,
+    )
+"""
+    process=subprocess.Popen(
+        [
+            sys.executable,'-c',child,str(rep),str(raw_path),
+            r.source_binding,archive_binding,args['replica_id'],
+            args['encryption_key'].hex(),str(marker),
+        ],
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+    )
+    deadline=time.monotonic()+30
+    while not marker.is_file():
+        if process.poll() is not None:
+            stdout,stderr=process.communicate()
+            raise AssertionError(f'child exited before pending fsync: {stdout} {stderr}')
+        if time.monotonic()>=deadline:
+            process.kill()
+            stdout,stderr=process.communicate()
+            raise AssertionError(f'timed out waiting for pending fsync: {stdout} {stderr}')
+        time.sleep(0.05)
+    os.kill(process.pid,signal.SIGKILL)
+    returncode=process.wait(timeout=10)
+    stdout,stderr=process.communicate()
+    assert returncode==-signal.SIGKILL,(stdout,stderr)
+
+    final=rep/'segment-00000000000000000000.json'
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    assert pending.is_file() and not final.exists()
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==1
+    assert final.is_file() and not pending.exists()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
