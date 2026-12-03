@@ -151,7 +151,77 @@
       "uuid": "7d918e0b-d116-4349-9961-2250df6657b5",
       "write_attempts": 0
     },
-    "timestamp": "2026-12-03T18:35:26-05:00"
+    "timestamp": "2026-12-03T18:50:41-05:00",
+    "x1_370_removable_media": {
+      "any_media_written": false,
+      "backup_media_selected": false,
+      "host": "x1-370",
+      "installer_usb": {
+        "capacity_bytes_approx": 62000000000,
+        "capacity_displayed": "57.8 GiB",
+        "decision": "preserve; do not repartition, reformat, or repurpose before Destroyer installation is complete",
+        "device": "/dev/sde",
+        "filesystem": "iso9660",
+        "filesystem_label": "PVE",
+        "filesystem_uuid": "2026-11-25-12-34-37-00",
+        "model": "USB DISK 3.0",
+        "mount_state": "not mounted",
+        "observed_role": "Proxmox installer media; likely reserved for the planned Destroyer installation",
+        "partition_summary": [
+          {
+            "device": "/dev/sde1",
+            "filesystem": null,
+            "size": "286 KiB"
+          },
+          {
+            "device": "/dev/sde2",
+            "filesystem": "vfat",
+            "size": "8 MiB",
+            "uuid": "57C2-7FFA"
+          },
+          {
+            "device": "/dev/sde3",
+            "filesystem": "hfsplus",
+            "label": "PVE",
+            "size": "1.7 GiB"
+          },
+          {
+            "device": "/dev/sde4",
+            "filesystem": null,
+            "size": "300 KiB"
+          }
+        ],
+        "removable": true,
+        "serial": "07215AB0E3154772",
+        "transport": "usb",
+        "write_attempts": 0
+      },
+      "other_usb_luns": [
+        {
+          "capacity": "0B",
+          "decision": "empty card-reader LUN",
+          "device": "/dev/sda",
+          "model": "MassStorageClass",
+          "serial": "000000002958"
+        },
+        {
+          "capacity": "0B",
+          "decision": "empty card-reader LUN",
+          "device": "/dev/sdb",
+          "model": "MassStorageClass",
+          "serial": "000000002958"
+        },
+        {
+          "capacity": "0B",
+          "decision": "empty card-reader LUN",
+          "device": "/dev/sdc",
+          "model": "MassStorageClass",
+          "serial": "000000002958"
+        }
+      ],
+      "result": "No unallocated dedicated removable backup medium currently available on X1-370; reserve installer USB for Destroyer workflow",
+      "timestamp": "2026-12-03T18:50:41-05:00"
+    }
   },
   "owner_auth_backup_gpg_smoke_test": {
     "ciphertext_bytes": 98,

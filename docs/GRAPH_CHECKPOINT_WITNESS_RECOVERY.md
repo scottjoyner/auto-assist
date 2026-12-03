@@ -334,8 +334,14 @@ Seagate is therefore **HOLD** pending an operator-approved filesystem repair
 and a clean second read-only consistency check. Other local candidates are
 also unsuitable: the 4.5 TB `Casa` USB volume is 99% full (58 GB free), the
 8 TB NTFS volume is 98% full (210 GB free), and the 8 TB ext4 recovery volume
-is 90% full (761 GB free) and actively mounted. No medium has been selected
-or written to. The Seagate remains unmounted.
+is 90% full (761 GB free) and actively mounted. A separate 57.8 GiB USB 3.0
+stick (`ID_SERIAL_SHORT=07215AB0E3154772`, label `PVE`, ISO9660) is attached
+to X1-370. It currently carries Proxmox installer media and is reserved for
+the planned Destroyer installation; do not repartition, reformat, or repurpose
+it until that installation is complete. Three other USB card-reader LUNs on
+X1-370 enumerate at 0 bytes and contain no inserted media. Therefore no
+separate dedicated backup medium is currently available. No medium has been
+selected or written to. The Seagate remains unmounted.
 
 The `set` subcommand requires both an exact owner-change confirmation and an
 explicit offline-backup confirmation. It refuses to run unless the hostname
