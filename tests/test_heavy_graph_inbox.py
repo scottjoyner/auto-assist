@@ -46,16 +46,22 @@ def test_revocation_rolls_back(queue):
 
 def test_legacy_retired_event_index_migrates_to_keyed_fixed_width(queue):
     dest=inbox(queue);event_id='a'*64
+    task_ref='d'*64
     with sqlite3.connect(dest.path) as c:
         c.execute('DROP TABLE inbox_retired_event')
         c.execute('CREATE TABLE inbox_retired_event (event_id TEXT PRIMARY KEY) WITHOUT ROWID')
         c.execute('INSERT INTO inbox_retired_event VALUES(?)',(event_id,))
+        c.execute('DROP TABLE inbox_task')
+        c.execute('CREATE TABLE inbox_task (task_ref TEXT PRIMARY KEY,status TEXT NOT NULL) WITHOUT ROWID')
+        c.execute('INSERT INTO inbox_task VALUES(?,?)',(task_ref,'completed'))
         c.execute('UPDATE inbox_checkpoint SET cursor=1,event_count=1 WHERE singleton=1')
         c.execute("UPDATE inbox_retention SET through=1,archive_binding=?,archive_head=? WHERE id=1",('b'*64,'c'*64))
     reopened=inbox(queue)
     with sqlite3.connect(reopened.path) as c:
         assert [r[1] for r in c.execute('PRAGMA table_info(inbox_retired_event)')]==['event_key']
         assert c.execute('SELECT event_key FROM inbox_retired_event').fetchone()[0]==reopened._retired_event_key(event_id)
+        assert [r[1] for r in c.execute('PRAGMA table_info(inbox_task)')]==['task_key','status']
+        assert c.execute('SELECT task_key,status FROM inbox_task').fetchone()==(reopened._task_key(task_ref),'completed')
 
 
 def test_legacy_retired_event_index_migration_fails_closed_on_invalid_identity(queue):
@@ -68,3 +74,18 @@ def test_legacy_retired_event_index_migration_fails_closed_on_invalid_identity(q
     with sqlite3.connect(dest.path) as c:
         assert [r[1] for r in c.execute('PRAGMA table_info(inbox_retired_event)')]==['event_id']
         assert c.execute('SELECT event_id FROM inbox_retired_event').fetchone()[0]=='not-a-hex-event-id'
+
+
+def test_legacy_task_index_migration_refuses_low_disk_headroom(queue,monkeypatch):
+    from types import SimpleNamespace
+
+    dest=inbox(queue)
+    with sqlite3.connect(dest.path) as c:
+        c.execute('DROP TABLE inbox_task')
+        c.execute('CREATE TABLE inbox_task (task_ref TEXT PRIMARY KEY,status TEXT NOT NULL) WITHOUT ROWID')
+        c.execute('INSERT INTO inbox_task VALUES(?,?)',('a'*64,'queued'))
+    monkeypatch.setattr('assistx.heavy_graph_inbox.os.statvfs',lambda _:SimpleNamespace(f_bavail=1,f_frsize=4096))
+    with pytest.raises(QueueUnavailable,match='migration disk headroom'):inbox(queue)
+    with sqlite3.connect(dest.path) as c:
+        assert [r[1] for r in c.execute('PRAGMA table_info(inbox_task)')]==['task_ref','status']
+        assert c.execute('SELECT task_ref,status FROM inbox_task').fetchone()==('a'*64,'queued')

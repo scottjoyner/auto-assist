@@ -80,7 +80,7 @@ def run(root,replica,*,cycles=10,tasks_per_cycle=300,guard=None):
             if (result['through'],result['digest'])!=(through,digest):raise RuntimeError('encrypted segment readback differs from sealed archive')
             return result['receipt']
         retained=reclaim_replica_backed_pair(delivery,sink,reader,replica=replica,replica_id=replica_id,receipt=None,authorize_replica=authorize_replica,authorize_retention=authorize_retention,max_segments=1,segment_receipt_provider=segment_receipt_provider,segment_receipt_validator=validate_encrypted_replica_segment_receipt,segment_receipt_context={'encryption_key':encryption_key})
-        cycle_total=time.monotonic()-t;copy_seconds=copy_elapsed[0];retention_seconds=max(0.0,cycle_total-copy_seconds);copy_total+=copy_seconds;retention_total+=retention_seconds;retention_total+=retention_seconds
+        cycle_total=time.monotonic()-t;copy_seconds=copy_elapsed[0];retention_seconds=max(0.0,cycle_total-copy_seconds);copy_total+=copy_seconds;retention_total+=retention_seconds
         if retained['status']!='complete' or retained['through']!=cursor:raise RuntimeError('paired retention failed to converge')
         health=sink.health()
         if health.get('hot_events')!=0 or health['events']!=cursor:raise RuntimeError('hot staging prefix not reclaimed')
@@ -102,6 +102,9 @@ def run(root,replica,*,cycles=10,tasks_per_cycle=300,guard=None):
             page_size=c.execute('PRAGMA page_size').fetchone()[0];pages=c.execute('PRAGMA page_count').fetchone()[0];free=c.execute('PRAGMA freelist_count').fetchone()[0]
             return {'rows':rows,'key_payload_bytes':key_bytes,'page_bytes':page_size*pages,'free_page_bytes':page_size*free}
     replay_indexes={'inbox_retired_event':db_stats(inbox.path,'inbox_retired_event'),'staging_retired_node':db_stats(sink.path,'staging_retired_node'),'staging_retired_batch':db_stats(sink.path,'staging_retired_batch')}
+    def key_bytes(path,table,expression):
+        with sqlite3.connect(path) as c:return {'rows':c.execute(f'SELECT count(*) FROM {table}').fetchone()[0],'key_payload_bytes':c.execute(f'SELECT coalesce(sum({expression}),0) FROM {table}').fetchone()[0]}
+    graph_indexes={'inbox_task':key_bytes(inbox.path,'inbox_task','length(task_key)'),'staging_node':key_bytes(sink.path,'staging_node','length(id)'),'staging_edge':key_bytes(sink.path,'staging_edge','length(src)+length(dst)')}
     source_bytes={'inbox_db':inbox.path.stat().st_size,'staging_db':sink.path.stat().st_size,'archive_catalog':(archive_root/'catalog.db').stat().st_size,'archive_segments':sum(p.stat().st_size for p in archive_root.glob('segment-*.json'))}
     # Simulate loss of the source archive and staging databases before recovery.
     archive_root.rename(root/'archive.offline');sink.path.rename(root/'staging.offline.db');inbox.path.rename(root/'inbox.offline.db')
@@ -110,7 +113,7 @@ def run(root,replica,*,cycles=10,tasks_per_cycle=300,guard=None):
     tasks=cycles*tasks_per_cycle;expected={'task':tasks,'transition':tasks*3,'artifact':tasks,'edges':tasks*4,'batches':cycles*((tasks_per_cycle+29)//30)}
     if restored['counts']!=expected or restored['cursor']!=cursor:raise RuntimeError('source-independent restored graph mismatch')
     replica_bytes=sum(p.stat().st_size for p in replica.iterdir())
-    report={'schema':'heavy-encrypted-retention-scale-benchmark.v1','synthetic_only':True,'production_graph':False,'production_retention_authorized':False,'cycles':cycles,'tasks':tasks,'transitions':cursor,'archive_segments':archive_audit['segments'],'elapsed_seconds':elapsed,'end_to_end_transitions_per_second':cursor/elapsed,'encrypted_replication_seconds_total':copy_total,'paired_retention_seconds_total':retention_total,'restore_seconds':restore_seconds,'archive_bytes':source_bytes['archive_segments'],'encrypted_replica_bytes':replica_bytes,'encrypted_receipt':last_receipt['payload'],'source_database_bytes':source_bytes,'replay_indexes':replay_indexes,'restored_counts':restored['counts'],'source_unavailable_during_restore':True,'encryption_key_on_nas':False,'archive_key_on_nas':False,'transport_key_on_nas':False,'peak_rss_kib_linux':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'cycle_measurements':cycle_reports}
+    report={'schema':'heavy-encrypted-retention-scale-benchmark.v1','synthetic_only':True,'production_graph':False,'production_retention_authorized':False,'cycles':cycles,'tasks':tasks,'transitions':cursor,'archive_segments':archive_audit['segments'],'elapsed_seconds':elapsed,'end_to_end_transitions_per_second':cursor/elapsed,'encrypted_replication_seconds_total':copy_total,'paired_retention_seconds_total':retention_total,'restore_seconds':restore_seconds,'archive_bytes':source_bytes['archive_segments'],'encrypted_replica_bytes':replica_bytes,'encrypted_receipt':last_receipt['payload'],'source_database_bytes':source_bytes,'replay_indexes':replay_indexes,'graph_indexes':graph_indexes,'restored_counts':restored['counts'],'source_unavailable_during_restore':True,'encryption_key_on_nas':False,'archive_key_on_nas':False,'transport_key_on_nas':False,'peak_rss_kib_linux':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'cycle_measurements':cycle_reports}
     with open(root/'report.json','xb') as f:f.write(json.dumps(report,indent=2,allow_nan=False).encode()+b'\n');f.flush();os.fsync(f.fileno())
     return report
 

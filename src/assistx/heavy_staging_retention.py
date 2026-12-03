@@ -45,13 +45,13 @@ def reclaim_archived_staging_segment(sink,reader,*,authorize,verify_before_commi
             if stored is None or tuple(stored)!=(raw,p['through']):raise QueueUnavailable('staging archived batch mismatch')
             for e in p['events']:
                 task='task:'+e['task_ref'];event='transition:'+e['event_id'];events+=1
-                row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(event,)).fetchone()
-                if row is None or tuple(row)!=('transition',_canonical(e)) or c.execute("DELETE FROM staging_edge WHERE src=? AND dst=? AND relation='HAS_TRANSITION'",(task,event)).rowcount!=1:raise QueueUnavailable('staging archived transition mismatch')
+                event_key=sink._node_key(event);task_key=sink._node_key(task);row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(event_key,)).fetchone()
+                if row is None or tuple(row)!=('transition',_canonical(e)) or c.execute("DELETE FROM staging_edge WHERE src=? AND dst=? AND relation='HAS_TRANSITION'",(task_key,event_key)).rowcount!=1:raise QueueUnavailable('staging archived transition mismatch')
                 if 'artifact_ref' in e:
-                    artifact='artifact:'+e['artifact_ref'];row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(artifact,)).fetchone()
-                    if row is None or tuple(row)!=('artifact',_canonical({'worker_receipt_count':e['worker_receipt_count']})) or c.execute("DELETE FROM staging_edge WHERE src=? AND dst=? AND relation='HAS_ARTIFACT'",(event,artifact)).rowcount!=1:raise QueueUnavailable('staging archived artifact mismatch')
-                    c.execute('INSERT INTO staging_retired_node VALUES(?)',(sink._retired_node_key(artifact),));c.execute('DELETE FROM staging_node WHERE id=?',(artifact,));artifacts+=1
-                c.execute('INSERT INTO staging_retired_node VALUES(?)',(sink._retired_node_key(event),));c.execute('DELETE FROM staging_node WHERE id=?',(event,))
+                    artifact='artifact:'+e['artifact_ref'];artifact_key=sink._node_key(artifact);row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(artifact_key,)).fetchone()
+                    if row is None or tuple(row)!=('artifact',_canonical({'worker_receipt_count':e['worker_receipt_count']})) or c.execute("DELETE FROM staging_edge WHERE src=? AND dst=? AND relation='HAS_ARTIFACT'",(event_key,artifact_key)).rowcount!=1:raise QueueUnavailable('staging archived artifact mismatch')
+                    c.execute('INSERT INTO staging_retired_node VALUES(?)',(sink._retired_node_key(artifact),));c.execute('DELETE FROM staging_node WHERE id=?',(artifact_key,));artifacts+=1
+                c.execute('INSERT INTO staging_retired_node VALUES(?)',(sink._retired_node_key(event),));c.execute('DELETE FROM staging_node WHERE id=?',(event_key,))
             c.execute('INSERT INTO staging_retired_batch VALUES(?,?,?)',(bytes.fromhex(batch['mac']),p['through'],hashlib.sha256(raw.encode()).digest()));c.execute('DELETE FROM staging_batch WHERE mac=?',(batch['mac'],))
         for kind,n in [('transition',events),('artifact',artifacts),('edges',events+artifacts)]:
             if n:c.execute('UPDATE staging_counts SET n=n-? WHERE kind=?',(n,kind))
@@ -90,19 +90,19 @@ def audit_staging_retention(sink,reader,*,authorize):
                 for e in p['events']:
                     cursor+=1;event='transition:'+e['event_id'];event_key=sink._retired_node_key(event)
                     if cursor<=retired:
-                        if c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(event_key,)).fetchone() is None or c.execute('SELECT 1 FROM staging_node WHERE id=?',(event,)).fetchone():raise QueueUnavailable('staging retired transition identity mismatch')
+                        if c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(event_key,)).fetchone() is None or c.execute('SELECT 1 FROM staging_node WHERE id=?',(event_key,)).fetchone():raise QueueUnavailable('staging retired transition identity mismatch')
                         expected_nodes+=1
                     else:
-                        row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(event,)).fetchone()
+                        row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(event_key,)).fetchone()
                         if row is None or tuple(row)!=('transition',_canonical(e)) or c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(event_key,)).fetchone():raise QueueUnavailable('staging hot transition identity mismatch')
                     events+=1
                     if 'artifact_ref' in e:
                         artifact='artifact:'+e['artifact_ref'];artifact_key=sink._retired_node_key(artifact)
                         if cursor<=retired:
-                            if c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(artifact_key,)).fetchone() is None or c.execute('SELECT 1 FROM staging_node WHERE id=?',(artifact,)).fetchone():raise QueueUnavailable('staging retired artifact identity mismatch')
+                            if c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(artifact_key,)).fetchone() is None or c.execute('SELECT 1 FROM staging_node WHERE id=?',(artifact_key,)).fetchone():raise QueueUnavailable('staging retired artifact identity mismatch')
                             expected_nodes+=1;artifacts+=1
                         else:
-                            row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(artifact,)).fetchone()
+                            row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(artifact_key,)).fetchone()
                             if row is None or tuple(row)!=('artifact',_canonical({'worker_receipt_count':e['worker_receipt_count']})) or c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(artifact_key,)).fetchone():raise QueueUnavailable('staging hot artifact identity mismatch')
                 if cursor==retired:
                     if digest!=r['archive_head']:raise QueueUnavailable('staging retention boundary digest mismatch')

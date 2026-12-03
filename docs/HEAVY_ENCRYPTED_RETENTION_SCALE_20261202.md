@@ -110,30 +110,44 @@ complete replica or restore point.
 The next storage slice replaces plaintext 64-character retired identifiers
 with domain-separated HMAC-SHA256 BLOB keys (32 bytes):
 
-- inbox retired event IDs use a key derived from the inbox owner/source key;
-- staging retired transition and artifact node IDs use a key derived from the
-  graph transport key;
+- inbox retired event IDs and current task-state keys use separate keys derived
+  from the inbox owner/source binding;
+- staging task, transition and artifact node IDs, plus graph-edge endpoints,
+  use binding-scoped HMAC-SHA256 BLOB keys derived from the graph transport key;
+- staging retired transition and artifact node IDs reuse the same fixed-width
+  node key, so the live and retired indexes cannot disagree about identity;
 - retired staging batch MACs and payload digests are stored as 32-byte BLOBs
   rather than 64-character hexadecimal strings;
 - the existing archive remains the authoritative source for identity audits;
 - an explicit staging-retention audit now checks archived event, artifact,
   batch-receipt and tombstone identity, plus the hot suffix;
-- legacy TEXT tombstone tables are migrated transactionally and fail closed
-  on malformed identities, unexpected schemas or digest collisions.
+- legacy TEXT task, node, edge, tombstone and batch-index tables are migrated
+  transactionally, streaming rows rather than materializing the old index in
+  RAM; malformed identities, unexpected schemas and digest collisions fail
+  closed;
+- legacy migrations require a disk-headroom preflight of at least the larger
+  of 16 MiB or twice the current SQLite file size, and abort before copying if
+  that headroom is unavailable;
+- archive restore now rebuilds the BLOB-keyed staging graph and verifies its
+  relationships against the authenticated archive.
 
 This halves the raw identifier width before SQLite index overhead and avoids
-retaining readable event/node identifiers in the tombstone tables. The HMAC
-keys are derived with distinct domain labels and the database binding, and are
-never written to the DB. Their root keys must remain available across
-restart/restore; key rotation requires an explicit migration. Cryptographic collision resistance is relied
-upon, and any detected collision is rejected rather than silently accepted.
+retaining readable event/node identifiers in the tombstone tables. Transition
+payloads and archived evidence still contain the source identifiers needed for
+exact restoration; only primary/foreign-key index columns are pseudonymized.
+The HMAC keys are derived with distinct domain labels and the database
+binding, and are never written to the DB. Their root keys must remain available
+across restart/restore; key rotation requires an explicit migration.
+Cryptographic collision resistance is relied upon, and any detected collision
+is rejected rather than silently accepted.
 
-The existing 27,000-transition benchmark predates this change, so no storage
-reduction percentage is claimed yet. A small end-to-end benchmark fixture now
-records exact replay-index key payload bytes; the fixture asserts 32 bytes per
-retired ID and 64 bytes per retired batch receipt. The complete heavy-graph,
-archive, retention and replica regression selection passes (96 tests), along
-with Ruff import ordering, syntax/undefined-name checks, compileall and
-`git diff --check`. Hosted CI is the next gate. Task-state keys and live
-staging-node identifiers remain un-compacted and are the next storage target
-after this tombstone migration is qualified.
+The existing 27,000-transition benchmark predates these index changes, so no
+large-run storage reduction percentage is claimed yet. A small end-to-end
+benchmark fixture now records exact replay-index and graph-index key payload
+bytes; it asserts 32 bytes per event/task/node key and 64 bytes per edge or
+retired batch receipt. The complete heavy-graph, archive, retention and replica
+regression selection passes (98 tests), along with Ruff import ordering,
+syntax/undefined-name checks, compileall and `git diff --check`. Hosted CI is
+the next gate. The task-state rows themselves remain persistent and grow with
+the number of distinct tasks; a separate lifecycle/cold-tier policy is still
+required. This slice reduces key width but does not bound that row count.

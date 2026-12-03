@@ -21,6 +21,12 @@ def test_encrypted_retention_benchmark_small_end_to_end(tmp_path):
     assert report['replay_indexes']['staging_retired_node']['key_payload_bytes']==272*32
     assert report['replay_indexes']['staging_retired_batch']['rows']==4
     assert report['replay_indexes']['staging_retired_batch']['key_payload_bytes']==4*64
+    assert report['graph_indexes']['inbox_task']['rows']==68
+    assert report['graph_indexes']['inbox_task']['key_payload_bytes']==68*32
+    assert report['graph_indexes']['staging_node']['rows']==68
+    assert report['graph_indexes']['staging_node']['key_payload_bytes']==68*32
+    assert report['graph_indexes']['staging_edge']['rows']==0
+    assert report['graph_indexes']['staging_edge']['key_payload_bytes']==0
     assert (tmp_path/'local'/'report.json').exists()
 
 

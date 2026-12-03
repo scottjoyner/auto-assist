@@ -7,13 +7,14 @@ checked for exact equality, including when resuming a partially restored file.
 """
 import hmac
 import os
-from pathlib import Path
 import re
 import sqlite3
 import stat
 from contextlib import contextmanager
-from .heavy_graph_archive import GraphSegmentArchive,MAX_BATCHES,ZERO
-from .heavy_graph_delivery import _mac,_canonical,_open
+from pathlib import Path
+
+from .heavy_graph_archive import MAX_BATCHES, ZERO, GraphSegmentArchive
+from .heavy_graph_delivery import _canonical, _mac, _open
 from .heavy_graph_inbox import ExecutionProjectionInbox
 from .heavy_graph_staging_sink import ExecutionGraphStagingSink
 from .heavy_task_queue import QueueUnavailable
@@ -104,19 +105,19 @@ def restore_archive(reader,destination,*,authorize,max_events=131072):
     # verify final task state using the latest transition for each task.
     with sink._db() as c:
         c.execute('PRAGMA temp_store=FILE')
-        c.execute('CREATE TEMP TABLE restore_latest(task TEXT PRIMARY KEY,status TEXT NOT NULL) WITHOUT ROWID')
+        c.execute('CREATE TEMP TABLE restore_latest(task BLOB PRIMARY KEY,status TEXT NOT NULL) WITHOUT ROWID')
         artifacts=0
         for batches in reader.segments():
             for b in batches:
                 for e in b['payload']['events']:
-                    task='task:'+e['task_ref'];event='transition:'+e['event_id']
-                    c.execute('INSERT INTO restore_latest VALUES(?,?) ON CONFLICT(task) DO UPDATE SET status=excluded.status',(task,e['status']))
-                    row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(event,)).fetchone()
-                    if row is None or row['kind']!='transition' or row['payload']!=_canonical(e) or c.execute('SELECT 1 FROM staging_edge WHERE src=? AND dst=? AND relation=?',(task,event,'HAS_TRANSITION')).fetchone() is None:raise QueueUnavailable('restored transition mismatch')
+                    task='task:'+e['task_ref'];event='transition:'+e['event_id'];task_key=sink._node_key(task);event_key=sink._node_key(event)
+                    c.execute('INSERT INTO restore_latest VALUES(?,?) ON CONFLICT(task) DO UPDATE SET status=excluded.status',(task_key,e['status']))
+                    row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(event_key,)).fetchone()
+                    if row is None or row['kind']!='transition' or row['payload']!=_canonical(e) or c.execute('SELECT 1 FROM staging_edge WHERE src=? AND dst=? AND relation=?',(task_key,event_key,'HAS_TRANSITION')).fetchone() is None:raise QueueUnavailable('restored transition mismatch')
                     if 'artifact_ref' in e:
                         artifacts+=1
-                        artifact='artifact:'+e['artifact_ref'];row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(artifact,)).fetchone()
-                        if row is None or row['kind']!='artifact' or row['payload']!=_canonical({'worker_receipt_count':e['worker_receipt_count']}) or c.execute('SELECT 1 FROM staging_edge WHERE src=? AND dst=? AND relation=?',(event,artifact,'HAS_ARTIFACT')).fetchone() is None:raise QueueUnavailable('restored artifact mismatch')
+                        artifact='artifact:'+e['artifact_ref'];artifact_key=sink._node_key(artifact);row=c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(artifact_key,)).fetchone()
+                        if row is None or row['kind']!='artifact' or row['payload']!=_canonical({'worker_receipt_count':e['worker_receipt_count']}) or c.execute('SELECT 1 FROM staging_edge WHERE src=? AND dst=? AND relation=?',(event_key,artifact_key,'HAS_ARTIFACT')).fetchone() is None:raise QueueUnavailable('restored artifact mismatch')
         if artifacts!=health['nodes'].get('artifact',0) or health['edges']!=reader.cursor+artifacts:raise QueueUnavailable('restored artifact cardinality mismatch')
         # The disk-backed temporary index preserves latest task state without
         # keeping the entire task history in a Python set.

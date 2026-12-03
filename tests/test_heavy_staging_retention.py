@@ -103,3 +103,26 @@ def test_legacy_retired_node_index_migrates_to_keyed_fixed_width(queue):
         assert c.execute('SELECT node_key FROM staging_retired_node').fetchone()[0]==reopened._retired_node_key(node)
         assert {r[1]:r[2] for r in c.execute('PRAGMA table_info(staging_retired_batch)')}=={'mac':'BLOB','through':'INTEGER','digest':'BLOB'}
         assert c.execute('SELECT mac,through,digest FROM staging_retired_batch').fetchone()==(bytes.fromhex(mac),1,bytes.fromhex(digest))
+
+
+def test_legacy_staging_graph_node_and_edge_ids_migrate_transactionally(queue):
+    root=queue.path.parent
+    s=ExecutionGraphStagingSink(root/'legacy-staging-graph.db',binding='a'*64,key=b'k'*32,authorize=lambda *_:True)
+    task='task:'+'a'*64;event='transition:'+'b'*64
+    with sqlite3.connect(s.path) as c:
+        c.execute('DROP TABLE staging_edge');c.execute('DROP TABLE staging_node')
+        c.execute('CREATE TABLE staging_node (id TEXT PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL)')
+        c.execute('CREATE TABLE staging_edge (src TEXT NOT NULL,dst TEXT NOT NULL,relation TEXT NOT NULL,PRIMARY KEY(src,dst,relation),FOREIGN KEY(src) REFERENCES staging_node(id),FOREIGN KEY(dst) REFERENCES staging_node(id))')
+        c.execute('INSERT INTO staging_node VALUES(?,?,?)',(task,'task','{"status":"queued"}'))
+        c.execute('INSERT INTO staging_node VALUES(?,?,?)',(event,'transition','{}'))
+        c.execute('INSERT INTO staging_edge VALUES(?,?,?)',(task,event,'HAS_TRANSITION'))
+        c.execute('UPDATE staging_checkpoint SET cursor=1,event_count=1 WHERE singleton=1')
+        c.execute("UPDATE staging_counts SET n=1 WHERE kind='edges'");c.executemany('INSERT INTO staging_counts VALUES(?,?)',[('task',1),('transition',1)])
+    reopened=ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=lambda *_:True)
+    with sqlite3.connect(reopened.path) as c:
+        assert {r[1]:r[2] for r in c.execute('PRAGMA table_info(staging_node)')}=={'id':'BLOB','kind':'TEXT','payload':'TEXT'}
+        assert {r[1]:r[2] for r in c.execute('PRAGMA table_info(staging_edge)')}=={'src':'BLOB','dst':'BLOB','relation':'TEXT'}
+        assert c.execute('SELECT kind,payload FROM staging_node WHERE id=?',(reopened._node_key(task),)).fetchone()==('task','{"status":"queued"}')
+        assert c.execute('SELECT src,dst,relation FROM staging_edge').fetchone()==(reopened._node_key(task),reopened._node_key(event),'HAS_TRANSITION')
+        assert c.execute('PRAGMA foreign_key_check').fetchall()==[]
+    assert reopened.audit_counts()['status']=='verified'
