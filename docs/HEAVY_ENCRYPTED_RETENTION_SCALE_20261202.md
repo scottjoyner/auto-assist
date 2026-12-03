@@ -320,8 +320,10 @@ qualification remain mandatory before the million-transition run.
 All 265 tests across the 43 `test_heavy_*.py` files pass locally (1 skipped),
 including custody, process-death recovery, paired retention, encrypted import
 and restore. Python compilation, local secret detection and `git diff --check`
-pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not installed in the current X1-370
-Python environment, so Ruff and the complete hosted suite remain required CI gates.
+pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not
+installed in the current X1-370 environment; the corrected hosted revision has
+passed Ruff, formatting, mypy, secret detection, recovery canary and handoff.
+Hosted unit tests and runtime-image qualification are still running.
 
 The host's system Python currently reports `cryptography 41.0.7`; repository
 requirements specify `cryptography>=43.0.0,<46`. Local tests therefore verify
@@ -354,3 +356,39 @@ NAS has 25 TB free. The separate 4 TB SSD is 95% used but is not the target
 filesystem for this benchmark. The pressure guard returned PASS at one point
 in time; require a sustained I/O-headroom window before starting the new
 million-transition run.
+
+
+
+### Live CIFS interruption smoke — 2026-12-03
+
+The opt-in integration test was run separately with a fresh owner-only local
+root and a unique disposable directory on the live `/nas` CIFS mount. The
+pressure guard returned PASS. The test used a subprocess hard exit after the
+first durable cycle checkpoint, reopened custody in a fresh process, made the
+replica directory temporarily unavailable by renaming that test directory,
+verified resume failed closed without changing the custody manifest, restored
+the directory path, and resumed successfully. The shared `/nas` mount was
+never unmounted or disrupted.
+
+| Result | Verified |
+|---|---:|
+| Synthetic tasks | 68 |
+| Transitions | 204 |
+| Archive segments | 2 |
+| Restored graph edges | 272 |
+| Restored batches | 4 |
+| Encrypted NAS replica | 84,204 bytes |
+| Resume count | 1 |
+| Source databases offline during restore | Yes |
+| Key manifest on NAS | No |
+| Production retention | Disabled |
+
+The local report and custody manifest remain under
+`/home/scott/heavy-benchmark-cifs-test-root/`; the encrypted replica remains
+under `/nas/benchmarks/94a1013796b0dbb8/replica` for inspection. The NAS
+directory contains only the two encrypted segment files; the key manifest,
+source databases, imported archive and restored graph are local.
+
+This is a successful small-volume live-CIFS path-interruption smoke. It does
+not simulate a network disconnect, mount loss, power failure or million-event
+throughput.

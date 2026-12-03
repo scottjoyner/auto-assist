@@ -249,7 +249,6 @@ def _finish_finalization(custody, root, replica, *, check):
         custody.save()
         return existing
 
-    owner_key = custody.key("owner")
     transport_key = custody.key("transport")
     archive_key = custody.key("archive")
     encryption_key = custody.key("encryption")
