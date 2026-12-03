@@ -485,6 +485,7 @@ def test_mtls_https_witness_service_round_trip_and_client_acl(tmp_path):
     import ssl
     import threading
     from http.server import ThreadingHTTPServer
+    from pathlib import Path
 
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -492,7 +493,9 @@ def test_mtls_https_witness_service_round_trip_and_client_acl(tmp_path):
     from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
     from assistx.heavy_agent_graph_witness import HTTPSWitnessAuthority
-    from scripts.graph_checkpoint_witness_service import Handler
+
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+    from graph_checkpoint_witness_service import Handler
 
     p = tmp_path / "pki"
     p.mkdir(mode=0o700)

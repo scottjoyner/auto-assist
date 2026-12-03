@@ -1,6 +1,6 @@
 [Unit]
 Description=AssistX TPM-anchored graph checkpoint witness
-Documentation=file:/opt/assistx/docs/GRAPH_CHECKPOINT_WITNESS_DEPLOYMENT.md
+Documentation=file:/opt/assistx/docs/GRAPH_CHECKPOINT_WITNESS_RECOVERY.md
 Wants=network-online.target tailscaled.service
 After=network-online.target tailscaled.service
 RequiresMountsFor=/opt/assistx /var/lib/graph-witness

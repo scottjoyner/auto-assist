@@ -10,7 +10,11 @@ The per-fragment SQLite checkpoint remains the local write-ahead journal. Its
 identity binds the contract, grant, principal, complete fragment plan, model
 identifier digest, owner-attested model artifact fingerprint, tokenizer,
 external witness scope, and broker refusal verifier. The event history is
-append-only and SHA-256 hash chained.
+append-only and SHA-256 hash chained. Schema v4 is intentionally incompatible
+with earlier local checkpoint schemas: there is no automatic migration or
+reinitialization. A prior-schema database is preserved and held for explicit
+owner review; it must never be silently recreated if dispatch history is
+uncertain.
 
 When a `WitnessBinding` is configured, every checkpoint read obtains a fresh
 signed witness response. Every write is serialized under a private

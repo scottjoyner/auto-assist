@@ -24,6 +24,8 @@ def test_witness_systemd_unit_is_tpm_scoped_and_fail_closed():
     assert "--tpm-extend-index ${TPM_EXTEND_INDEX}" in text
     assert "--tpm-extend-device /dev/tpmrm0" in text
     assert "--tpm-index " not in text
+    assert "Documentation=file:/opt/assistx/docs/GRAPH_CHECKPOINT_WITNESS_RECOVERY.md" in text
+    assert (ROOT / "docs/GRAPH_CHECKPOINT_WITNESS_RECOVERY.md").is_file()
 
 
 def test_witness_environment_example_contains_no_secrets():
