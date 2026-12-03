@@ -94,6 +94,14 @@ def test_parse_capabilities_detects_seven_digit_reserved_range_collision():
     assert report["application_range_clear"] is False
 
 
+@pytest.mark.parametrize("malformed", ["0x100000\n", "0x010000000\n"])
+def test_parse_capabilities_holds_on_malformed_nv_handle_tokens(malformed):
+    with pytest.raises(preflight.PreflightError, match="malformed handle"):
+        preflight.parse_capabilities(
+            PROPERTIES, ALGORITHMS, COMMANDS, malformed, VARIABLE_PROPERTIES_SET
+        )
+
+
 def test_parse_capabilities_reports_only_reserved_range_collisions():
     report = preflight.parse_capabilities(
         PROPERTIES, ALGORITHMS, COMMANDS, NV_HANDLES, VARIABLE_PROPERTIES_SET

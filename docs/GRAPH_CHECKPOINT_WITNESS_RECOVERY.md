@@ -185,8 +185,9 @@ is preserved at
 A follow-up audit found that TPM NV handle strings may be seven or eight
 hexadecimal digits; the original parser only accepted exactly eight and had
 omitted the five existing handles from its inventory. The parser now accepts
-one through eight hex digits, rejects overlong tokens, and normalizes every
-handle to eight digits. The corrected physical preflight lists
+exactly seven or eight hex digits, rejects malformed shorter/overlong tokens
+rather than silently ignoring them, and normalizes every handle to eight
+digits. The corrected physical preflight lists
 `0x01410001`, `0x01410002`, `0x01410004`, `0x01820002`, and `0x01c00002`.
 All five are outside `0x01500000–0x015FFFFF`. I then queried only their
 public metadata with `TPM2_NV_ReadPublic`; no NV contents were read. Four
@@ -197,7 +198,8 @@ other functions; none is touched by the graph witness. The updated preflight
 was rerun as `graph-witness` directly and in a transient systemd sandbox; both
 reports match, both hardware checks return `PASS`, and provisioning remains
 `HOLD` solely because `ownerAuthSet=0`. Temporary files and the transient unit
-were removed. No NV state was modified.
+were removed. The final parser also rejects malformed short and overlong handle
+tokens rather than silently ignoring them. No NV state was modified.
 
 Verified physical results:
 

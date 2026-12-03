@@ -175,12 +175,12 @@
     "result": "success",
     "same_security_properties_as_committed_preflight_unit": true,
     "temporary_files_removed": true,
-    "timestamp": "2026-12-03T17:35:33-05:00",
-    "transient_unit": "assistx-tpm-preflight-handle-audit-20261203.service"
+    "timestamp": "2026-12-03T17:44:59-05:00",
+    "transient_unit": "assistx-tpm-preflight-strict-handle-audit-20261203.service"
   },
-  "timestamp": "2026-12-03T17:35:32-05:00",
+  "timestamp": "2026-12-03T17:44:59-05:00",
   "tooling": {
-    "preflight_script_sha256": "c93915d2c1627386762aa871ee0624e570bbb316d638796e3636249e444f2206",
+    "preflight_script_sha256": "beb34d1e8bb00d6a0cc0dbaf0c1d974eb075b074a4160dfe1900d2d63bcd76c4",
     "preflight_source_commit": "dd2c5a5db45dfa358952ef9c054564e2b597ed62",
     "preflight_source_parent_commit": "7765b95bb080775187485d223a86ea845e217372",
     "tpm2_binary_sha256": "ff6bf9bc417ed8ed75d7e5d0ec4993d0b4d769d74f0ae7a028d6f4d3499d3e6c",

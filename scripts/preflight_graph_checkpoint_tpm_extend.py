@@ -145,6 +145,13 @@ def parse_hierarchy_auth_state(properties_variable: str) -> dict:
     }
 
 
+def parse_nv_handles(text: str) -> list[int]:
+    tokens = re.findall(r"(?i)0x[0-9a-f]+", text)
+    if any(len(token) - 2 not in (7, 8) for token in tokens):
+        raise PreflightError("TPM NV handle output contains a malformed handle")
+    return sorted({int(token, 16) for token in tokens})
+
+
 def parse_capabilities(properties: str, algorithms: str, commands: str,
                        nv_handles: str, properties_variable: str | None = None) -> dict:
     family = _property_string(properties, "TPM2_PT_FAMILY_INDICATOR")
@@ -153,10 +160,7 @@ def parse_capabilities(properties: str, algorithms: str, commands: str,
     firmware_2 = _property_raw(properties, "TPM2_PT_FIRMWARE_VERSION_2")
     nv_index_max = _property_raw(properties, "TPM2_PT_NV_INDEX_MAX")
     nv_buffer_max = _property_raw(properties, "TPM2_PT_NV_BUFFER_MAX")
-    handles = sorted({
-        int(value, 16)
-        for value in re.findall(r"(?i)0x[0-9a-f]{1,8}(?![0-9a-f])", nv_handles)
-    })
+    handles = parse_nv_handles(nv_handles)
     app_handles = [
         f"0x{value:08x}" for value in handles
         if APP_RANGE_START <= value <= APP_RANGE_END
