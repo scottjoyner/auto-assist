@@ -13,7 +13,6 @@ the expected current manifest digest from that external authority.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import secrets
@@ -27,7 +26,6 @@ from typing import Any, Mapping
 from .heavy_cold_tombstone import (
     ColdTombstoneSnapshot,
     _KEY_BYTES,
-    _MANIFEST_SCHEMA,
     _NAMESPACE,
     _PARTITIONS,
     _canonical,
@@ -57,6 +55,7 @@ class VerifiedColdReplica:
 
 
 def _plain_directory(path: Path, *, create: bool = False) -> None:
+    created = False
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -64,13 +63,21 @@ def _plain_directory(path: Path, *, create: bool = False) -> None:
             raise QueueUnavailable("replica directory is missing")
         try:
             path.mkdir(mode=0o755)
+            created = True
+        except FileExistsError:
+            pass
         except OSError as exc:
             raise QueueUnavailable("replica directory cannot be created") from exc
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise QueueUnavailable("replica directory cannot be inspected") from exc
     except OSError as exc:
         raise QueueUnavailable("replica directory cannot be inspected") from exc
     if not stat.S_ISDIR(info.st_mode):
         raise QueueUnavailable("replica path is not a real directory")
+    if created:
+        _fsync_directory(path.parent)
 
 
 def _open_regular(path: Path, *, max_bytes: int | None = None) -> int:
@@ -572,14 +579,11 @@ def verify_cold_replica(
         (item["kind"], item["sha256"]): item for item in receipt["objects"]
     }
     for item in receipt["objects"]:
-        _hash_path(
+        actual_digest = _hash_path(
             _object_path(replica_dir, item["kind"], item["sha256"]),
             expected_bytes=item["bytes"],
         )
-        if _hash_path(
-            _object_path(replica_dir, item["kind"], item["sha256"]),
-            expected_bytes=item["bytes"],
-        ) != item["sha256"]:
+        if actual_digest != item["sha256"]:
             raise QueueUnavailable("replica object content address mismatch")
 
     manifest_records = {
@@ -703,7 +707,7 @@ def restore_cold_replica(
         expected_manifest_sha256=expected_manifest_sha256,
         expected_receipt_sha256=expected_receipt_sha256,
     )
-    raw, receipt = _load_receipt(root, replica_id)
+    _, receipt = _load_receipt(root, replica_id)
     parent = destination.parent
     _plain_directory(parent)
     if destination.exists() or destination.is_symlink():
@@ -711,6 +715,7 @@ def restore_cold_replica(
 
     stage = Path(tempfile.mkdtemp(prefix=".cold-restore-", dir=parent))
     published = False
+    completed = False
     try:
         segments_dir = stage / "segments"
         manifests_dir = stage / "manifests"
@@ -755,14 +760,14 @@ def restore_cold_replica(
         )
         if restored.manifest_digest_sha256 != verified.manifest_sha256:
             raise QueueUnavailable("restored snapshot differs from verified replica")
+        completed = True
         return restored
     except QueueUnavailable:
         raise
     except OSError as exc:
         raise QueueUnavailable("cold replica restore failed") from exc
     finally:
-        if published:
-            # The destination is ours only after the successful rename above.
-            pass
-        elif stage.exists():
+        if published and not completed:
+            shutil.rmtree(destination, ignore_errors=True)
+        elif not published and stage.exists():
             shutil.rmtree(stage, ignore_errors=True)
