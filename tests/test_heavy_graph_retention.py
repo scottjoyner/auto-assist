@@ -85,3 +85,28 @@ def test_late_retention_revocation_rolls_back(queue,monkeypatch):
     calls=[0];monkeypatch.setattr(r,'_read',read)
     with pytest.raises(QueueUnavailable):reclaim(d,r,lambda *_:allowed[0])
     with sqlite3.connect(i.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==3 and c.execute('SELECT count(*) FROM inbox_retired_event').fetchone()[0]==0
+
+
+def test_retention_audit_checks_exact_tombstones_and_hot_tail(queue):
+    from assistx.heavy_graph_retention import audit_inbox_retention
+    i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s);reclaim(d,r)
+    queue.submit('a','new','query');i.tick(queue)
+    report=audit_inbox_retention(d,r,authorize=lambda *_:True)
+    assert report['retired_payloads']==3 and report['hot_payloads']==1 and report['total_events']==4
+    assert report['filesystem_compacted'] is False
+    with sqlite3.connect(i.path) as c:
+        event_id=c.execute('SELECT event_id FROM inbox_retired_event LIMIT 1').fetchone()[0]
+        c.execute('UPDATE inbox_retired_event SET event_id=? WHERE event_id=?',('f'*64,event_id))
+    with pytest.raises(QueueUnavailable,match='identity'):audit_inbox_retention(d,r,authorize=lambda *_:True)
+    with sqlite3.connect(i.path) as c:
+        c.execute('UPDATE inbox_retired_event SET event_id=? WHERE event_id=?',(event_id,'f'*64))
+        c.execute('DELETE FROM inbox_event WHERE seq=4')
+    with pytest.raises(QueueUnavailable,match='sequence incomplete'):audit_inbox_retention(d,r,authorize=lambda *_:True)
+
+
+def test_retention_audit_detects_archived_hot_corruption(queue):
+    from assistx.heavy_graph_retention import audit_inbox_retention
+    i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s)
+    assert audit_inbox_retention(d,r,authorize=lambda *_:True)['hot_payloads']==3
+    with sqlite3.connect(i.path) as c:c.execute("UPDATE inbox_event SET payload='{}' WHERE seq=2")
+    with pytest.raises(QueueUnavailable,match='archived hot evidence'):audit_inbox_retention(d,r,authorize=lambda *_:True)

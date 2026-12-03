@@ -7,6 +7,10 @@ The compact tombstones and task index still grow; this is not full retention.
 """
 import hashlib
 import hmac
+import json
+import os
+import sqlite3
+import stat
 from .heavy_graph_archive import ZERO
 from .heavy_graph_delivery import GraphDelivery,_canonical,_mac
 from .heavy_graph_restore import GraphArchiveReader
@@ -51,3 +55,58 @@ def reclaim_archived_inbox_segment(delivery,reader,*,authorize):
         c.execute('UPDATE inbox_retention SET through=?,archive_binding=?,archive_head=? WHERE id=1',(through,reader.binding,digest))
         check()
         return {'status':'reclaimed','through':through,'removed_payloads':n,'archive_segment_sha256':digest,'production_graph':False}
+
+def audit_inbox_retention(delivery,reader,*,authorize):
+    """Audit retained payload continuity and exact archived replay tombstones.
+
+    A read-only snapshot avoids reserving the SQLite writer lock. This is an
+    explicit streaming audit, not an O(1) health probe or a deletion grant.
+    Free pages are reusable by SQLite; no VACUUM or filesystem shrink occurs.
+    """
+    if not isinstance(delivery,GraphDelivery) or not isinstance(reader,GraphArchiveReader) or reader.source_binding!=delivery.binding or not hmac.compare_digest(reader.source_key,delivery.key):raise ValueError('archive and delivery identity mismatch')
+    inbox=delivery.inbox
+    def check():
+        inbox._check();delivery._check();reader._check();inbox._parent()
+        p=inbox.path.lstat()
+        if not stat.S_ISREG(p.st_mode) or p.st_uid!=os.geteuid() or p.st_mode&0o077 or p.st_nlink!=1 or authorize(inbox.owner,str(inbox.path),reader.binding,reader.cursor,reader.head) is not True:raise QueueUnavailable('retention audit custody or authority')
+    check()
+    c=sqlite3.connect(inbox.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
+    try:
+        c.execute('PRAGMA query_only=ON');c.execute('BEGIN')
+        cp=inbox._checkpoint(c);r=inbox._retention(c);total=cp['event_count'];retired=r['through']
+        if type(total) is not int or not 0<=retired<=total or retired>reader.cursor or reader.cursor>total or r['archive_binding'] not in (None,reader.binding):raise QueueUnavailable('retention archive coverage mismatch')
+        delivery._state(c)
+        if c.execute('SELECT 1 FROM inbox_delivery WHERE cursor<? OR cursor>? LIMIT 1',(retired,total)).fetchone():raise QueueUnavailable('retention destination cursor mismatch')
+        if c.execute('SELECT count(*) FROM inbox_retired_event').fetchone()[0]!=retired:raise QueueUnavailable('retention tombstone count mismatch')
+        if c.execute('SELECT 1 FROM inbox_retired_event t JOIN inbox_event e ON e.event_id=t.event_id LIMIT 1').fetchone():raise QueueUnavailable('retention duplicate live event')
+        cursor=0;previous=ZERO;boundary=retired==0
+        for batches in reader.segments():
+            check()
+            payload=reader._payload(cursor,previous,batches)
+            digest=hashlib.sha256(_canonical({'payload':payload,'mac':_mac(reader.key,'heavy-archive-segment.v1',payload)}).encode()).hexdigest()
+            for batch in batches:
+                for event in batch['payload']['events']:
+                    cursor+=1
+                    if cursor<=retired:
+                        if c.execute('SELECT 1 FROM inbox_retired_event WHERE event_id=?',(event['event_id'],)).fetchone() is None:raise QueueUnavailable('retention tombstone identity mismatch')
+                    else:
+                        row=c.execute('SELECT event_id,task_ref,payload FROM inbox_event WHERE seq=?',(cursor,)).fetchone()
+                        if row is None or tuple(row)!=(event['event_id'],event['task_ref'],inbox._event(event)):raise QueueUnavailable('retention archived hot evidence mismatch')
+            if cursor==retired:
+                if digest!=r['archive_head']:raise QueueUnavailable('retention boundary digest mismatch')
+                boundary=True
+            previous=digest
+        if not boundary:raise QueueUnavailable('retention boundary missing')
+        seq=retired
+        for row in c.execute('SELECT seq,event_id,task_ref,payload FROM inbox_event ORDER BY seq'):
+            seq+=1
+            try:e=json.loads(row['payload'])
+            except (TypeError,ValueError,RecursionError) as exc:raise QueueUnavailable('invalid hot evidence') from exc
+            if row['seq']!=seq or inbox._event(e)!=row['payload'] or (e['event_id'],e['task_ref'])!=(row['event_id'],row['task_ref']):raise QueueUnavailable('retention hot sequence or payload mismatch')
+            if seq%100==0:check()
+        if seq!=total:raise QueueUnavailable('retention hot sequence incomplete')
+        page_bytes=c.execute('PRAGMA page_size').fetchone()[0];free_pages=c.execute('PRAGMA freelist_count').fetchone()[0]
+        check();c.commit()
+        return {'status':'verified','retired_payloads':retired,'hot_payloads':total-retired,'total_events':total,'hot_capacity_remaining':max(0,inbox.max_events-(total-retired)),'archive_cursor':reader.cursor,'sqlite_reusable_page_bytes':page_bytes*free_pages,'production_graph':False,'filesystem_compacted':False}
+    except BaseException:c.rollback();raise
+    finally:c.close()
