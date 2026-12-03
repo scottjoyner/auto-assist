@@ -150,6 +150,42 @@ def test_validate_owner_auth_file_checks_root_owned_file_metadata(tmp_path, monk
     assert ceremony.validate_owner_auth_file(auth_file) == auth_file
 
 
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (b"", []),
+        (b"- 0x80000000\n", ["0x80000000"]),
+        (b"- 0x80000000\n- 0x80000001\n", ["0x80000000", "0x80000001"]),
+    ],
+)
+def test_parse_transient_handles(raw, expected):
+    assert ceremony.parse_transient_handles(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"not a handle\n",
+        b"- 0x00000001\n",
+        b"- 0x800000000\n",
+        b"- 0x80000000\n- 0x80000000\n",
+        b"\xff",
+    ],
+)
+def test_parse_transient_handles_rejects_malformed_or_non_transient_output(raw):
+    with pytest.raises(ceremony.CeremonyHold):
+        ceremony.parse_transient_handles(raw)
+
+
+def test_set_owner_auth_refuses_direct_tpm_device_before_any_operation(monkeypatch):
+    monkeypatch.setattr(
+        ceremony, "validate_owner_auth_file",
+        lambda _: pytest.fail("direct TPM device must be rejected before file access"),
+    )
+    with pytest.raises(ceremony.CeremonyHold, match="requires /dev/tpmrm0"):
+        ceremony.set_owner_auth("/dev/tpm0", Path("/unused"))
+
+
 def test_set_owner_auth_refuses_if_owner_auth_is_already_set(tmp_path, monkeypatch):
     auth_file = tmp_path / "owner.auth"
     monkeypatch.setattr(ceremony, "validate_owner_auth_file", lambda path: path)
@@ -178,6 +214,22 @@ def test_set_owner_auth_fails_closed_on_unsafe_hardware_state(
     with pytest.raises(ceremony.CeremonyHold, match=reason):
         ceremony.set_owner_auth("/dev/tpmrm0", tmp_path / "owner.auth")
     assert writes == []
+
+
+def test_set_owner_auth_preserves_credential_if_change_command_is_ambiguous(
+    tmp_path, monkeypatch,
+):
+    auth_file = tmp_path / "owner.auth"
+    monkeypatch.setattr(ceremony, "validate_owner_auth_file", lambda path: path)
+    monkeypatch.setattr(ceremony, "read_physical_preflight", lambda _: report(owner=False))
+
+    def ambiguous_change(tool, *args, **kwargs):
+        assert tool == "tpm2_changeauth"
+        raise ceremony.CeremonyHold("synthetic transport loss after TPM dispatch")
+
+    monkeypatch.setattr(ceremony, "_run", ambiguous_change)
+    with pytest.raises(ceremony.CeremonyHold, match="may have succeeded.*preserve the credential"):
+        ceremony.set_owner_auth("/dev/tpmrm0", auth_file)
 
 
 def test_set_owner_auth_holds_if_post_change_hardware_verification_fails(
@@ -237,27 +289,82 @@ def test_set_owner_auth_uses_file_auth_and_verifies_with_transient_primary(
         if tool == "tpm2_createprimary":
             context = Path(args[args.index("-c") + 1])
             context.write_text("synthetic transient context")
+        elif tool == "tpm2_getcap":
+            assert args == ["handles-transient"]
+            return b""
         return b""
 
     monkeypatch.setattr(ceremony, "_run", fake_run)
     result = ceremony.set_owner_auth("/dev/tpmrm0", auth_file)
 
     assert [call[0] for call in calls] == [
-        "tpm2_changeauth", "tpm2_createprimary", "tpm2_flushcontext"
+        "tpm2_changeauth", "tpm2_getcap", "tpm2_createprimary", "tpm2_getcap"
     ]
     change_args = calls[0][1]
     assert change_args == [
         "-c", "owner", "-p", "file:/dev/null", "file:" + str(auth_file)
     ]
-    assert "tpm2_createprimary" == calls[1][0]
-    assert calls[1][1][calls[1][1].index("-P") + 1] == "file:" + str(auth_file)
+    assert "tpm2_createprimary" == calls[2][0]
+    assert calls[2][1][calls[2][1].index("-P") + 1] == "file:" + str(auth_file)
     assert result["status"] == "PASS"
     assert result["owner_auth_set"] is True
     assert result["owner_credential_verified"] is True
-    assert result["transient_primary_flushed"] is True
+    assert result["transient_primary_released_by_resource_manager"] is True
     assert result["lockout_auth_modified"] is False
     assert result["nv_index_modified"] is False
     assert result["secret_contents_recorded"] is False
+
+
+def test_verify_owner_auth_refuses_preexisting_transient_objects(tmp_path, monkeypatch):
+    auth_file = tmp_path / "owner.auth"
+    calls = []
+
+    def fake_run(tool, args, env, *, timeout=20):
+        calls.append((tool, list(args)))
+        return b"- 0x80000000\n"
+
+    monkeypatch.setattr(ceremony, "_run", fake_run)
+    with pytest.raises(ceremony.CeremonyHold, match="already has visible transient"):
+        ceremony.verify_owner_auth_works(auth_file, {})
+    assert calls == [("tpm2_getcap", ["handles-transient"])]
+
+
+def test_verify_owner_auth_holds_without_flushing_unexpected_transient(
+    tmp_path, monkeypatch,
+):
+    auth_file = tmp_path / "owner.auth"
+    reports = iter([b"", b"- 0x80000000\n"])
+
+    class TempDirectory:
+        def __init__(self, **kwargs):
+            self.path = tmp_path / "verify-leftover"
+            self.path.mkdir(exist_ok=True)
+
+        def __enter__(self):
+            return str(self.path)
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(ceremony.tempfile, "TemporaryDirectory", TempDirectory)
+    calls = []
+
+    def fake_run(tool, args, env, *, timeout=20):
+        calls.append((tool, list(args)))
+        if tool == "tpm2_createprimary":
+            Path(args[args.index("-c") + 1]).write_text("context")
+            return b""
+        if tool == "tpm2_getcap":
+            return next(reports)
+        raise AssertionError(f"unexpected TPM command: {tool}")
+
+    monkeypatch.setattr(ceremony, "_run", fake_run)
+    with pytest.raises(ceremony.CeremonyHold, match="did not release the transient primary"):
+        ceremony.verify_owner_auth_works(auth_file, {})
+    assert [tool for tool, _ in calls] == [
+        "tpm2_getcap", "tpm2_createprimary", "tpm2_getcap"
+    ]
+    assert not any(tool == "tpm2_flushcontext" for tool, _ in calls)
 
 
 def test_main_requires_explicit_change_and_backup_confirmations(monkeypatch, capsys):

@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import secrets
 import stat
 import subprocess
@@ -268,7 +269,45 @@ def validate_deathstar_tpm(report: dict, *, expect_owner_auth_set: bool) -> None
         raise CeremonyHold("TPM is in dictionary-attack lockout; refusing owner-auth ceremony")
 
 
+def parse_transient_handles(output: bytes) -> list[str]:
+    try:
+        text = output.decode("ascii", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise CeremonyHold("TPM transient-handle inventory is not ASCII") from exc
+    handles: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"\s*-\s+(0x[0-9a-fA-F]{8})\s*", line)
+        if match is None:
+            raise CeremonyHold("TPM transient-handle inventory is malformed")
+        value = int(match.group(1), 16)
+        if not 0x80000000 <= value <= 0x80FFFFFF:
+            raise CeremonyHold("TPM transient-handle inventory contains a non-transient handle")
+        handle = f"0x{value:08x}"
+        if handle in handles:
+            raise CeremonyHold("TPM transient-handle inventory contains a duplicate handle")
+        handles.append(handle)
+    return sorted(handles)
+
+
+def read_transient_handles(env: dict[str, str]) -> list[str]:
+    return parse_transient_handles(_run("tpm2_getcap", ["handles-transient"], env))
+
+
 def verify_owner_auth_works(auth_file: Path, env: dict[str, str]) -> None:
+    # The ceremony is restricted to /dev/tpmrm0. The resource manager saves
+    # and releases this client's transient primary when tpm2_createprimary
+    # exits. A context file is not a valid tpm2_flushcontext argument; that
+    # utility accepts a live handle (or a session context), not an object
+    # context file. Never use flush-all here because it could disturb another
+    # TPM client.
+    before = read_transient_handles(env)
+    if before:
+        raise CeremonyHold(
+            "TPM already has visible transient objects; refusing to disturb another client"
+        )
+
     with tempfile.TemporaryDirectory(
         prefix="assistx-owner-auth-verify-", dir="/run"
     ) as directory:
@@ -282,10 +321,18 @@ def verify_owner_auth_works(auth_file: Path, env: dict[str, str]) -> None:
         ], env)
         if not context.is_file():
             raise CeremonyHold("owner authorization was accepted but primary context was not created")
-        _run("tpm2_flushcontext", [str(context)], env)
+        after = read_transient_handles(env)
+        if after:
+            raise CeremonyHold(
+                "resource manager did not release the transient primary; preserving all TPM handles and holding"
+            )
 
 
 def set_owner_auth(device: str, auth_file: Path) -> dict:
+    if device != "/dev/tpmrm0":
+        raise CeremonyHold(
+            "owner-auth ceremony requires /dev/tpmrm0 so the resource manager can release transient objects"
+        )
     auth_file = validate_owner_auth_file(auth_file)
     before = read_physical_preflight(device)
     validate_deathstar_tpm(before, expect_owner_auth_set=False)
@@ -300,7 +347,8 @@ def set_owner_auth(device: str, auth_file: Path) -> dict:
         ], _env(device))
     except CeremonyHold as exc:
         raise CeremonyHold(
-            "owner hierarchy change command failed; re-run the read-only preflight and do not clear/reset the TPM"
+            "owner hierarchy change command may have succeeded despite its error; "
+            "preserve the credential, re-run the read-only preflight, and never clear/reset the TPM"
         ) from exc
 
     try:
@@ -329,7 +377,7 @@ def set_owner_auth(device: str, auth_file: Path) -> dict:
         "tpm_firmware_version_2": after["tpm"]["firmware_version_2"],
         "owner_auth_set": after["tpm"]["hierarchy_auth"]["owner_auth_set"],
         "owner_credential_verified": True,
-        "transient_primary_flushed": True,
+        "transient_primary_released_by_resource_manager": True,
         "lockout_auth_modified": False,
         "endorsement_auth_modified": False,
         "nv_index_modified": False,

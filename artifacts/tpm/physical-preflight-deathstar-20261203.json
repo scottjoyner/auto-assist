@@ -70,6 +70,24 @@
     "read_only": true,
     "timestamp": "2026-12-03T17:39:53-05:00"
   },
+  "owner_auth_verification_runtime_audit": {
+    "device": "/dev/tpmrm0",
+    "hr_loaded_after": "0x0",
+    "nv_state_modified": false,
+    "operation": "tpm2_createprimary under owner hierarchy with current empty authorization",
+    "owner_auth_changed": false,
+    "persistent_objects_created": false,
+    "resource_manager_released_client_transient_on_disconnect": true,
+    "result": "PASS",
+    "run_as": "graph-witness",
+    "saved_context_file_created": true,
+    "temporary_context_removed": true,
+    "temporary_probe_directories_remaining": 0,
+    "timestamp": "2026-12-03T17:58:48-05:00",
+    "transient_handles_after": [],
+    "transient_handles_before": [],
+    "witness_service_installed": false
+  },
   "physical_tpm_nv_state_modified": false,
   "post_tooling_audit": {
     "endorsement_auth_set": false,

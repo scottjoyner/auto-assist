@@ -308,11 +308,28 @@ process listings, or shell history.
 
 After the change, the script re-queries the TPM and requires `ownerAuthSet=1`.
 It then proves the new credential by creating an ephemeral ECC primary under
-the owner hierarchy and flushing that transient object. It does not create a
-persistent object, modify lockout or endorsement authorization, or touch NV.
-If the change may have succeeded but verification is incomplete, it reports
-HOLD and explicitly instructs the operator to preserve the credential; it
-never attempts TPM clear/reset or an automatic rollback.
+the owner hierarchy through `/dev/tpmrm0`. The tool writes a short-lived
+context file in a private `/run` directory and exits; the TPM resource manager
+releases that client's transient object when the tool connection closes. The
+script checks `handles-transient` before and after and requires no visible
+transient handles. It deliberately does not pass an object context file to
+`tpm2_flushcontext` (that command accepts a live handle or a session context,
+not an object context file), and it never uses flush-all because that could
+disturb another TPM client. The ceremony refuses `/dev/tpm0` and requires
+`/dev/tpmrm0` for this cleanup contract. This was verified on the physical
+Deathstar TPM while `ownerAuthSet=0`: an owner-hierarchy ECC primary was
+created using the current empty authorization, its context file was written,
+and a fresh `handles-transient` query plus `HR_LOADED` both returned empty/zero
+after the tool disconnected. The temporary context directory was removed.
+This validates resource-manager cleanup only; it does not set or verify a new
+owner credential. The complete result is preserved in
+`artifacts/tpm/physical-preflight-deathstar-20261203.json`.
+
+The ceremony does not create a persistent object, modify lockout or
+endorsement authorization, or touch NV. If the change command or later
+verification is ambiguous, it reports HOLD and explicitly instructs the
+operator to preserve the credential; it never attempts TPM clear/reset or an
+automatic rollback.
 
 The two-stage operator invocation is deliberately not executed by this PR:
 
