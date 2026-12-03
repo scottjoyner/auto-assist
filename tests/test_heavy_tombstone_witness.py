@@ -66,7 +66,7 @@ def audit_for(keys):
 
 def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
     return {
-        "schema": "heavy-tombstone-checkpoint.v1",
+        "schema": "heavy-tombstone-checkpoint.v2",
         "namespace": NAMESPACE,
         "binding": BINDING,
         "key_epoch": KEY_EPOCH,
