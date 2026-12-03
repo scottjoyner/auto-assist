@@ -302,6 +302,9 @@ The focused local regression selection now covers:
 - subprocess hard-exit with `os._exit` immediately after a durable cycle checkpoint,
   followed by a fresh process reopening the custody manifest and resuming without
   rewriting the existing encrypted segment;
+- an opt-in integration test using operator-supplied local and disposable replica
+  directories on the live `/nas` CIFS mount; it tests replica-path unavailability
+  and resume without unmounting or disrupting the shared NAS.
 - interruption after encrypted segment publication but before SQLite catalog
   commit, followed by idempotent import recovery;
 - interruption during source-independent restore after the source databases
@@ -310,10 +313,11 @@ The focused local regression selection now covers:
   above the 1,080,000-event hard limit (the fixture itself remains small).
 
 The subprocess `os._exit` test exercises a real process exit and fresh-process
-resume. It is not an actual SIGKILL, power-loss or NAS-disconnect qualification.
-Those physical interruption tests remain mandatory before the million-transition run.
+resume. The optional CIFS test checks path unavailability on the live mount but
+does not disconnect or unmount it. Actual SIGKILL, power-loss and NAS-disconnect
+qualification remain mandatory before the million-transition run.
 
-All 265 tests across the 42 `test_heavy_*.py` files pass locally (1 skipped),
+All 265 tests across the 43 `test_heavy_*.py` files pass locally (1 skipped),
 including custody, process-death recovery, paired retention, encrypted import
 and restore. Python compilation, local secret detection and `git diff --check`
 pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not installed in the current X1-370
