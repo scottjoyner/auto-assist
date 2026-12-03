@@ -38,7 +38,8 @@ from .heavy_task_queue import QueueUnavailable
 _RECEIPT_SCHEMA = "heavy-cold-tombstone-replica.v1"
 _REPLICA_ID = re.compile(r"[0-9a-f]{32}\Z")
 _MAX_RECEIPT_BYTES = 64 * 1024 * 1024
-_MAX_OBJECTS = 1_000_000
+_MAX_OBJECTS = 100_000
+_MAX_MANIFESTS = 10_000
 _COPY_CHUNK_BYTES = 1024 * 1024
 
 
@@ -303,11 +304,13 @@ def _verify_segment(
 def _source_inventory(
     source_root: Path, snapshot: ColdTombstoneSnapshot
 ) -> list[dict[str, Any]]:
-    """Collect the complete manifest ancestry and all referenced segment blobs."""
+    """Stream the complete manifest ancestry and referenced segment inventory."""
     current = snapshot.manifest
     digest = snapshot.manifest_digest_sha256
     expected_generation = current["generation"]
-    manifests: list[tuple[str, bytes, dict[str, Any]]] = []
+    objects: dict[tuple[str, str], dict[str, Any]] = {}
+    manifest_count = 0
+
     while True:
         raw = _read_bytes(_manifest_path(source_root, digest), max_bytes=262144)
         if hashlib.sha256(raw).hexdigest() != digest:
@@ -323,26 +326,17 @@ def _source_inventory(
             or manifest["generation"] != expected_generation
         ):
             raise QueueUnavailable("source manifest ancestry identity mismatch")
-        manifests.append((digest, raw, manifest))
-        if expected_generation == 0:
-            if manifest["previous_manifest_sha256"] is not None:
-                raise QueueUnavailable("source genesis manifest has a predecessor")
-            break
-        previous = manifest["previous_manifest_sha256"]
-        if not _is_digest(previous):
-            raise QueueUnavailable("source manifest ancestry is incomplete")
-        digest = previous
-        expected_generation -= 1
 
-    objects: dict[tuple[str, str], dict[str, Any]] = {}
-    for manifest_digest, raw, manifest in manifests:
-        record = {
+        objects[("manifest", digest)] = {
             "kind": "manifest",
-            "sha256": manifest_digest,
+            "sha256": digest,
             "bytes": len(raw),
             "partition": None,
         }
-        objects[("manifest", manifest_digest)] = record
+        manifest_count += 1
+        if manifest_count > _MAX_MANIFESTS:
+            raise QueueUnavailable("source manifest ancestry exceeds limit")
+
         for partition_key, descriptor in manifest["segments"].items():
             partition = int(partition_key, 16)
             segment_digest = descriptor["sha256"]
@@ -366,11 +360,19 @@ def _source_inventory(
                 raise QueueUnavailable("source segment digest has conflicting descriptors")
             objects[key] = record
 
-    result = sorted(objects.values(), key=lambda item: (item["kind"], item["sha256"]))
-    if len(result) > _MAX_OBJECTS:
-        raise QueueUnavailable("source snapshot ancestry exceeds replica object limit")
-    return result
+        if len(objects) > _MAX_OBJECTS:
+            raise QueueUnavailable("source snapshot ancestry exceeds replica object limit")
+        if expected_generation == 0:
+            if manifest["previous_manifest_sha256"] is not None:
+                raise QueueUnavailable("source genesis manifest has a predecessor")
+            break
+        previous = manifest["previous_manifest_sha256"]
+        if not _is_digest(previous):
+            raise QueueUnavailable("source manifest ancestry is incomplete")
+        digest = previous
+        expected_generation -= 1
 
+    return sorted(objects.values(), key=lambda item: (item["kind"], item["sha256"]))
 
 def _validate_receipt(payload: Any, replica_id: str) -> dict[str, Any]:
     fields = {
@@ -706,7 +708,9 @@ def restore_cold_replica(
         expected_manifest_sha256=expected_manifest_sha256,
         expected_receipt_sha256=expected_receipt_sha256,
     )
-    _, receipt = _load_receipt(root, replica_id)
+    receipt_raw, receipt = _load_receipt(root, replica_id)
+    if hashlib.sha256(receipt_raw).hexdigest() != verified.receipt_sha256:
+        raise QueueUnavailable("replica receipt changed during restore")
     parent = destination.parent
     _plain_directory(parent)
     if destination.exists() or destination.is_symlink():
