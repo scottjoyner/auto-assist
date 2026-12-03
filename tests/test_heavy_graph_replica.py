@@ -40,3 +40,15 @@ def test_replica_auth_denied_and_wrong_head(queue):
     assert not list(rep.iterdir())
     replicate_archive(r,rep,replica_id='fixture',authorize=lambda *_:True)
     with pytest.raises(QueueUnavailable):verify_replica(rep,**dict(args,head='f'*64))
+
+
+def test_receipt_exact_destination_and_fresh_readback(queue):
+    from assistx.heavy_graph_replica import validate_replica_receipt
+    import shutil
+    _,r,rep,args=prepare(queue);receipt=replicate_archive(r,rep,replica_id='fixture',authorize=lambda *_:True)['receipt']
+    assert validate_replica_receipt(receipt,rep,**args)['retention_authorized'] is False
+    other=rep.parent/'other';shutil.copytree(rep,other)
+    with pytest.raises(QueueUnavailable,match='scope'):validate_replica_receipt(receipt,other,**args)
+    with pytest.raises(QueueUnavailable):validate_replica_receipt(receipt,rep,**dict(args,replica_id='other'))
+    p=next(rep.iterdir());p.write_bytes(b'corrupt')
+    with pytest.raises(QueueUnavailable):validate_replica_receipt(receipt,rep,**args)

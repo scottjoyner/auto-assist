@@ -101,8 +101,23 @@ def verify_replica(replica,*,source_binding,source_key,key,cursor,head,replica_i
     count=size=0
     with _directory(replica) as fd:
         for _,_,_,_,raw in _walk(fd,check=check,**args):count+=1;size+=len(raw)
-    p={'schema':'heavy-replica-readback.v1','archive_binding':binding,'replica_id':replica_id,'cursor':cursor,'head':head,'segments':count,'bytes':size,'observed_bytes_verified':True,'retention_authorized':False}
-    check();return {'payload':p,'mac':_mac(key,'heavy-replica-readback.v1',p)}
+    p={'schema':'heavy-replica-readback.v2','archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'segments':count,'bytes':size,'observed_bytes_verified':True,'retention_authorized':False}
+    check();return {'payload':p,'mac':_mac(key,'heavy-replica-readback.v2',p)}
+
+def validate_replica_receipt(receipt,replica,*,source_binding,source_key,key,cursor,head,replica_id,authorize):
+    """Check exact destination, pinned anchor and fresh observed replica bytes.
+
+    A valid receipt is evidence only, never authorization to delete data.
+    """
+    args=dict(source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id)
+    binding=_policy(**args)
+    if authorize(source_binding,str(replica),replica_id,cursor,head) is not True:raise QueueUnavailable('replica receipt unauthorized')
+    p=_open(key,'heavy-replica-readback.v2',receipt)
+    expected={'schema':'heavy-replica-readback.v2','archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'observed_bytes_verified':True,'retention_authorized':False}
+    if set(p)!=set(expected)|{'segments','bytes'} or any(type(p[k]) is not type(v) or p[k]!=v for k,v in expected.items()) or any(type(p[k]) is not int or p[k]<0 for k in ('segments','bytes')) or not 0<=p['segments']<=cursor or not 0<=p['bytes']<=p['segments']*MAX_BYTES or (cursor==0)!=(p['segments']==0) or (cursor==0)!=(p['bytes']==0):raise QueueUnavailable('replica receipt scope mismatch')
+    fresh=verify_replica(replica,authorize=authorize,**args)
+    if fresh!=receipt:raise QueueUnavailable('replica receipt readback mismatch')
+    return {'status':'verified','cursor':cursor,'head':head,'retention_authorized':False}
 
 def import_replica(replica,destination,*,source_binding,source_key,key,cursor,head,replica_id,authorize,authorize_import):
     """Rebuild a private local catalog from verified replica bytes, no source DB."""
