@@ -280,6 +280,13 @@ is checkpointed before source databases are renamed offline. A later
 `--resume` can continue encrypted import and the already restart-capable graph
 restore without reopening the original source databases.
 
+The CLI also supports `--wait-for-guard`: it requires 300 seconds of continuous
+PASS by default (60-second polling), then starts the run. If the pressure or CIFS
+guard changes to HOLD, the run persists its safe checkpoint, waits for the stable
+window again, and resumes in-process with the passphrase retained only in memory.
+Only the explicit guard-rejection exception is retried; database, integrity and
+authorization failures still stop immediately.
+
 A second retention audit now explicitly checks the staging graph layer as well
 as the inbox layer. Both must agree at the final archive cursor and have zero
 hot retained events before finalization begins.
@@ -302,9 +309,11 @@ The focused local regression selection now covers:
 - subprocess hard-exit with `os._exit` immediately after a durable cycle checkpoint,
   followed by a fresh process reopening the custody manifest and resuming without
   rewriting the existing encrypted segment;
+- guard stability/retry tests, including a real small benchmark that hits HOLD
+  after a durable cycle checkpoint and resumes automatically after PASS returns;
 - an opt-in integration test using operator-supplied local and disposable replica
   directories on the live `/nas` CIFS mount; it tests replica-path unavailability
-  and resume without unmounting or disrupting the shared NAS.
+  and resume without unmounting or disrupting the shared NAS;
 - interruption after encrypted segment publication but before SQLite catalog
   commit, followed by idempotent import recovery;
 - interruption during source-independent restore after the source databases
@@ -317,18 +326,23 @@ resume. The optional CIFS test checks path unavailability on the live mount but
 does not disconnect or unmount it. Actual SIGKILL, power-loss and NAS-disconnect
 qualification remain mandatory before the million-transition run.
 
-All 265 tests across the 43 `test_heavy_*.py` files pass locally (1 skipped),
+All 270 tests across the 44 `test_heavy_*.py` files pass locally (1 skipped),
 including custody, process-death recovery, paired retention, encrypted import
 and restore. Python compilation, local secret detection and `git diff --check`
 pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not
 installed in the current X1-370 environment; the corrected hosted revision has
 passed Ruff, formatting, mypy, secret detection, recovery canary and handoff.
-Hosted unit tests and runtime-image qualification are still running.
+The immediately preceding hosted revision (`52c7aa3`) completed successfully:
+2,422 passed, 19 skipped, 60 deselected and 10 warnings in the full
+non-integration suite. Push and PR CI, recovery canary, implementer handoff and
+runtime-image build/smoke all passed. The guard-stability/retry follow-up below
+has passed the full local heavy suite and live-CIFS smoke, but needs a fresh
+hosted run before review.
 
-The host's system Python currently reports `cryptography 41.0.7`; repository
-requirements specify `cryptography>=43.0.0,<46`. Local tests therefore verify
-the implementation against the host's older compatible API, not the declared
-production dependency. Hosted CI must establish dependency-version parity.
+The X1-370 system Python still reports `cryptography 41.0.7`; repository
+requirements specify `cryptography>=43.0.0,<46`. Hosted CI installed
+`cryptography 45.0.7`, so the declared dependency range is now verified in the
+full hosted suite. The local environment discrepancy remains.
 
 ### Million-transition execution gate
 
@@ -345,7 +359,8 @@ python3 scripts/benchmark-heavy-encrypted-retention.py \
   --output-root /home/scott/r9700-evaluation/heavy-encrypted-scale-1m-resumable \
   --replica /nas/backups/assistx-heavy-encrypted-scale-1m-resumable \
   --cycles 1112 --tasks-per-cycle 300 \
-  --require-x1-pressure-pass --require-nas-cifs
+  --require-x1-pressure-pass --require-nas-cifs \
+  --wait-for-guard --guard-stable-seconds 300 --guard-poll-seconds 60
 ```
 
 Resume the same fixture with the identical arguments and add `--resume`.
