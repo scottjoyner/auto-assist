@@ -26,9 +26,14 @@ The report separates four kinds of evidence:
    compared with the pinned launch-lease allowlist. Configuration drift is a
    HOLD, not an invitation to silently update the allowlist.
 
-Host/GPU metrics and the existing launch-pressure guard remain independent
-admission inputs. Any missing or inconsistent evidence fails closed. The
-resource budgets are provisional until measured full-context qualification.
+5. **R9700 memory availability** — dedicated VRAM and shared GTT each report
+   total, used, and available bytes from the identified R9700 PCI device.
+   Missing, negative, zero-capacity, or over-capacity counters fail closed.
+
+Host pressure and GPU memory are independent admission inputs. The GPU report
+shows capacity and availability; it does not by itself authorize dispatch.
+Any missing or inconsistent evidence fails closed. The resource budgets are
+provisional until measured full-context qualification.
 
 ## Dispatch invariant
 
