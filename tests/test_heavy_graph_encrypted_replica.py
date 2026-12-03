@@ -57,3 +57,26 @@ def test_encrypted_replica_rejects_extra_unreferenced_files(queue):
     _,r,rep,args=prepare(queue);replicate_encrypted_archive(r,rep,replica_id=args['replica_id'],encryption_key=args['encryption_key'],authorize=args['authorize'])
     (rep/'unreferenced.txt').write_text('not part of the signed archive')
     with pytest.raises(QueueUnavailable,match='unexpected'):verify_encrypted_replica(rep,**args)
+
+
+def test_encrypted_replica_corruption_between_paired_commits_resumes_safely(queue):
+    import sqlite3
+    from assistx.heavy_replica_retention import reclaim_replica_backed_pair
+    from assistx.heavy_graph_encrypted_replica import validate_encrypted_replica_receipt
+    from test_heavy_graph_archive import setup,open_archive
+    i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s)
+    rep=root.parent/'encrypted-paired-interrupted';rep.mkdir(mode=0o755);ek=b'g'*32
+    receipt=replicate_encrypted_archive(r,rep,replica_id='encrypted-pair-interrupted',encryption_key=ek,authorize=lambda *_:True)['receipt']
+    validator=lambda receipt,path,**kw:validate_encrypted_replica_receipt(receipt,path,encryption_key=ek,**kw)
+    args=dict(replica=rep,replica_id='encrypted-pair-interrupted',receipt=receipt,authorize_replica=lambda *_:True,authorize_retention=lambda *_:True)
+    p=next(rep.iterdir());raw=p.read_bytes();calls=[]
+    def corrupt_on_staging_check(receipt,path,**kw):
+        calls.append(1)
+        if len(calls)==3:p.write_bytes(b'corrupt-after-inbox-commit')
+        return validator(receipt,path,**kw)
+    with pytest.raises(QueueUnavailable):reclaim_replica_backed_pair(d,s,r,receipt_validator=corrupt_on_staging_check,**args)
+    with sqlite3.connect(i.path) as c:assert c.execute('SELECT through FROM inbox_retention').fetchone()[0]==3
+    with sqlite3.connect(s.path) as c:assert c.execute('SELECT through FROM staging_retention').fetchone()[0]==0
+    p.write_bytes(raw)
+    result=reclaim_replica_backed_pair(d,s,r,receipt_validator=validator,**args)
+    assert result['status']=='complete' and result['through']==3 and result['reconciled_layers']==1
