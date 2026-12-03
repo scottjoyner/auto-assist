@@ -1,0 +1,107 @@
+# Partitioned exact tombstone index prototype — 2026-12-03
+
+## Status and boundary
+
+This is an isolated storage prototype. It is not yet wired into the qualified
+inbox or graph-staging retention schemas, and it does not replace their current
+exact HMAC-keyed indexes. No production database was opened, no production
+retention authority was granted, and no production deletion was performed.
+
+The prototype answers one narrow question: can exact 32-byte replay keys be
+distributed across independently auditable B-trees without adding a
+cross-database transaction boundary?
+
+## Data model
+
+- Input keys are already domain-separated HMAC-SHA256 digests, exactly 32
+  bytes. The HMAC root key and source binding remain outside the database.
+- The first digest byte selects one of 256 partitions.
+- Each active partition is a separate SQLite WITHOUT ROWID table with a
+  BLOB primary key and CHECK(length(key)=32).
+- A binding manifest records schema version, partition count, key width and
+  database binding.
+- A partition catalog records each created shard in the same SQLite database.
+  Table creation, catalog insertion and tombstone insertion occur in the
+  caller's transaction.
+- Duplicate insertion fails closed. Tombstones are append-only through this
+  API; there is no delete or overwrite method.
+- A lookup probes exactly one partition and uses its primary-key B-tree.
+  There is no Bloom filter in the authoritative path.
+- Streaming audits validate every key's width and partition placement, table
+  schema, catalog agreement and exact cardinality.
+
+The catalog detects a missing table when its catalog row remains. It is not a
+monotonic external anchor: restoration of an older database image that omits
+both a partition and its catalog row still requires comparison with the
+authenticated archive/checkpoint evidence. The prototype does not claim
+rollback resistance.
+
+## Synthetic microbenchmark
+
+Runs were performed on the X1-370 local root ext4 filesystem using SQLite WAL
+and synchronous=FULL. Both partitioned and single-table baseline runs used
+the same 32-byte HMAC-SHA256 key-generation method, 10,000,000 synthetic
+keys, 4,096-row insert batches, a 64 MiB SQLite cache, 512 cached statements,
+100,000 hit lookups, 100,000 miss lookups, a full streaming key scan and
+PRAGMA integrity_check. Temporary databases were removed after each run.
+
+| Measurement | 256 partitions | Single exact B-tree |
+|---|---:|---:|
+| Rows | 10,000,000 | 10,000,000 |
+| Insert throughput | 186,606 rows/s | 183,342 rows/s |
+| Hit lookup throughput | 208,380 lookups/s | 203,404 lookups/s |
+| Miss lookup throughput | 214,826 lookups/s | 197,670 lookups/s |
+| Full streaming audit | 2.418 s | 2.462 s |
+| SQLite integrity check | 0.935 s | 0.942 s |
+| Database bytes | 415,760,384 | 413,732,864 |
+| Raw key payload | 320,000,000 | 320,000,000 |
+| Integrity | ok | ok |
+
+This is one run per configuration, not a statistically repeated benchmark.
+The results are directional: partitioning did not materially regress insert
+or lookup throughput at 10 million rows, and the extra schema/catalog overhead
+was small. The roughly 0.5% database-size difference is expected partition
+metadata and table overhead. It is not evidence of billion-event capacity.
+
+A separate 1,000,000-key run also passed with all 256 partitions active:
+313,913 inserts/s, 233,935 hit lookups/s, 262,403 miss lookups/s, 0.238 s
+full partition audit, 0.101 s SQLite integrity check and a 42,127,360-byte
+database.
+
+## Scale interpretation
+
+At one billion 32-byte keys, raw key payload alone is 32 GB per index before
+SQLite page, table, WAL, catalog and backup overhead. The inbox event index
+and staging node index can each carry event-scale cardinality. Partitioning
+does not reduce that raw payload, make SQLite a multi-writer engine, or
+establish a cold-tier lookup SLA.
+
+The 256-table prototype is a first partitioning primitive, not the final
+billion-event architecture. A billion-event design still needs:
+
+1. Integration with the synthetic inbox and staging retention transactions,
+   including a verified streaming migration from current monolithic indexes.
+2. Immutable cold partition segments with authenticated manifests, exact
+   range/cardinality receipts, atomic publication, fsync and crash recovery.
+3. A bounded hot delta for newly retired keys; cold lookup must remain exact.
+4. Optional Bloom filters only as a negative-lookup accelerator. A positive
+   Bloom result must always be confirmed by an exact lookup.
+5. Compaction and key-rotation policy, plus a monotonic external checkpoint
+   anchor to detect restoration of an older but internally valid database.
+6. Repeated 10M/100M/1B tests on the actual local/NAS failure domains, with
+   process restart, power-loss simulation, NAS interruption, cold lookup,
+   restore time, disk amplification and sustained throughput measured.
+
+## Production gates
+
+The prototype has eight focused tests covering exact membership, false
+positives, duplicate rejection, partition balance, transaction rollback,
+missing-shard detection, wrong-shard detection, manifest/catalog schema
+tampering, binding mismatch and streaming iteration. The complete local
+heavy-graph/storage suite passes 279 tests (1 skipped). The prototype remains
+separate from the qualified inbox/staging retention schemas and production
+retention.
+
+Production deletion and destructive recovery remain disabled. A passing
+microbenchmark, including the 10-million-key run, is not a production
+admission decision.
