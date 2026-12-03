@@ -262,7 +262,11 @@ def test_encrypted_replica_sigkill_after_pending_fsync_resumes(queue,tmp_path):
     from assistx.heavy_graph_replica import _policy
 
     _,r,rep,args=prepare(queue)
-    batches=next(r.segments(after=0,previous=ZERO))
+    segment_stream=r.segments(after=0,previous=ZERO)
+    try:
+        batches=next(segment_stream)
+    finally:
+        segment_stream.close()
     payload=r._payload(0,ZERO,batches)
     raw=_canonical({'payload':payload,'mac':_mac(r.key,'heavy-archive-segment.v1',payload)}).encode()
     raw_path=tmp_path/'segment-payload.json'
