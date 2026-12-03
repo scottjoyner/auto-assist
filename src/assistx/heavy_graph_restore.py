@@ -78,7 +78,7 @@ class GraphArchiveReader:
         return {'status':'verified','cursor':self.cursor,'head':self.head,'segments':n,'batches':count}
 
 
-def restore_archive(reader,destination,*,authorize,max_events=131072):
+def restore_archive(reader,destination,*,authorize,max_events=1_080_000):
     """Verify pinned archive then rebuild/replay a dedicated staging file.
 
     Two streaming passes avoid dispatching any restore effects before the full
@@ -87,7 +87,7 @@ def restore_archive(reader,destination,*,authorize,max_events=131072):
     """
     if not isinstance(reader,GraphArchiveReader):raise ValueError('invalid archive reader')
     dest=Path(destination)
-    if not dest.is_absolute() or dest.parent.resolve()==reader.root.resolve() or type(max_events) is not int or not 100<=max_events<=131072 or reader.cursor>max_events:raise ValueError('invalid isolated restore destination or capacity')
+    if not dest.is_absolute() or dest.parent.resolve()==reader.root.resolve() or type(max_events) is not int or not 100<=max_events<=1_080_000 or reader.cursor>max_events:raise ValueError('invalid isolated restore destination or capacity')
     def check():
         reader._check()
         if authorize(reader.source_binding,str(dest)) is not True:raise QueueUnavailable('restore destination not authorized')

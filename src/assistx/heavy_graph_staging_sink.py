@@ -22,7 +22,7 @@ from .heavy_task_queue import QueueUnavailable
 class ExecutionGraphStagingSink:
     def __init__(self,path,*,binding,key,authorize,max_events=32768):
         self.path=Path(path);self.binding=binding;self.key=key;self.authorize=authorize;self.max_events=max_events
-        if not self.path.is_absolute() or not isinstance(binding,str) or not re.fullmatch(r'[0-9a-f]{64}',binding) or not isinstance(key,bytes) or len(key)<32 or type(max_events) is not int or not 100<=max_events<=131072:raise ValueError('invalid staging sink configuration')
+        if not self.path.is_absolute() or not isinstance(binding,str) or not re.fullmatch(r'[0-9a-f]{64}',binding) or not isinstance(key,bytes) or len(key)<32 or type(max_events) is not int or not 100<=max_events<=1_080_000:raise ValueError('invalid staging sink configuration')
         self.retired_key=hmac.new(key,b'heavy-staging-retired-node-index.v1\0'+bytes.fromhex(binding),hashlib.sha256).digest()
         self._check();self._parent()
         try:

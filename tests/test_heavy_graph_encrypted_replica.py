@@ -143,3 +143,233 @@ def test_encrypted_segment_receipt_is_exact_and_fresh(queue):
     with pytest.raises(QueueUnavailable):validate_encrypted_replica_segment_receipt(result['receipt'],rep,**args)
     p.write_bytes(raw)
     assert validate_encrypted_replica_segment_receipt(result['receipt'],rep,**args)['status']=='verified'
+
+
+
+def test_encrypted_import_resumes_after_interrupted_segment_publication(queue,monkeypatch):
+    import sqlite3
+    import assistx.heavy_graph_encrypted_replica as replica_module
+
+    _,r,rep,args=prepare(queue)
+    replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    destination=rep.parent/'encrypted-import-resume'
+    original_walk=replica_module._walk
+    calls={'count':0}
+
+    def interrupt_import(*walk_args,**walk_kwargs):
+        calls['count']+=1
+        for item in original_walk(*walk_args,**walk_kwargs):
+            yield item
+            if calls['count']==2:
+                raise RuntimeError('simulated process interruption after segment publication')
+
+    monkeypatch.setattr(replica_module,'_walk',interrupt_import)
+    with pytest.raises(RuntimeError,match='simulated process interruption'):
+        import_encrypted_replica(
+            rep,destination,authorize_import=lambda *_:True,**args,
+        )
+    assert list(destination.glob('segment-*.json'))
+    with sqlite3.connect(destination/'catalog.db') as connection:
+        assert connection.execute('SELECT count(*) FROM archive_segment').fetchone()[0]==0
+        assert connection.execute('SELECT count(*) FROM archive_checkpoint').fetchone()[0]==0
+
+    monkeypatch.setattr(replica_module,'_walk',original_walk)
+    imported=import_encrypted_replica(
+        rep,destination,authorize_import=lambda *_:True,**args,
+    )
+    assert imported.cursor==r.cursor and imported.audit()['status']=='verified'
+
+
+def test_encrypted_replica_recovers_interrupted_temporary_write(queue,monkeypatch):
+    import assistx.heavy_graph_encrypted_replica as replica_module
+
+    _,r,rep,args=prepare(queue)
+    original_write=replica_module.os.write
+    state={'writes':0}
+
+    def interrupted_write(fd,data):
+        state['writes']+=1
+        if state['writes']==1:
+            return original_write(fd,data[:max(1,len(data)//3)])
+        if state['writes']==2:
+            raise OSError('simulated process interruption during pending write')
+        return original_write(fd,data)
+
+    monkeypatch.setattr(replica_module.os,'write',interrupted_write)
+    with pytest.raises(OSError,match='simulated process interruption'):
+        replicate_encrypted_archive(
+            r,rep,replica_id=args['replica_id'],
+            encryption_key=args['encryption_key'],authorize=args['authorize'],
+        )
+    final=rep/'segment-00000000000000000000.json'
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    assert pending.is_file() and not final.exists()
+
+    monkeypatch.setattr(replica_module.os,'write',original_write)
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==1
+    assert final.is_file() and not pending.exists()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+
+
+def test_encrypted_replica_recovers_after_atomic_rename_before_directory_fsync(queue,monkeypatch):
+    import assistx.heavy_graph_encrypted_replica as replica_module
+
+    _,r,rep,args=prepare(queue)
+    original_rename=replica_module._rename_noreplace
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    final=rep/'segment-00000000000000000000.json'
+
+    def interrupt_after_rename(*rename_args,**rename_kwargs):
+        original_rename(*rename_args,**rename_kwargs)
+        raise RuntimeError('simulated interruption after atomic rename')
+
+    monkeypatch.setattr(replica_module,'_rename_noreplace',interrupt_after_rename)
+    with pytest.raises(RuntimeError,match='after atomic rename'):
+        replicate_encrypted_archive(
+            r,rep,replica_id=args['replica_id'],
+            encryption_key=args['encryption_key'],authorize=args['authorize'],
+        )
+    assert final.is_file() and not pending.exists()
+    published=final.read_bytes()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+
+    monkeypatch.setattr(replica_module,'_rename_noreplace',original_rename)
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==0
+    assert final.read_bytes()==published
+    assert not pending.exists()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+
+
+def test_encrypted_replica_sigkill_after_pending_fsync_resumes(queue,tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from assistx.heavy_graph_archive import ZERO
+    from assistx.heavy_graph_delivery import _canonical, _mac
+    from assistx.heavy_graph_replica import _policy
+
+    _,r,rep,args=prepare(queue)
+    segment_stream=r.segments(after=0,previous=ZERO)
+    try:
+        batches=next(segment_stream)
+    finally:
+        segment_stream.close()
+    payload=r._payload(0,ZERO,batches)
+    raw=_canonical({'payload':payload,'mac':_mac(r.key,'heavy-archive-segment.v1',payload)}).encode()
+    raw_path=tmp_path/'segment-payload.json'
+    raw_path.write_bytes(raw)
+    archive_binding=_policy(r.source_binding,r.source_key,r.key,r.cursor,r.head,args['replica_id'])
+    marker=tmp_path/'pending-fsynced.ready'
+    child=r"""
+import sys
+import time
+from pathlib import Path
+import assistx.heavy_graph_encrypted_replica as module
+
+replica=Path(sys.argv[1])
+raw=Path(sys.argv[2]).read_bytes()
+source_binding=sys.argv[3]
+archive_binding=sys.argv[4]
+replica_id=sys.argv[5]
+encryption_key=bytes.fromhex(sys.argv[6])
+marker=Path(sys.argv[7])
+
+def pause_before_atomic_rename(*args,**kwargs):
+    marker.write_text('pending-fsynced',encoding='ascii')
+    while True:
+        time.sleep(1)
+
+module._rename_noreplace=pause_before_atomic_rename
+with module._directory(replica) as fd:
+    module._publish_encrypted(
+        fd,'segment-00000000000000000000.json',raw,
+        source_binding=source_binding,archive_binding=archive_binding,
+        replica_id=replica_id,encryption_key=encryption_key,after=0,
+    )
+"""
+    process=subprocess.Popen(
+        [
+            sys.executable,'-c',child,str(rep),str(raw_path),
+            r.source_binding,archive_binding,args['replica_id'],
+            args['encryption_key'].hex(),str(marker),
+        ],
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+    )
+    deadline=time.monotonic()+30
+    while not marker.is_file():
+        if process.poll() is not None:
+            stdout,stderr=process.communicate()
+            raise AssertionError(f'child exited before pending fsync: {stdout} {stderr}')
+        if time.monotonic()>=deadline:
+            process.kill()
+            stdout,stderr=process.communicate()
+            raise AssertionError(f'timed out waiting for pending fsync: {stdout} {stderr}')
+        time.sleep(0.05)
+    os.kill(process.pid,signal.SIGKILL)
+    returncode=process.wait(timeout=10)
+    stdout,stderr=process.communicate()
+    assert returncode==-signal.SIGKILL,(stdout,stderr)
+
+    final=rep/'segment-00000000000000000000.json'
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    assert pending.is_file() and not final.exists()
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==1
+    assert final.is_file() and not pending.exists()
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+
+
+
+def test_encrypted_replica_verifies_and_cleans_stale_pending_ciphertext(queue):
+    _,r,rep,args=prepare(queue)
+    replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    pending.write_bytes(b'stale incomplete ciphertext')
+    pending.chmod(0o600)
+
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==0
+    assert not pending.exists()
+
+
+def test_atomic_no_replace_rename_preserves_existing_destination(tmp_path):
+    import os
+
+    from assistx.heavy_graph_encrypted_replica import _rename_noreplace
+
+    root=tmp_path/'rename-no-replace'
+    root.mkdir()
+    (root/'source').write_bytes(b'new payload')
+    (root/'destination').write_bytes(b'original payload')
+    directory=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        with pytest.raises(FileExistsError):
+            _rename_noreplace(directory,'source','destination')
+    finally:
+        os.close(directory)
+    assert (root/'source').read_bytes()==b'new payload'
+    assert (root/'destination').read_bytes()==b'original payload'

@@ -234,3 +234,176 @@ Next engineering gate: add a local-only, permission-checked synthetic key
 custody manifest and a crash-resumable benchmark protocol. Do not repeat the
 million-transition run until that restart boundary is tested and the fleet
 pressure guard has adequate sustained I/O headroom.
+
+
+
+## Restartable qualification and million-event restore hardening
+
+The next benchmark slice is implemented in the isolated PR-head worktree. It
+does not change production retention authorization.
+
+### Local key custody
+
+- The synthetic benchmark now creates an encrypted key-custody manifest at
+  `.benchmark-key-custody.json` under the local benchmark root.
+- Four independent 256-bit keys and the deterministic fixture seed are wrapped
+  with AES-256-GCM using a PBKDF2-HMAC-SHA256 passphrase key (600,000 rounds).
+- The passphrase is prompted interactively; it is not accepted as a command-line
+  argument or persisted in the environment.
+- The manifest is accepted only on an allow-listed persistent local filesystem
+  backed by a `/dev/*` device. The root directory is owner-only (0700), the
+  manifest is owner-only (0600), and reads reject symlinks, hard links, wrong
+  ownership, unsafe modes and oversized content.
+- Manifest updates use fresh GCM nonces, atomic publication, file fsync and
+  directory fsync. An owner-only exclusive run lease prevents concurrent
+  benchmark processes from sharing or mutating the same custody state; the
+  lease is released on clean close or process exit.
+- The manifest is local-only; the NAS receives encrypted archive segments and
+  receipts, never the key manifest or plaintext keys.
+- Resume rejects changed root/replica paths, changed workload dimensions,
+  wrong passphrases, invalid checkpoints and out-of-range cursors.
+
+### Restart recovery
+
+The benchmark now accepts `--resume` with the same output root, replica path,
+cycle count and tasks-per-cycle values. It recovers pending inbox delivery,
+unsealed archive suffixes and orphan archive segments before generating more
+deterministic synthetic work. The paired-retention coordinator reconciles a
+one-database lead without replaying already-committed work. Existing encrypted
+replica segments are read back and reused only when their authenticated bytes
+match exactly.
+
+The encrypted replica importer is also restartable: segment files are
+published atomically, catalog changes are transactional, and an interrupted
+import can verify/reuse already-published segment files. The finalization phase
+is checkpointed before source databases are renamed offline. A later
+`--resume` can continue encrypted import and the already restart-capable graph
+restore without reopening the original source databases.
+
+The CLI also supports `--wait-for-guard`: it requires 300 seconds of continuous
+PASS by default (60-second polling), then starts the run. If the pressure or CIFS
+guard changes to HOLD, the run persists its safe checkpoint, waits for the stable
+window again, and resumes in-process with the passphrase retained only in memory.
+Only the explicit guard-rejection exception is retried; database, integrity and
+authorization failures still stop immediately.
+
+A second retention audit now explicitly checks the staging graph layer as well
+as the inbox layer. Both must agree at the final archive cursor and have zero
+hot retained events before finalization begins.
+
+### Restore capacity correction
+
+The restore staging sink and `restore_archive` now accept a bounded maximum of
+1,080,000 events. This aligns the restore limit with the benchmark's maximum
+configuration (1,200 cycles × 300 tasks × 3 transitions), including the
+1,000,800-transition target. It is a million-event qualification ceiling, not
+a billion-event capacity claim.
+### Restart and restore tests
+
+The focused local regression selection now covers:
+
+- passphrase-wrapped key manifest round-trip, wrong-passphrase rejection,
+  local-filesystem rejection, scope binding and file permissions;
+- separate-run restart simulation when inbox retention committed but staging
+  retention did not, including byte-identical reuse of the existing encrypted segment;
+- subprocess hard-exit with `os._exit` immediately after a durable cycle checkpoint,
+  followed by a fresh process reopening the custody manifest and resuming without
+  rewriting the existing encrypted segment;
+- guard stability/retry tests, including a real small benchmark that hits HOLD
+  after a durable cycle checkpoint and resumes automatically after PASS returns;
+- an opt-in integration test using operator-supplied local and disposable replica
+  directories on the live `/nas` CIFS mount; it tests replica-path unavailability
+  and resume without unmounting or disrupting the shared NAS;
+- interruption after encrypted segment publication but before SQLite catalog
+  commit, followed by idempotent import recovery;
+- interruption during source-independent restore after the source databases
+  have been moved offline, followed by resume through import and restore;
+- acceptance of a configured 1,000,800-event restore capacity and rejection
+  above the 1,080,000-event hard limit (the fixture itself remains small).
+
+The subprocess `os._exit` test exercises a real process exit and fresh-process
+resume. The optional CIFS test checks path unavailability on the live mount but
+does not disconnect or unmount it. Actual SIGKILL, power-loss and NAS-disconnect
+qualification remain mandatory before the million-transition run.
+
+All 270 tests across the 44 `test_heavy_*.py` files pass locally (1 skipped),
+including custody, process-death recovery, paired retention, encrypted import
+and restore. Python compilation, local secret detection and `git diff --check`
+pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not
+installed in the current X1-370 environment; the corrected hosted revision has
+passed Ruff, formatting, mypy, secret detection, recovery canary and handoff.
+The immediately preceding hosted revision (`52c7aa3`) completed successfully:
+2,422 passed, 19 skipped, 60 deselected and 10 warnings in the full
+non-integration suite. Push and PR CI, recovery canary, implementer handoff and
+runtime-image build/smoke all passed. The guard-stability/retry follow-up below
+has passed the full local heavy suite and live-CIFS smoke, but needs a fresh
+hosted run before review.
+
+The X1-370 system Python still reports `cryptography 41.0.7`; repository
+requirements specify `cryptography>=43.0.0,<46`. Hosted CI installed
+`cryptography 45.0.7`, so the declared dependency range is now verified in the
+full hosted suite. The local environment discrepancy remains.
+
+### Million-transition execution gate
+
+The earlier 1,000,800-transition attempt remains incomplete and its ephemeral
+keys are unrecoverable. It is not a trusted resume point. A new run must use a
+fresh local root and fresh NAS replica destination, prompt for a new custody
+passphrase, and require both the X1 pressure guard and the exact NAS CIFS mount.
+After an interruption, rerun with the same paths and workload plus `--resume`.
+
+Example command shape (paths must be new and preflighted):
+
+```bash
+python3 scripts/benchmark-heavy-encrypted-retention.py \
+  --output-root /home/scott/r9700-evaluation/heavy-encrypted-scale-1m-resumable \
+  --replica /nas/backups/assistx-heavy-encrypted-scale-1m-resumable \
+  --cycles 1112 --tasks-per-cycle 300 \
+  --require-x1-pressure-pass --require-nas-cifs \
+  --wait-for-guard --guard-stable-seconds 300 --guard-poll-seconds 60
+```
+
+Resume the same fixture with the identical arguments and add `--resume`.
+Do not reuse the old incomplete replica. Do not enable production retention.
+The intended benchmark root under `/home/scott/r9700-evaluation` is on the
+local root ext4 filesystem (72% used, 235 GB free in the latest snapshot); the
+NAS has 25 TB free. The separate 4 TB SSD is 95% used but is not the target
+filesystem for this benchmark. The pressure guard returned PASS at one point
+in time; require a sustained I/O-headroom window before starting the new
+million-transition run.
+
+
+
+### Live CIFS interruption smoke — 2026-12-03
+
+The opt-in integration test was run separately with a fresh owner-only local
+root and a unique disposable directory on the live `/nas` CIFS mount. The
+pressure guard returned PASS. The test used a subprocess hard exit after the
+first durable cycle checkpoint, reopened custody in a fresh process, made the
+replica directory temporarily unavailable by renaming that test directory,
+verified resume failed closed without changing the custody manifest, restored
+the directory path, and resumed successfully. The shared `/nas` mount was
+never unmounted or disrupted.
+
+| Result | Verified |
+|---|---:|
+| Synthetic tasks | 68 |
+| Transitions | 204 |
+| Archive segments | 2 |
+| Restored graph edges | 272 |
+| Restored batches | 4 |
+| Encrypted NAS replica | 84,204 bytes |
+| Resume count | 1 |
+| Source databases offline during restore | Yes |
+| Key manifest on NAS | No |
+| Production retention | Disabled |
+
+The local report and custody manifest remain under
+`/home/scott/heavy-benchmark-cifs-test-root/`; the encrypted replica remains
+under `/nas/benchmarks/94a1013796b0dbb8/replica` for inspection. The NAS
+directory contains only the two encrypted segment files; the key manifest,
+source databases, imported archive and restored graph are local.
+
+This is a successful small-volume live-CIFS path-interruption smoke. It does
+not simulate a network disconnect, mount loss, power failure or million-event
+throughput.

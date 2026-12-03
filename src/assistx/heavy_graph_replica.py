@@ -73,7 +73,26 @@ def _validate_segment(raw,*,source_binding,source_key,key,binding,after,previous
     except (ValueError,KeyError,TypeError,UnicodeError,RecursionError) as exc:raise QueueUnavailable('replica segment integrity') from exc
 
 
-def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check,read_segment=None):
+def _validate_pending_entries(fd,expected_names):
+    """Allow only bounded, non-writable publication remnants paired with a final segment."""
+    for entry in os.listdir(fd):
+        if entry in expected_names:
+            continue
+        if not entry.startswith('.') or not entry.endswith('.pending') or entry[1:-8] not in expected_names:
+            raise QueueUnavailable('replica contains missing or unexpected segment files')
+        try:
+            info=os.stat(entry,dir_fd=fd,follow_symlinks=False)
+        except OSError as exc:
+            raise QueueUnavailable('replica pending publication changed') from exc
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+            or info.st_mode&0o022 or info.st_nlink!=1
+            or info.st_size>MAX_BYTES*2
+        ):
+            raise QueueUnavailable('replica pending publication custody invalid')
+
+
+def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check,read_segment=None,allow_pending=False):
     binding=_policy(source_binding,source_key,key,cursor,head,replica_id);after=0;previous=ZERO;expected_names=set()
     while after<cursor:
         check();name=_name(after);expected_names.add(name);raw=_read(fd,name) if read_segment is None else read_segment(fd,name,after)
@@ -81,7 +100,10 @@ def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check,read_s
         check();yield after,through,digest,previous,raw
         after=through;previous=digest
     if (after,previous)!=(cursor,head):raise QueueUnavailable('replica trusted head mismatch')
-    if set(os.listdir(fd))!=expected_names:raise QueueUnavailable('replica contains missing or unexpected segment files')
+    if allow_pending:
+        _validate_pending_entries(fd,expected_names)
+    elif set(os.listdir(fd))!=expected_names:
+        raise QueueUnavailable('replica contains missing or unexpected segment files')
     check()
 
 def replicate_archive(reader,replica,*,replica_id,authorize):

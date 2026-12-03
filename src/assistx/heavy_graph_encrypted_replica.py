@@ -5,6 +5,9 @@ key is distinct from the archive MAC and transport keys and is never written
 by this module. A signed readback receipt is evidence, never a deletion grant.
 """
 import base64
+import ctypes
+import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -12,6 +15,7 @@ import os
 import secrets
 import sqlite3
 import stat
+import tempfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -53,19 +57,145 @@ def _read_encrypted(fd,name,*,source_binding,archive_binding,replica_id,encrypti
     return plain
 
 
+def _pending_name(name):
+    return f'.{name}.pending'
+
+
+def _write_all(fd,raw):
+    view=memoryview(raw)
+    while view:
+        try:
+            written=os.write(fd,view)
+        except InterruptedError:
+            continue
+        if written<=0:
+            raise OSError('short encrypted replica publication write')
+        view=view[written:]
+
+
+def _locked_pending(fd,name):
+    pending=_pending_name(name)
+    flags=os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC
+    try:
+        try:
+            handle=os.open(pending,flags|os.O_CREAT|os.O_EXCL,0o600,dir_fd=fd)
+        except FileExistsError:
+            handle=os.open(pending,flags,dir_fd=fd)
+    except OSError as exc:
+        raise QueueUnavailable('encrypted replica pending publication unavailable') from exc
+    try:
+        try:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES,errno.EAGAIN,errno.EWOULDBLOCK):
+                raise QueueUnavailable('encrypted replica publication already in progress') from exc
+            raise QueueUnavailable('encrypted replica publication lock unavailable') from exc
+        info=os.fstat(handle)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+            or info.st_mode&0o022 or info.st_nlink!=1
+            or info.st_size>MAX_ENCRYPTED_BYTES
+        ):
+            raise QueueUnavailable('encrypted replica pending publication custody invalid')
+        return handle
+    except BaseException:
+        os.close(handle)
+        raise
+
+
+def _discard_pending_if_idle(fd,name):
+    pending=_pending_name(name)
+    try:
+        handle=os.open(pending,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise QueueUnavailable('encrypted replica pending publication unavailable') from exc
+    try:
+        try:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES,errno.EAGAIN,errno.EWOULDBLOCK):
+                return
+            raise QueueUnavailable('encrypted replica publication lock unavailable') from exc
+        info=os.fstat(handle)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+            or info.st_mode&0o022 or info.st_nlink!=1
+            or info.st_size>MAX_ENCRYPTED_BYTES
+        ):
+            raise QueueUnavailable('encrypted replica pending publication custody invalid')
+        os.unlink(pending,dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        os.close(handle)
+
+
+def _rename_noreplace(fd,source,target):
+    """Atomically publish within one directory without replacing an existing name."""
+    libc=ctypes.CDLL(None,use_errno=True)
+    renameat2=getattr(libc,'renameat2',None)
+    if renameat2 is None:
+        raise QueueUnavailable('atomic no-replace rename is unavailable')
+    renameat2.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+    renameat2.restype=ctypes.c_int
+    result=renameat2(fd,os.fsencode(source),fd,os.fsencode(target),1)
+    if result==0:
+        return
+    error=ctypes.get_errno()
+    if error==errno.EEXIST:
+        raise FileExistsError(error,os.strerror(error),target)
+    raise OSError(error,os.strerror(error),target)
+
+
 def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,encryption_key,after):
-    env={'schema':_SCHEMA,'source_binding':source_binding,'archive_binding':archive_binding,'replica_id':replica_id,'start_after':after,'nonce':base64.b64encode(secrets.token_bytes(12)).decode(),'ciphertext':''}
-    nonce=base64.b64decode(env['nonce']);env['ciphertext']=base64.b64encode(AESGCM(encryption_key).encrypt(nonce,raw,_aad(source_binding,archive_binding,replica_id,after))).decode();encoded=_canonical(env).encode()
-    try:f=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
-    except FileExistsError:
+    pending=_pending_name(name)
+    try:
+        os.stat(name,dir_fd=fd,follow_symlinks=False)
+    except FileNotFoundError:
+        final_exists=False
+    else:
+        final_exists=True
+    if final_exists:
         existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
-        if existing!=raw:raise QueueUnavailable('existing encrypted replica plaintext differs')
+        if existing!=raw:
+            raise QueueUnavailable('existing encrypted replica plaintext differs')
+        os.fsync(fd)
+        _discard_pending_if_idle(fd,name)
         return False
-    with os.fdopen(f,'wb') as stream:
-        stream.write(encoded);stream.flush();os.fsync(stream.fileno())
-    if _read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)!=raw:raise QueueUnavailable('encrypted replica write readback mismatch')
-    os.fsync(fd)
-    return True
+
+    handle=_locked_pending(fd,name)
+    try:
+        info=os.fstat(handle)
+        if info.st_nlink!=1:
+            raise QueueUnavailable('encrypted replica pending object unexpectedly linked')
+        env={'schema':_SCHEMA,'source_binding':source_binding,'archive_binding':archive_binding,'replica_id':replica_id,'start_after':after,'nonce':base64.b64encode(secrets.token_bytes(12)).decode(),'ciphertext':''}
+        nonce=base64.b64decode(env['nonce'])
+        env['ciphertext']=base64.b64encode(AESGCM(encryption_key).encrypt(nonce,raw,_aad(source_binding,archive_binding,replica_id,after))).decode()
+        encoded=_canonical(env).encode()
+        os.ftruncate(handle,0)
+        os.lseek(handle,0,os.SEEK_SET)
+        _write_all(handle,encoded)
+        os.fsync(handle)
+        if _read_encrypted(fd,pending,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)!=raw:
+            raise QueueUnavailable('encrypted replica pending readback mismatch')
+        opened=os.fstat(handle)
+        named=os.stat(pending,dir_fd=fd,follow_symlinks=False)
+        if (opened.st_dev,opened.st_ino)!=(named.st_dev,named.st_ino):
+            raise QueueUnavailable('encrypted replica pending object changed')
+        try:
+            _rename_noreplace(fd,pending,name)
+            created=True
+        except FileExistsError:
+            existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
+            if existing!=raw:
+                raise QueueUnavailable('concurrent encrypted replica plaintext differs')
+            created=False
+            os.unlink(pending,dir_fd=fd)
+        os.fsync(fd)
+        return created
+    finally:
+        os.close(handle)
 
 
 
@@ -141,7 +271,7 @@ def verify_encrypted_replica(replica,*,source_binding,source_key,key,cursor,head
     check();stats=[0,0];plain_bytes=0;count=0
     def read(fd,name,after):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after,stats=stats)
     with _directory(replica) as fd:
-        for _,_,_,_,raw in _walk(fd,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read):count+=1;plain_bytes+=len(raw)
+        for _,_,_,_,raw in _walk(fd,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read,allow_pending=True):count+=1;plain_bytes+=len(raw)
     p={'schema':_RECEIPT_SCHEMA,'archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'segments':count,'encrypted_file_bytes':stats[0],'ciphertext_bytes':stats[1],'plaintext_bytes':plain_bytes,'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
     check()
     return {'payload':p,'mac':_mac(key,_RECEIPT_SCHEMA,p)}
@@ -159,29 +289,142 @@ def validate_encrypted_replica_receipt(receipt,replica,*,source_binding,source_k
 
 
 def import_encrypted_replica(replica,destination,*,source_binding,source_key,key,cursor,head,replica_id,encryption_key,authorize,authorize_import):
-    if authorize_import(source_binding,str(destination),cursor,head) is not True:raise QueueUnavailable('encrypted replica import unauthorized')
-    verify_encrypted_replica(replica,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,encryption_key=encryption_key,authorize=authorize)
-    binding=_policy(source_binding,source_key,key,cursor,head,replica_id);dest=Path(destination)
-    if not dest.is_absolute() or dest.resolve()==Path(replica).resolve():raise ValueError('independent local import destination required')
-    dest.mkdir(mode=0o700,exist_ok=False);path=dest/'catalog.db';f=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600);os.close(f);c=sqlite3.connect(path);c.execute('PRAGMA synchronous=FULL')
-    c.execute('CREATE TABLE archive_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,head TEXT NOT NULL,segments INTEGER NOT NULL)')
-    c.execute('CREATE TABLE archive_segment(start_after INTEGER PRIMARY KEY,through INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL UNIQUE,previous TEXT NOT NULL)')
-    stats=[0,0];count=0
+    """Import ciphertext into a private local archive, resuming exact partial imports.
+
+    Segment files are published atomically before their SQLite catalog rows.
+    A crash therefore leaves either a verified orphan file or a committed row;
+    retry verifies and reuses exact bytes. It never overwrites a differing file.
+    """
+    dest=Path(destination)
+    if authorize_import(source_binding,str(dest),cursor,head) is not True:
+        raise QueueUnavailable('encrypted replica import unauthorized')
+    verified=verify_encrypted_replica(
+        replica,source_binding=source_binding,source_key=source_key,key=key,
+        cursor=cursor,head=head,replica_id=replica_id,
+        encryption_key=encryption_key,authorize=authorize,
+    )
+    binding=_policy(source_binding,source_key,key,cursor,head,replica_id)
+    if not dest.is_absolute() or dest.resolve()==Path(replica).resolve():
+        raise ValueError('independent local import destination required')
+    if dest.exists():
+        info=dest.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+            raise QueueUnavailable('encrypted import destination custody invalid')
+    else:
+        dest.mkdir(mode=0o700,exist_ok=False)
+    path=dest/'catalog.db'
+    if not path.exists():
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        os.close(fd)
+    else:
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:
+            raise QueueUnavailable('encrypted import catalog custody invalid')
+    c=sqlite3.connect(path,timeout=3,isolation_level=None)
+    c.row_factory=sqlite3.Row
+    expected_segments=verified['payload']['segments']
     def check():
-        if authorize(source_binding,str(replica),replica_id,cursor,head) is not True or authorize_import(source_binding,str(dest),cursor,head) is not True:raise QueueUnavailable('encrypted replica import authorization revoked')
-    def read(fd,name,after):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after,stats=stats)
+        if authorize(source_binding,str(replica),replica_id,cursor,head) is not True:
+            raise QueueUnavailable('encrypted replica import authorization revoked')
+        if authorize_import(source_binding,str(dest),cursor,head) is not True:
+            raise QueueUnavailable('encrypted replica import authorization revoked')
+    def read(fd,name,after):
+        return _read_encrypted(
+            fd,name,source_binding=source_binding,archive_binding=binding,
+            replica_id=replica_id,encryption_key=encryption_key,
+            expected_after=after,
+        )
+    def publish_imported(fd,name,raw):
+        try:
+            existing=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+        except FileNotFoundError:
+            existing=None
+        if existing is not None:
+            with os.fdopen(existing,'rb') as stream:
+                info=os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1 or info.st_size!=len(raw):
+                    raise QueueUnavailable('existing imported segment custody invalid')
+                if stream.read(len(raw)+1)!=raw:
+                    raise QueueUnavailable('existing imported segment bytes differ')
+            return False
+        temporary_fd,temporary=tempfile.mkstemp(prefix='.encrypted-import-',dir=dest.parent)
+        try:
+            os.fchmod(temporary_fd,0o600)
+            with os.fdopen(temporary_fd,'wb') as stream:
+                stream.write(raw);stream.flush();os.fsync(stream.fileno())
+            try:
+                os.link(temporary,name,dst_dir_fd=fd,follow_symlinks=False)
+            except FileExistsError:
+                return publish_imported(fd,name,raw)
+            os.fsync(fd)
+            return True
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
     try:
+        c.execute('PRAGMA synchronous=FULL')
+        if c.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
+            raise QueueUnavailable('encrypted import catalog integrity')
+        existing={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        if not existing:
+            c.execute('CREATE TABLE archive_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,head TEXT NOT NULL,segments INTEGER NOT NULL)')
+            c.execute('CREATE TABLE archive_segment(start_after INTEGER PRIMARY KEY,through INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL UNIQUE,previous TEXT NOT NULL)')
+        elif existing!={'archive_checkpoint','archive_segment'}:
+            raise QueueUnavailable('unrelated encrypted import catalog')
+        checkpoint=c.execute('SELECT * FROM archive_checkpoint WHERE id=1').fetchone()
+        segment_rows=c.execute('SELECT count(*) FROM archive_segment').fetchone()[0]
+        if checkpoint is None:
+            if segment_rows:
+                raise QueueUnavailable('encrypted import catalog has rows without checkpoint')
+        elif (
+            tuple(checkpoint)!=(1,binding,cursor,head,expected_segments)
+            or segment_rows!=expected_segments
+        ):
+            raise QueueUnavailable('encrypted import checkpoint conflicts with requested anchor')
+        c.execute('BEGIN IMMEDIATE')
+        count=0
+        expected_names={'catalog.db'}
         with _directory(replica) as src,_directory(dest) as dst:
-            for after,through,digest,previous,raw in _walk(src,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read):
-                f=os.open(_name(after),os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=dst)
-                with os.fdopen(f,'wb') as out:out.write(raw);out.flush();os.fsync(out.fileno())
-                c.execute('INSERT INTO archive_segment VALUES(?,?,?,?)',(after,through,digest,previous));count+=1
+            for after,through,digest,previous,raw in _walk(
+                src,source_binding=source_binding,source_key=source_key,key=key,
+                cursor=cursor,head=head,replica_id=replica_id,check=check,
+                read_segment=read,allow_pending=True,
+            ):
+                publish_imported(dst,_name(after),raw)
+                expected_names.add(_name(after))
+                old=c.execute(
+                    'SELECT through,digest,previous FROM archive_segment WHERE start_after=?',
+                    (after,),
+                ).fetchone()
+                expected=(through,digest,previous)
+                if old is not None and tuple(old)!=expected:
+                    raise QueueUnavailable('encrypted import segment catalog conflict')
+                if old is None:
+                    c.execute('INSERT INTO archive_segment VALUES(?,?,?,?)',(after,through,digest,previous))
+                count+=1
             os.fsync(dst)
+        if count!=expected_segments or c.execute('SELECT count(*) FROM archive_segment').fetchone()[0]!=expected_segments:
+            raise QueueUnavailable('encrypted import segment count mismatch')
+        if checkpoint is None:
+            c.execute('INSERT INTO archive_checkpoint VALUES(1,?,?,?,?)',(binding,cursor,head,count))
         check()
-        c.execute('INSERT INTO archive_checkpoint VALUES(1,?,?,?,?)',(binding,cursor,head,count));c.commit()
-    except BaseException:c.rollback();raise
-    finally:c.close()
+        c.commit()
+    except BaseException:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+    if set(os.listdir(dest))!=expected_names:
+        raise QueueUnavailable('encrypted import destination has unexpected files')
     dirfd=os.open(dest,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:os.fsync(dirfd)
-    finally:os.close(dirfd)
-    reader=GraphArchiveReader(dest,source_binding=source_binding,source_key=source_key,key=key,authorize=lambda _:authorize_import(source_binding,str(dest),cursor,head) is True,expected_cursor=cursor,expected_head=head);reader.audit();return reader
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+    reader=GraphArchiveReader(
+        dest,source_binding=source_binding,source_key=source_key,key=key,
+        authorize=lambda _:authorize_import(source_binding,str(dest),cursor,head) is True,
+        expected_cursor=cursor,expected_head=head,
+    )
+    reader.audit()
+    return reader
