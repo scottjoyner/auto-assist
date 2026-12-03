@@ -142,3 +142,40 @@ def inspect_launch_fingerprint(actual: str, expected: str) -> dict:
         "expected_sha256": expected if isinstance(expected, str) else None,
         "matches": valid,
     }
+
+    
+def inspect_gpu_memory(
+    vram_total_bytes: object,
+    vram_used_bytes: object,
+    gtt_total_bytes: object,
+    gtt_used_bytes: object,
+) -> dict[str, object]:
+    """Report available dedicated VRAM and shared GTT; reject invalid counters."""
+    counters = (
+        vram_total_bytes,
+        vram_used_bytes,
+        gtt_total_bytes,
+        gtt_used_bytes,
+    )
+    if not all(type(value) is int and value >= 0 for value in counters):
+        return {"status": "HOLD", "reasons": ["GPU_MEMORY_METRICS_INVALID"]}
+    vram_total, vram_used, gtt_total, gtt_used = (
+        int(value) for value in counters
+    )
+    if (
+        vram_total == 0
+        or gtt_total == 0
+        or vram_used > vram_total
+        or gtt_used > gtt_total
+    ):
+        return {"status": "HOLD", "reasons": ["GPU_MEMORY_METRICS_INVALID"]}
+    return {
+        "status": "PASS",
+        "vram_total_bytes": vram_total,
+        "vram_used_bytes": vram_used,
+        "vram_available_bytes": vram_total - vram_used,
+        "gtt_total_bytes": gtt_total,
+        "gtt_used_bytes": gtt_used,
+        "gtt_available_bytes": gtt_total - gtt_used,
+        "reasons": [],
+    }
