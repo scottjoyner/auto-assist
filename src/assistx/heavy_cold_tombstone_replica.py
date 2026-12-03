@@ -585,6 +585,16 @@ def verify_cold_replica(
     root = Path(replica_root)
     if not root.is_absolute():
         raise ValueError("replica root must be absolute")
+    if (
+        expected_manifest_sha256 is not None
+        and not _is_digest(expected_manifest_sha256)
+    ):
+        raise ValueError("expected_manifest_sha256 must be a SHA-256 digest")
+    if (
+        expected_receipt_sha256 is not None
+        and not _is_digest(expected_receipt_sha256)
+    ):
+        raise ValueError("expected_receipt_sha256 must be a SHA-256 digest")
     raw, receipt = _load_receipt(root, replica_id)
     receipt_digest = hashlib.sha256(raw).hexdigest()
     if expected_receipt_sha256 is not None and receipt_digest != expected_receipt_sha256:
