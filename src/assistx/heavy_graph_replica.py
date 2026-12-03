@@ -56,10 +56,10 @@ def _policy(source_binding,source_key,key,cursor,head,replica_id):
     if not isinstance(source_binding,str) or not _HEX.fullmatch(source_binding) or not isinstance(source_key,bytes) or len(source_key)<32 or not isinstance(key,bytes) or len(key)<32 or hmac.compare_digest(key,source_key) or type(cursor) is not int or not 0<=cursor<=2**63-1 or not isinstance(head,str) or not _HEX.fullmatch(head) or (cursor==0)!=(head==ZERO) or not isinstance(replica_id,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',replica_id):raise ValueError('invalid replica policy')
     return _mac(key,'heavy-archive-binding.v1',{'source':source_binding})
 
-def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check):
-    binding=_policy(source_binding,source_key,key,cursor,head,replica_id);after=0;previous=ZERO
+def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check,read_segment=None):
+    binding=_policy(source_binding,source_key,key,cursor,head,replica_id);after=0;previous=ZERO;expected_names=set()
     while after<cursor:
-        check();raw=_read(fd,_name(after))
+        check();name=_name(after);expected_names.add(name);raw=_read(fd,name) if read_segment is None else read_segment(fd,name)
         try:
             env=json.loads(raw);p=env['payload']
             if set(env)!={'payload','mac'} or _canonical(env).encode()!=raw or not isinstance(p,dict) or not isinstance(env['mac'],str) or not hmac.compare_digest(env['mac'],_mac(key,'heavy-archive-segment.v1',p)) or set(p)!={'schema','binding','after','through','previous','batches'} or p['schema']!='heavy-archive-segment.v1' or p['binding']!=binding or type(p['after']) is not int or p['after']!=after or p['previous']!=previous or not isinstance(p['batches'],list) or not 1<=len(p['batches'])<=MAX_BATCHES:raise ValueError('segment')
@@ -75,6 +75,7 @@ def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check):
         digest=hashlib.sha256(raw).hexdigest();check();yield after,n,digest,previous,raw
         after=n;previous=digest
     if (after,previous)!=(cursor,head):raise QueueUnavailable('replica trusted head mismatch')
+    if set(os.listdir(fd))!=expected_names:raise QueueUnavailable('replica contains missing or unexpected segment files')
     check()
 
 def replicate_archive(reader,replica,*,replica_id,authorize):

@@ -17,7 +17,7 @@ from .heavy_staging_retention import reclaim_archived_staging_segment
 from .heavy_task_queue import QueueUnavailable
 
 
-def reclaim_replica_backed_segment(target,reader,*,replica,replica_id,receipt,authorize_replica,authorize_retention):
+def reclaim_replica_backed_segment(target,reader,*,replica,replica_id,receipt,authorize_replica,authorize_retention,receipt_validator=None):
     """Reclaim one segment in one isolated store, or leave it unchanged.
 
     The receipt is evidence, not permission. Both independent policy callbacks
@@ -39,9 +39,10 @@ def reclaim_replica_backed_segment(target,reader,*,replica,replica_id,receipt,au
     def policy(who,where,archive_binding,cursor,head):
         if (who,where,archive_binding,cursor,head)!=(identity,str(target_path),reader.binding,reader.cursor,reader.head):return False
         return authorize_retention(layer,who,where,archive_binding,cursor,head,str(path),replica_id) is True
+    validator=validate_replica_receipt if receipt_validator is None else receipt_validator
     def check():
         if not policy(identity,str(target_path),reader.binding,reader.cursor,reader.head):raise QueueUnavailable('replica-backed retention not authorized')
-        try:result=validate_replica_receipt(receipt,path,**args)
+        try:result=validator(receipt,path,**args)
         except OSError as exc:raise QueueUnavailable('replica unavailable during retention') from exc
         if result['status']!='verified' or result['cursor']!=reader.cursor or result['head']!=reader.head:raise QueueUnavailable('replica readback unconfirmed')
         return True
@@ -50,7 +51,7 @@ def reclaim_replica_backed_segment(target,reader,*,replica,replica_id,receipt,au
     return {**result,'replica_readback_verified':True,'replica_id':replica_id,'production_retention_authorized':False}
 
 
-def reclaim_replica_backed_pair(delivery,sink,reader,*,replica,replica_id,receipt,authorize_replica,authorize_retention,max_segments=1):
+def reclaim_replica_backed_pair(delivery,sink,reader,*,replica,replica_id,receipt,authorize_replica,authorize_retention,max_segments=1,receipt_validator=None):
     """Advance inbox and graph staging over the same sealed segment.
 
     The two SQLite databases cannot share one atomic commit. This coordinator
@@ -86,8 +87,8 @@ def reclaim_replica_backed_pair(delivery,sink,reader,*,replica,replica_id,receip
             if ir['archive_head']!=sr['archive_head'] or ir['archive_binding']!=sr['archive_binding']:raise QueueUnavailable('paired retention checkpoint disagreement')
             previous=ir['archive_head'] or ZERO;through,digest=next_segment(a,previous)
             # Each operation independently rechecks the exact NAS receipt.
-            reclaim_replica_backed_segment(delivery,reader,replica=replica,replica_id=replica_id,receipt=receipt,authorize_replica=authorize_replica,authorize_retention=authorize_retention)
-            reclaim_replica_backed_segment(sink,reader,replica=replica,replica_id=replica_id,receipt=receipt,authorize_replica=authorize_replica,authorize_retention=authorize_retention)
+            reclaim_replica_backed_segment(delivery,reader,replica=replica,replica_id=replica_id,receipt=receipt,authorize_replica=authorize_replica,authorize_retention=authorize_retention,receipt_validator=receipt_validator)
+            reclaim_replica_backed_segment(sink,reader,replica=replica,replica_id=replica_id,receipt=receipt,authorize_replica=authorize_replica,authorize_retention=authorize_retention,receipt_validator=receipt_validator)
             ir2,sr2=state()
             if any(x['through']!=through or x['archive_binding']!=reader.binding or x['archive_head']!=digest for x in (ir2,sr2)):raise QueueUnavailable('paired retention commit did not converge')
             completed+=1
@@ -98,7 +99,7 @@ def reclaim_replica_backed_pair(delivery,sink,reader,*,replica,replica_id,receip
         expected_through,expected_digest=next_segment(low['through'],low['archive_head'] or ZERO)
         if high['through']!=expected_through or high['archive_binding']!=reader.binding or high['archive_head']!=expected_digest:raise QueueUnavailable('paired retention lead is not the next exact archive segment')
         target=sink if a>b else delivery
-        reclaim_replica_backed_segment(target,reader,replica=replica,replica_id=replica_id,receipt=receipt,authorize_replica=authorize_replica,authorize_retention=authorize_retention)
+        reclaim_replica_backed_segment(target,reader,replica=replica,replica_id=replica_id,receipt=receipt,authorize_replica=authorize_replica,authorize_retention=authorize_retention,receipt_validator=receipt_validator)
         ir2,sr2=state()
         if ir2['through']!=sr2['through'] or ir2['archive_head']!=sr2['archive_head']:raise QueueUnavailable('paired retention resume failed to converge')
         reconciled+=1
