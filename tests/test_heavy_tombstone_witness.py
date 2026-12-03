@@ -421,3 +421,17 @@ def test_rejects_receipt_from_unpinned_key_id():
     ).decode("ascii")
     with pytest.raises(QueueUnavailable, match="envelope mismatch"):
         verify_signed_receipt(_canonical(envelope), pinned_key=key)
+
+
+
+def test_rejects_boolean_and_overflow_checkpoint_counters():
+    _, key, witness, _, current = setup()
+    payload = candidate(current, [])
+    payload["sequence"] = 1 << 63
+    with pytest.raises(QueueUnavailable, match="payload fields invalid"):
+        publish_successor(witness, payload, pinned_key=key)
+
+    payload = candidate(current, [])
+    payload["partition_counts"]["00"] = True
+    with pytest.raises(QueueUnavailable, match="partition inventory invalid"):
+        publish_successor(witness, payload, pinned_key=key)
