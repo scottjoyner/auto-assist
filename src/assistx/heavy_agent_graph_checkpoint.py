@@ -23,6 +23,7 @@ from .heavy_agent_supervisor import Completion
 from .heavy_agent_graph_partition import PartitionPlan
 
 _SHA=re.compile(r"[0-9a-f]{64}")
+_ARTIFACT=re.compile(r"sha256:[0-9a-f]{64}")
 _INVOCATION="__invocation__"
 _MAX_DB_EVENT=2*1024*1024
 
@@ -40,11 +41,13 @@ class PartitionCheckpoint:
     """Owner-provisioned, append-only hash-chained checkpoint.
 
     The checkpoint identity binds contract, grant, principal, complete plan,
-    profile, exact model identifier and tokenizer. The caller supplies a pre-created private
-    directory (0700). The SQLite file is created with mode 0600.
+    profile, exact model identifier, owner-attested artifact fingerprint and
+    tokenizer. The caller supplies a pre-created private directory (0700).
+    The SQLite file is created with mode 0600.
     """
     def __init__(self,directory,*,contract_sha256,grant_sha256,principal,
-                 plan,model_identifier,initialize=False,clock_ms=None):
+                 plan,model_identifier,model_artifact_fingerprint,
+                 initialize=False,clock_ms=None):
         root=Path(directory)
         if (not root.is_absolute() or root.is_symlink()
             or not isinstance(plan,PartitionPlan)
@@ -52,7 +55,9 @@ class PartitionCheckpoint:
             or not isinstance(grant_sha256,str) or not _SHA.fullmatch(grant_sha256)
             or not isinstance(principal,str) or not principal
             or not isinstance(model_identifier,str) or not model_identifier.strip()
-            or model_identifier!=model_identifier.strip() or len(model_identifier)>512):
+            or model_identifier!=model_identifier.strip() or len(model_identifier)>512
+            or not isinstance(model_artifact_fingerprint,str)
+            or not _ARTIFACT.fullmatch(model_artifact_fingerprint)):
             raise PartitionCheckpointHold("invalid private checkpoint identity")
         try:st=root.stat()
         except OSError as exc:raise PartitionCheckpointHold("checkpoint directory unavailable") from exc
@@ -63,13 +68,14 @@ class PartitionCheckpoint:
         self._thread_lock=RLock()
         self.clock_ms=clock_ms or (lambda:int(time.time()*1000))
         self.identity={
-            "schema":"graph-partition-checkpoint.v2",
+            "schema":"graph-partition-checkpoint.v3",
             "contract_sha256":contract_sha256,
             "grant_sha256":grant_sha256,
             "principal_sha256":_sha(principal),
             "plan_sha256":plan.plan_sha256,
             "profile_id":plan.profile_id,
             "model_identifier_sha256":_sha(model_identifier),
+            "model_artifact_fingerprint":model_artifact_fingerprint,
             "tokenizer_identity":plan.tokenizer_identity,
             "context_limit":plan.context_limit,
             "reserve":plan.reserve,

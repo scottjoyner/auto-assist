@@ -280,11 +280,14 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
                            token_sequence_sha256,count_tokens,
                            broker,review_fragment,review_aggregate,store,parallel,
                            vram_bytes,reserve_bytes,seconds=300,context_reserve=1024,
-                           checkpoint=None,clock=None):
+                           checkpoint=None,model_artifact_fingerprint=None,clock=None):
     """Execute exact, bounded fan-out; independently verify every fragment and aggregate.
 
     profiles must contain exactly the qualified profile whose token counts
-    produced the plan. A mismatch is a hard hold, not a retokenize-and-guess.
+    produced the plan. For checkpointed execution, model_artifact_fingerprint
+    must come from the owner-attested RuntimePin; this workflow binds that
+    fingerprint but does not independently hash the model file. A mismatch is
+    a hard hold, not a retokenize-and-guess.
     """
     clock=clock if clock is not None else lambda:int(time.time()*1000)
     if (not isinstance(contract,Contract) or not isinstance(plan,PartitionPlan)
@@ -299,7 +302,9 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
         or not callable(authorize) or not callable(count_tokens) or not callable(broker)
         or not callable(review_fragment) or not callable(review_aggregate)
         or not callable(getattr(store,"put",None))
-        or checkpoint is not None and not callable(getattr(store,"_load",None))):
+        or checkpoint is not None and (not callable(getattr(store,"_load",None))
+            or not isinstance(model_artifact_fingerprint,str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}",model_artifact_fingerprint))):
         raise PlanRejected("invalid partition execution budget")
     _pages,_key,expected_ids=_validate_plan(contract,bound,plan)
     g=bound.grant
@@ -314,6 +319,7 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
             or identity["plan_sha256"]!=plan.plan_sha256
             or identity["profile_id"]!=plan.profile_id
             or identity["model_identifier_sha256"]!=_sha(profiles[0].model)
+            or identity["model_artifact_fingerprint"]!=model_artifact_fingerprint
             or identity["tokenizer_identity"]!=plan.tokenizer_identity
             or identity["task_ids"]!=[f.work.task_id for f in plan.fragments]):
             raise PlanRejected("partition checkpoint identity mismatch")
@@ -352,7 +358,10 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
             or bundle.get("aggregate_sha256")!=final["aggregate_sha256"]
             or digest(bundle.get("aggregate"))!=final["aggregate_sha256"]
             or bundle.get("status")!=final["status"]
-            or bundle.get("execution",{}).get("admission_granted") is not False):
+            or bundle.get("execution",{}).get("admission_granted") is not False
+            or bundle.get("execution",{}).get("model")!=profiles[0].model
+            or bundle.get("execution",{}).get("model_artifact_fingerprint")!=model_artifact_fingerprint
+            or bundle.get("execution",{}).get("tokenizer_identity")!=plan.tokenizer_identity):
             raise PlanRejected("finalized checkpoint delivery identity mismatch")
         return {"status":final["status"],"contract_sha256":contract.fingerprint,
             "plan_sha256":plan.plan_sha256,"aggregate_sha256":final["aggregate_sha256"],
@@ -640,6 +649,7 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
         "execution":{"profile_id":outcome["profile_id"],"model":outcome["model"],
             "parallel_requested":parallel,"parallel_max_observed":max_active,
             "tokenizer_identity":plan.tokenizer_identity,
+            "model_artifact_fingerprint":model_artifact_fingerprint,
             "context_per_slot":outcome["context_per_slot"],
             "completion_count":sum(1 for r in fragment_rows if r.get("slot_receipt")),
             "checkpointed":checkpoint is not None,"recovered_fragments":recovered_fragments,

@@ -66,7 +66,8 @@ def setup(tmp_path,*,kind="trace",parallel=2):
         token_sequence_sha256=lambda w:hashlib.sha256(w.prompt.encode()).hexdigest(),
         count_tokens=count,broker=broker,review_fragment=review_fragment,
         review_aggregate=review_aggregate,store=DeliveryStore(tmp_path),parallel=parallel,
-        vram_bytes=2000000,reserve_bytes=100000,seconds=30,clock=lambda:1500)
+        vram_bytes=2000000,reserve_bytes=100000,seconds=30,clock=lambda:1500,
+        model_artifact_fingerprint="sha256:"+"c"*64)
     return args,flags,metrics
 
 def test_parallel_fragments_independently_reviewed_and_aggregated(tmp_path):
@@ -81,6 +82,7 @@ def test_parallel_fragments_independently_reviewed_and_aggregated(tmp_path):
     assert len(bundle["aggregate"]["covered_record_ids"])==101
     assert bundle["aggregate"]["freshness_verified"] is False
     assert bundle["aggregate"]["global_completion_claim"] is False
+    assert bundle["execution"]["model_artifact_fingerprint"]==args["model_artifact_fingerprint"]
 
 @pytest.mark.parametrize("kind",["trace","neighbor"])
 def test_both_graph_record_types_execute_with_exact_coverage(tmp_path,kind):
@@ -246,6 +248,7 @@ def _checkpoint(tmp_path,args):
     return PartitionCheckpoint(root,contract_sha256=args["contract"].fingerprint,
         grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
         plan=args["plan"],model_identifier=args["profiles"][0].model,
+        model_artifact_fingerprint=args["model_artifact_fingerprint"],
         initialize=True,clock_ms=lambda:1500)
 
 def _reopen_checkpoint(tmp_path,args):
@@ -254,6 +257,7 @@ def _reopen_checkpoint(tmp_path,args):
         contract_sha256=args["contract"].fingerprint,
         grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
         plan=args["plan"],model_identifier=args["profiles"][0].model,
+        model_artifact_fingerprint=args["model_artifact_fingerprint"],
         initialize=False,clock_ms=lambda:1500)
 
 
@@ -272,6 +276,7 @@ def test_checkpoint_writes_a_durable_dispatch_fence_and_finalizes(tmp_path):
     assert recovered["reused"] is True
     assert recovered["fresh_verification"] is False
     assert recovered["delivery"]["bundle_sha256"]==result["delivery"]["bundle_sha256"]
+    assert recovered["execution"]["model_artifact_fingerprint"]==args["model_artifact_fingerprint"]
     assert metrics["dispatch"]==dispatched
 
 def test_checkpoint_in_flight_after_crash_never_dispatches_again(tmp_path):
@@ -302,10 +307,11 @@ def test_checkpoint_in_flight_survives_abrupt_process_exit_and_blocks_retry(tmp_
     child="""
 import os,pickle,sys
 from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint
-root,plan_path,contract,grant,principal,model,task=sys.argv[1:]
+root,plan_path,contract,grant,principal,model,artifact,task=sys.argv[1:]
 with open(plan_path,'rb') as stream: plan=pickle.load(stream)
 checkpoint=PartitionCheckpoint(root,contract_sha256=contract,grant_sha256=grant,
-    principal=principal,plan=plan,model_identifier=model,initialize=False)
+    principal=principal,plan=plan,model_identifier=model,
+    model_artifact_fingerprint=artifact,initialize=False)
 checkpoint.mark_in_flight(task)
 os._exit(73)
 """
@@ -313,12 +319,14 @@ os._exit(73)
     env["PYTHONPATH"]=str(root/"src")+os.pathsep+env.get("PYTHONPATH","")
     exited=subprocess.run([sys.executable,"-c",child,str(checkpoint.root),str(plan_path),
         args["contract"].fingerprint,args["bound"].grant.fingerprint,args["principal"],
-        args["profiles"][0].model,task],cwd=root,env=env,capture_output=True,text=True,timeout=10)
+        args["profiles"][0].model,args["model_artifact_fingerprint"],task],
+        cwd=root,env=env,capture_output=True,text=True,timeout=10)
     assert exited.returncode==73,exited.stderr
     args["checkpoint"]=PartitionCheckpoint(checkpoint.root,
         contract_sha256=args["contract"].fingerprint,
         grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
         plan=args["plan"],model_identifier=args["profiles"][0].model,
+        model_artifact_fingerprint=args["model_artifact_fingerprint"],
         initialize=False,clock_ms=lambda:1500)
     with pytest.raises(PlanRejected,match="unresolved"):
         run_partition_workflow(**args)
@@ -419,7 +427,8 @@ def test_checkpoint_plan_identity_and_hash_chain_are_enforced(tmp_path):
     with pytest.raises(PartitionCheckpointHold):
         PartitionCheckpoint(checkpoint.root,contract_sha256="f"*64,
             grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
-            plan=args["plan"],model_identifier=args["profiles"][0].model)
+            plan=args["plan"],model_identifier=args["profiles"][0].model,
+            model_artifact_fingerprint=args["model_artifact_fingerprint"])
     with sqlite3.connect(checkpoint.path) as db:
         db.execute("DROP TRIGGER events_no_update")
         db.execute("UPDATE events SET payload='{}' WHERE sequence=2")
@@ -503,6 +512,14 @@ def test_checkpoint_model_identity_is_bound_even_when_profile_id_is_reused(tmp_p
         run_partition_workflow(**args)
     assert metrics["dispatch"]==0
 
+def test_checkpoint_artifact_fingerprint_is_bound_even_when_model_alias_is_reused(tmp_path):
+    from assistx.heavy_agent_supervisor import PlanRejected
+    args,flags,metrics=setup(tmp_path)
+    args["checkpoint"]=_checkpoint(tmp_path,args)
+    args["model_artifact_fingerprint"]="sha256:"+"d"*64
+    with pytest.raises(PlanRejected,match="checkpoint identity mismatch"):
+        run_partition_workflow(**args)
+    assert metrics["dispatch"]==0
 
 def test_checkpoint_refuses_receiptless_in_flight_to_not_dispatched(tmp_path):
     from assistx.heavy_agent_graph_checkpoint import PartitionCheckpointHold
