@@ -61,3 +61,22 @@ def test_benchmark_restore_smoke_and_preflight_hold(tmp_path):
     result=module.run(tmp_path/'smoke',3,guard=lambda:True,restore=True)
     assert result['archive_restore']['cursor']==9 and result['archive_restore']['content_audit']=='verified'
     assert result['archive_restore']['source_unavailable_during_restore'] and result['archive_restore']['synthetic_keys_ephemeral']
+
+
+
+def test_restore_accepts_million_event_bounded_capacity_without_raising_hot_limit(queue):
+    _,_,s,root=setup(queue)
+    a=open_archive(s,root)
+    a.tick()
+    r=reader(a,s)
+    dest=queue.path.parent/'restore-large-capacity.db'
+    result=restore_archive(
+        r,dest,authorize=lambda *_:True,max_events=1_000_800,
+    )
+    assert result['cursor']==3
+    assert result['counts']['transition']==3
+    with pytest.raises(ValueError,match='capacity'):
+        restore_archive(
+            r,queue.path.parent/'restore-over-capacity.db',
+            authorize=ALLOW,max_events=1_080_001,
+        )

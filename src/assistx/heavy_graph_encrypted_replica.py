@@ -12,6 +12,7 @@ import os
 import secrets
 import sqlite3
 import stat
+import tempfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -159,29 +160,142 @@ def validate_encrypted_replica_receipt(receipt,replica,*,source_binding,source_k
 
 
 def import_encrypted_replica(replica,destination,*,source_binding,source_key,key,cursor,head,replica_id,encryption_key,authorize,authorize_import):
-    if authorize_import(source_binding,str(destination),cursor,head) is not True:raise QueueUnavailable('encrypted replica import unauthorized')
-    verify_encrypted_replica(replica,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,encryption_key=encryption_key,authorize=authorize)
-    binding=_policy(source_binding,source_key,key,cursor,head,replica_id);dest=Path(destination)
-    if not dest.is_absolute() or dest.resolve()==Path(replica).resolve():raise ValueError('independent local import destination required')
-    dest.mkdir(mode=0o700,exist_ok=False);path=dest/'catalog.db';f=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600);os.close(f);c=sqlite3.connect(path);c.execute('PRAGMA synchronous=FULL')
-    c.execute('CREATE TABLE archive_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,head TEXT NOT NULL,segments INTEGER NOT NULL)')
-    c.execute('CREATE TABLE archive_segment(start_after INTEGER PRIMARY KEY,through INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL UNIQUE,previous TEXT NOT NULL)')
-    stats=[0,0];count=0
+    """Import ciphertext into a private local archive, resuming exact partial imports.
+
+    Segment files are published atomically before their SQLite catalog rows.
+    A crash therefore leaves either a verified orphan file or a committed row;
+    retry verifies and reuses exact bytes. It never overwrites a differing file.
+    """
+    dest=Path(destination)
+    if authorize_import(source_binding,str(dest),cursor,head) is not True:
+        raise QueueUnavailable('encrypted replica import unauthorized')
+    verified=verify_encrypted_replica(
+        replica,source_binding=source_binding,source_key=source_key,key=key,
+        cursor=cursor,head=head,replica_id=replica_id,
+        encryption_key=encryption_key,authorize=authorize,
+    )
+    binding=_policy(source_binding,source_key,key,cursor,head,replica_id)
+    if not dest.is_absolute() or dest.resolve()==Path(replica).resolve():
+        raise ValueError('independent local import destination required')
+    if dest.exists():
+        info=dest.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+            raise QueueUnavailable('encrypted import destination custody invalid')
+    else:
+        dest.mkdir(mode=0o700,exist_ok=False)
+    path=dest/'catalog.db'
+    if not path.exists():
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        os.close(fd)
+    else:
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1:
+            raise QueueUnavailable('encrypted import catalog custody invalid')
+    c=sqlite3.connect(path,timeout=3,isolation_level=None)
+    c.row_factory=sqlite3.Row
+    expected_segments=verified['payload']['segments']
     def check():
-        if authorize(source_binding,str(replica),replica_id,cursor,head) is not True or authorize_import(source_binding,str(dest),cursor,head) is not True:raise QueueUnavailable('encrypted replica import authorization revoked')
-    def read(fd,name,after):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after,stats=stats)
+        if authorize(source_binding,str(replica),replica_id,cursor,head) is not True:
+            raise QueueUnavailable('encrypted replica import authorization revoked')
+        if authorize_import(source_binding,str(dest),cursor,head) is not True:
+            raise QueueUnavailable('encrypted replica import authorization revoked')
+    def read(fd,name,after):
+        return _read_encrypted(
+            fd,name,source_binding=source_binding,archive_binding=binding,
+            replica_id=replica_id,encryption_key=encryption_key,
+            expected_after=after,
+        )
+    def publish_imported(fd,name,raw):
+        try:
+            existing=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+        except FileNotFoundError:
+            existing=None
+        if existing is not None:
+            with os.fdopen(existing,'rb') as stream:
+                info=os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077 or info.st_nlink!=1 or info.st_size!=len(raw):
+                    raise QueueUnavailable('existing imported segment custody invalid')
+                if stream.read(len(raw)+1)!=raw:
+                    raise QueueUnavailable('existing imported segment bytes differ')
+            return False
+        temporary_fd,temporary=tempfile.mkstemp(prefix='.encrypted-import-',dir=dest.parent)
+        try:
+            os.fchmod(temporary_fd,0o600)
+            with os.fdopen(temporary_fd,'wb') as stream:
+                stream.write(raw);stream.flush();os.fsync(stream.fileno())
+            try:
+                os.link(temporary,name,dst_dir_fd=fd,follow_symlinks=False)
+            except FileExistsError:
+                return publish_imported(fd,name,raw)
+            os.fsync(fd)
+            return True
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
     try:
+        c.execute('PRAGMA synchronous=FULL')
+        if c.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
+            raise QueueUnavailable('encrypted import catalog integrity')
+        existing={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        if not existing:
+            c.execute('CREATE TABLE archive_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,head TEXT NOT NULL,segments INTEGER NOT NULL)')
+            c.execute('CREATE TABLE archive_segment(start_after INTEGER PRIMARY KEY,through INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL UNIQUE,previous TEXT NOT NULL)')
+        elif existing!={'archive_checkpoint','archive_segment'}:
+            raise QueueUnavailable('unrelated encrypted import catalog')
+        checkpoint=c.execute('SELECT * FROM archive_checkpoint WHERE id=1').fetchone()
+        segment_rows=c.execute('SELECT count(*) FROM archive_segment').fetchone()[0]
+        if checkpoint is None:
+            if segment_rows:
+                raise QueueUnavailable('encrypted import catalog has rows without checkpoint')
+        elif (
+            tuple(checkpoint)!=(1,binding,cursor,head,expected_segments)
+            or segment_rows!=expected_segments
+        ):
+            raise QueueUnavailable('encrypted import checkpoint conflicts with requested anchor')
+        c.execute('BEGIN IMMEDIATE')
+        count=0
+        expected_names={'catalog.db'}
         with _directory(replica) as src,_directory(dest) as dst:
-            for after,through,digest,previous,raw in _walk(src,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read):
-                f=os.open(_name(after),os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=dst)
-                with os.fdopen(f,'wb') as out:out.write(raw);out.flush();os.fsync(out.fileno())
-                c.execute('INSERT INTO archive_segment VALUES(?,?,?,?)',(after,through,digest,previous));count+=1
+            for after,through,digest,previous,raw in _walk(
+                src,source_binding=source_binding,source_key=source_key,key=key,
+                cursor=cursor,head=head,replica_id=replica_id,check=check,
+                read_segment=read,
+            ):
+                publish_imported(dst,_name(after),raw)
+                expected_names.add(_name(after))
+                old=c.execute(
+                    'SELECT through,digest,previous FROM archive_segment WHERE start_after=?',
+                    (after,),
+                ).fetchone()
+                expected=(through,digest,previous)
+                if old is not None and tuple(old)!=expected:
+                    raise QueueUnavailable('encrypted import segment catalog conflict')
+                if old is None:
+                    c.execute('INSERT INTO archive_segment VALUES(?,?,?,?)',(after,through,digest,previous))
+                count+=1
             os.fsync(dst)
+        if count!=expected_segments or c.execute('SELECT count(*) FROM archive_segment').fetchone()[0]!=expected_segments:
+            raise QueueUnavailable('encrypted import segment count mismatch')
+        if checkpoint is None:
+            c.execute('INSERT INTO archive_checkpoint VALUES(1,?,?,?,?)',(binding,cursor,head,count))
         check()
-        c.execute('INSERT INTO archive_checkpoint VALUES(1,?,?,?,?)',(binding,cursor,head,count));c.commit()
-    except BaseException:c.rollback();raise
-    finally:c.close()
+        c.commit()
+    except BaseException:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+    if set(os.listdir(dest))!=expected_names:
+        raise QueueUnavailable('encrypted import destination has unexpected files')
     dirfd=os.open(dest,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:os.fsync(dirfd)
-    finally:os.close(dirfd)
-    reader=GraphArchiveReader(dest,source_binding=source_binding,source_key=source_key,key=key,authorize=lambda _:authorize_import(source_binding,str(dest),cursor,head) is True,expected_cursor=cursor,expected_head=head);reader.audit();return reader
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+    reader=GraphArchiveReader(
+        dest,source_binding=source_binding,source_key=source_key,key=key,
+        authorize=lambda _:authorize_import(source_binding,str(dest),cursor,head) is True,
+        expected_cursor=cursor,expected_head=head,
+    )
+    reader.audit()
+    return reader
