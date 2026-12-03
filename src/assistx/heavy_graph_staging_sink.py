@@ -28,12 +28,25 @@ class ExecutionGraphStagingSink:
             # Never attach this schema to an existing unrelated database.
             existing={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
             allowed={'staging_checkpoint','staging_node','staging_edge','staging_batch'}
-            if existing and existing!=allowed:raise QueueUnavailable('not an isolated graph staging database')
+            if existing and existing not in (allowed,allowed|{'staging_counts'}):raise QueueUnavailable('not an isolated graph staging database')
             c.execute('CREATE TABLE IF NOT EXISTS staging_checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,event_count INTEGER NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS staging_node (id TEXT PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS staging_edge (src TEXT NOT NULL,dst TEXT NOT NULL,relation TEXT NOT NULL,PRIMARY KEY(src,dst,relation),FOREIGN KEY(src) REFERENCES staging_node(id),FOREIGN KEY(dst) REFERENCES staging_node(id))')
             c.execute('CREATE TABLE IF NOT EXISTS staging_batch (mac TEXT PRIMARY KEY,payload TEXT NOT NULL,through INTEGER NOT NULL UNIQUE)')
             c.execute('INSERT OR IGNORE INTO staging_checkpoint VALUES(1,?,0,0)',(binding,));self._checkpoint(c)
+            if 'staging_counts' not in existing:
+                c.execute('CREATE TABLE staging_counts (kind TEXT PRIMARY KEY,n INTEGER NOT NULL CHECK(n>=0))')
+                c.execute('INSERT INTO staging_counts VALUES(?,?)',('edges',c.execute('SELECT count(*) FROM staging_edge').fetchone()[0]))
+                c.execute('INSERT INTO staging_counts VALUES(?,?)',('batches',c.execute('SELECT count(*) FROM staging_batch').fetchone()[0]))
+                for kind,n in c.execute('SELECT kind,count(*) FROM staging_node GROUP BY kind').fetchall():
+                    if kind not in ('task','transition','artifact'):raise QueueUnavailable('unknown graph kind')
+                    c.execute('INSERT INTO staging_counts VALUES(?,?)',(kind,n))
+            self._counts(c)
+    def _counts(self,c):
+        rows=dict(c.execute('SELECT kind,n FROM staging_counts').fetchall());cp=self._checkpoint(c)
+        if not {'edges','batches'}<=rows.keys() or not rows.keys()<={'edges','batches','task','transition','artifact'} or any(type(n) is not int or n<0 for n in rows.values()) or rows.get('transition',0)!=cp['event_count'] or rows['edges']!=cp['event_count']+rows.get('artifact',0) or not 0<=rows['batches']<=cp['event_count'] or rows.get('task',0)>cp['event_count'] or rows.get('artifact',0)>rows.get('task',0):raise QueueUnavailable('staging count invariant')
+        return rows
+
     def _check(self):
         if self.authorize(self.binding) is not True:raise QueueUnavailable('graph staging not authorized')
     def _parent(self):
@@ -55,13 +68,14 @@ class ExecutionGraphStagingSink:
     def _commit(self,mac,payload):
         raw=_canonical(payload)
         with self._db() as c:
-            cp=self._checkpoint(c)
+            cp=self._checkpoint(c);self._counts(c)
             old=c.execute('SELECT payload FROM staging_batch WHERE mac=?',(mac,)).fetchone()
             if old is not None:
                 if old['payload']!=raw:raise QueueUnavailable('batch replay mismatch')
                 return True
             if cp['cursor']!=payload['after']:raise QueueUnavailable('destination cursor conflict')
             if cp['event_count']+len(payload['events'])>self.max_events:raise QueueUnavailable('staging retention capacity')
+            delta={'task':0,'transition':0,'artifact':0,'edges':0,'batches':1}
             for e in payload['events']:
                 task='task:'+e['task_ref'];event='transition:'+e['event_id']
                 prior=c.execute('SELECT payload FROM staging_node WHERE id=? AND kind=?',(task,'task')).fetchone()
@@ -69,19 +83,31 @@ class ExecutionGraphStagingSink:
                 if previous!=e['previous']:raise QueueUnavailable('destination transition conflict')
                 task_payload=_canonical({'status':e['status']})
                 if prior:c.execute('UPDATE staging_node SET payload=? WHERE id=?',(task_payload,task))
-                else:c.execute('INSERT INTO staging_node VALUES(?,?,?)',(task,'task',task_payload))
+                else:
+                    c.execute('INSERT INTO staging_node VALUES(?,?,?)',(task,'task',task_payload));delta['task']+=1
                 c.execute('INSERT INTO staging_node VALUES(?,?,?)',(event,'transition',_canonical(e)))
-                c.execute('INSERT INTO staging_edge VALUES(?,?,?)',(task,event,'HAS_TRANSITION'))
+                c.execute('INSERT INTO staging_edge VALUES(?,?,?)',(task,event,'HAS_TRANSITION'));delta['transition']+=1;delta['edges']+=1
                 if 'artifact_ref' in e:
                     artifact='artifact:'+e['artifact_ref']
                     c.execute('INSERT INTO staging_node VALUES(?,?,?)',(artifact,'artifact',_canonical({'worker_receipt_count':e['worker_receipt_count']})))
-                    c.execute('INSERT INTO staging_edge VALUES(?,?,?)',(event,artifact,'HAS_ARTIFACT'))
+                    c.execute('INSERT INTO staging_edge VALUES(?,?,?)',(event,artifact,'HAS_ARTIFACT'));delta['artifact']+=1;delta['edges']+=1
             c.execute('INSERT INTO staging_batch VALUES(?,?,?)',(mac,raw,payload['through']))
             c.execute('UPDATE staging_checkpoint SET cursor=?,event_count=? WHERE singleton=1',(payload['through'],cp['event_count']+len(payload['events'])))
+            for kind,n in delta.items():
+                if n:c.execute('INSERT INTO staging_counts VALUES(?,?) ON CONFLICT(kind) DO UPDATE SET n=n+excluded.n',(kind,n))
+            self._counts(c)
             return True
     def accept(self,batch):
         return accept_graph_batch(batch,key=self.key,binding=self.binding,authorize=self.authorize,commit=self._commit)
     def health(self):
         with self._db() as c:
-            cp=self._checkpoint(c)
-            return {'cursor':cp['cursor'],'events':cp['event_count'],'nodes':dict(c.execute('SELECT kind,count(*) FROM staging_node GROUP BY kind').fetchall()),'edges':c.execute('SELECT count(*) FROM staging_edge').fetchone()[0],'batches':c.execute('SELECT count(*) FROM staging_batch').fetchone()[0],'production_graph':False}
+            cp=self._checkpoint(c);counts=self._counts(c)
+            return {'cursor':cp['cursor'],'events':cp['event_count'],'nodes':{k:v for k,v in counts.items() if k in ('task','transition','artifact')},'edges':counts['edges'],'batches':counts['batches'],'production_graph':False}
+    def audit_counts(self):
+        """Explicit bounded staging audit; unlike health, deliberately scans rows."""
+        with self._db() as c:
+            expected=self._counts(c)
+            actual=dict(c.execute('SELECT kind,count(*) FROM staging_node GROUP BY kind').fetchall())
+            actual.update(edges=c.execute('SELECT count(*) FROM staging_edge').fetchone()[0],batches=c.execute('SELECT count(*) FROM staging_batch').fetchone()[0])
+            if expected!=actual or c.execute('PRAGMA foreign_key_check').fetchone() is not None:raise QueueUnavailable('staging audit mismatch')
+            return {'status':'verified','counts':actual,'production_graph':False}

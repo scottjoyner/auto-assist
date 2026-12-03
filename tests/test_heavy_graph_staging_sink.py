@@ -37,3 +37,13 @@ def test_refuses_unrelated_database(queue):
     p.chmod(0o600)
     with pytest.raises(QueueUnavailable):ExecutionGraphStagingSink(p,binding=d.binding,key=KEY,authorize=ALLOW)
     with sqlite3.connect(p) as c:assert c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()==[('graph_nodes',)]
+
+
+def test_incremental_counts_backfill_replay_and_explicit_audit(queue):
+    seed(queue);i=inbox(queue);i.tick(queue);d=delivery(i);s=sink(queue,d);p=d.pending()
+    ack=s.accept(p);expected=s.health();assert s.audit_counts()['status']=='verified'
+    with sqlite3.connect(s.path) as c:c.execute('DROP TABLE staging_counts')
+    reopened=sink(queue,d);assert reopened.health()==expected and reopened.accept(p)==ack
+    assert reopened.health()==expected and reopened.audit_counts()['status']=='verified'
+    with sqlite3.connect(s.path) as c:c.execute("UPDATE staging_counts SET n=n+1 WHERE kind='task'")
+    with pytest.raises(QueueUnavailable):reopened.audit_counts()
