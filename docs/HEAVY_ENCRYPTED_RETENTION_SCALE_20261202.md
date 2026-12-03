@@ -203,3 +203,34 @@ qualification (up to 1,112 cycles of 300 tasks); the next gate is that run with
 the same host/NAS guard, then crash/restart and NAS interruption testing. The earlier
 incomplete 90,000-transition attempt remains preserved separately and is not
 treated as a restore point.
+
+## 1,000,800-transition attempt — INCOMPLETE / HOLD
+
+The bounded 1,112-cycle run reached 512 local archive segments and 511
+encrypted NAS replica segments before the fleet pressure guard returned HOLD.
+Both source SQLite databases passed `PRAGMA integrity_check`, but the run had
+not produced its final replica receipt, source-independent restore or report.
+The checkpoints were:
+
+- inbox and staging event cursors: 460,800;
+- archive cursor: 460,800 across 512 segments;
+- paired retention cursor: 459,900;
+- unretained hot suffix: 900 events;
+- encrypted NAS replica: 511 segments;
+- terminal tasks tombstoned: 153,300 in each layer, with 300 current task
+  states still hot.
+
+The process wrapper did not capture the guard's transient subreason; the guard
+returned PASS after the process stopped. This attempt is not qualified. Its
+keys were ephemeral and were lost with the process, so the partial replica
+cannot be trusted, imported, restored or resumed. The partial local and NAS
+fixtures are preserved for forensic inspection only. No production graph or
+production retention was involved.
+
+Evidence summary:
+`reports/heavy-encrypted-retention-1m-incomplete-20261202.json`
+
+Next engineering gate: add a local-only, permission-checked synthetic key
+custody manifest and a crash-resumable benchmark protocol. Do not repeat the
+million-transition run until that restart boundary is tested and the fleet
+pressure guard has adequate sustained I/O headroom.
