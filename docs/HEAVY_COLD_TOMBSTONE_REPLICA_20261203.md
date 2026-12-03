@@ -44,6 +44,9 @@ The object identity is its SHA-256 digest. The attempt namespace prevents a
 new transfer from reusing or overwriting a prior verified replica. Objects are
 copied through same-directory temporary files, flushed, fsynced, atomically
 replaced into their unique names, and read back for digest and length checks.
+The objects directory receives one fsync barrier after the complete object
+batch and before the receipt can be published; a failed barrier leaves the
+attempt without a receipt.
 
 The implementation does not call link, flock, or chmod on the NAS. It does
 not rely on NAS ownership or permission bits. It does rely on the probed
@@ -98,7 +101,8 @@ replica receipt digest from the external witness. It:
 
 1. Verifies the complete replica and its manifest ancestry.
 2. Copies all objects into a new local staging directory.
-3. Reconstructs the local cold-store layout and CURRENT pointer.
+3. Reconstructs the local cold-store layout, fsyncs the segment and manifest
+   directories, and publishes the CURRENT pointer.
 4. Opens and fully validates the reconstructed snapshot.
 5. Atomically renames the staging directory into a destination that must not
    already exist.
