@@ -823,6 +823,12 @@ def register_mobile_agent_routes(
                     raise HTTPException(422, detail={"error": "standard_location_stale"})
                 if not location_allowed(request, owner, body):
                     raise HTTPException(403, detail={"error": "standard_location_not_authorized"})
+                # Authorization may wait for registry/nonce locks. Never
+                # render an observation that expired during that wait.
+                if not body.is_fresh(int(time.time() * 1000)):
+                    raise HTTPException(422, detail={"error": "standard_location_stale"})
+                if not location_enabled():
+                    raise HTTPException(503, detail={"error": "standard_location_disabled"})
                 try:
                     assert location_runner is not None
                     result = StandardAgentResponse.model_validate(location_runner(body))

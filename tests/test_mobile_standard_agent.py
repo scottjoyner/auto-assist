@@ -284,7 +284,8 @@ def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce
     grant = registry.enroll(owner, now_ms=now, expires_ms=now+60000)
     key, device = grant.key, grant.handle
     verifier = SignedLocationDeviceVerifier(registry, ledger=ledger)
-    c = TestClient(location_app(lambda body: reply(body.query), verifier, lambda: True))
+    from assistx.location_evidence_runner import run_location_evidence
+    c = TestClient(location_app(run_location_evidence, verifier, lambda: True))
 
     def signed(method, path, nonce, wire, *, timestamp=None):
         ts = str(int(time.time()*1000) if timestamp is None else timestamp)
@@ -304,7 +305,12 @@ def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce
     tampered = json.dumps({**body, "evidence":{**body["evidence"],"placeCategory":"home"}}).encode()
     assert c.post(LOCATION_PATH, headers=headers, content=tampered).status_code == 403
     assert c.post(LOCATION_PATH, headers={**headers,"X-Kipnerter-Device-Handle":"device:v1:"+"b"*32}, content=wire).status_code == 403
-    assert c.post(LOCATION_PATH, headers=headers, content=wire).status_code == 200
+    response = c.post(LOCATION_PATH, headers=headers, content=wire)
+    assert response.status_code == 200
+    receipt = response.json()["response"]
+    assert "work" in receipt["answer"].lower()
+    assert receipt["metrics"]["model_calls"] == receipt["metrics"]["tool_calls"] == 0
+    assert receipt["verification"]["status"] == "not_checked"
     assert c.post(LOCATION_PATH, headers=headers, content=wire).status_code == 403
     fresh = location_payload(device_handle=device)
     fresh_wire = json.dumps(fresh).encode()
