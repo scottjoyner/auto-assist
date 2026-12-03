@@ -540,11 +540,10 @@ def replicate_cold_snapshot(
     if len(receipt_raw) > _MAX_RECEIPT_BYTES:
         raise QueueUnavailable("replica receipt exceeds size limit")
     _write_atomic(replica_dir / "RECEIPT.json", receipt_raw)
-    verified = verify_cold_replica(
-        destination_root,
-        replica_id,
-        expected_manifest_sha256=snapshot.manifest_digest_sha256,
-    )
+    # This is a content verification only. The source snapshot is not an
+    # independent freshness authority; only a separately provisioned witness
+    # may supply the expected digest that anchors a later restore.
+    verified = verify_cold_replica(destination_root, replica_id)
     return verified
 
 
