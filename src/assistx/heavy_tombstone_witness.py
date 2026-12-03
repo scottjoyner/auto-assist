@@ -24,6 +24,7 @@ from .heavy_task_queue import QueueUnavailable
 _RECEIPT_SCHEMA = "heavy-tombstone-witness-receipt.v1"
 _PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v1"
 _PARTITIONS = 256
+_MAX_COUNTER = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _NAMESPACE = re.compile(r"[a-z][a-z0-9_]{0,27}\Z")
 _KEY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -120,12 +121,15 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
         or not _is_digest(payload["key_epoch"])
         or type(payload["sequence"]) is not int
         or payload["sequence"] < 0
+        or payload["sequence"] > _MAX_COUNTER
         or type(payload["partition_count"]) is not int
         or payload["partition_count"] != _PARTITIONS
         or type(payload["tombstone_count"]) is not int
         or payload["tombstone_count"] < 0
+        or payload["tombstone_count"] > _MAX_COUNTER
         or type(payload["archive_cursor"]) is not int
         or payload["archive_cursor"] < 0
+        or payload["archive_cursor"] > _MAX_COUNTER
         or not _is_digest(payload["archive_head_sha256"])
         or not _is_digest(payload["replica_receipt_sha256"])
         or not _is_digest(payload["content_root_sha256"])
@@ -144,7 +148,10 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
     if (
         not isinstance(counts, dict)
         or set(counts) != {f"{partition:02x}" for partition in range(_PARTITIONS)}
-        or any(type(value) is not int or value < 0 for value in counts.values())
+        or any(
+            type(value) is not int or value < 0 or value > _MAX_COUNTER
+            for value in counts.values()
+        )
         or sum(counts.values()) != payload["tombstone_count"]
         or not isinstance(roots, dict)
         or set(roots) != {f"{partition:02x}" for partition in range(_PARTITIONS)}
@@ -358,7 +365,11 @@ def build_successor_payload(
         if type(partition) is not int or not 0 <= partition < _PARTITIONS:
             raise QueueUnavailable("partition audit contains invalid partition")
         counts[f"{partition:02x}"] = count
-    if type(index_audit.get("rows")) is not int or index_audit["rows"] < 0:
+    if (
+        type(index_audit.get("rows")) is not int
+        or index_audit["rows"] < 0
+        or index_audit["rows"] > _MAX_COUNTER
+    ):
         raise QueueUnavailable("partition audit row count invalid")
     payload = {
         "schema": _PAYLOAD_SCHEMA,
