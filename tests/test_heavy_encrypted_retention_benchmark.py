@@ -1,0 +1,32 @@
+import importlib.util
+from pathlib import Path
+
+
+def benchmark():
+    path=Path(__file__).resolve().parents[1]/'scripts'/'benchmark-heavy-encrypted-retention.py'
+    spec=importlib.util.spec_from_file_location('encrypted_retention_fixture',path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+
+def test_encrypted_retention_benchmark_small_end_to_end(tmp_path):
+    m=benchmark();report=m.run(tmp_path/'local',tmp_path/'replica',cycles=2,tasks_per_cycle=34)
+    assert report['synthetic_only'] and report['production_retention_authorized'] is False
+    assert report['tasks']==68 and report['transitions']==204 and report['archive_segments']==2
+    assert report['source_unavailable_during_restore'] is True
+    assert report['restored_counts']=={'task':68,'transition':204,'artifact':68,'edges':272,'batches':4}
+    assert report['replay_indexes']['inbox_retired_event']['rows']==204
+    assert report['replay_indexes']['staging_retired_node']['rows']==272
+    assert (tmp_path/'local'/'report.json').exists()
+
+
+def test_encrypted_retention_benchmark_refuses_unbounded_or_existing_destinations(tmp_path):
+    m=benchmark()
+    for cycles,tasks in ((1,300),(101,300),(100,301),(100,3000)):
+        try:m.validate_policy(tmp_path/'local',tmp_path/'replica',cycles,tasks)
+        except ValueError:pass
+        else:raise AssertionError('invalid benchmark policy admitted')
+    (tmp_path/'local').mkdir()
+    try:m.validate_policy(tmp_path/'local',tmp_path/'replica',2,34)
+    except ValueError:pass
+    else:raise AssertionError('existing benchmark destination admitted')

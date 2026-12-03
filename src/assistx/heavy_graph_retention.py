@@ -11,13 +11,14 @@ import json
 import os
 import sqlite3
 import stat
+
 from .heavy_graph_archive import ZERO
-from .heavy_graph_delivery import GraphDelivery,_canonical,_mac
+from .heavy_graph_delivery import GraphDelivery, _canonical, _mac
 from .heavy_graph_restore import GraphArchiveReader
 from .heavy_task_queue import QueueUnavailable
 
 
-def reclaim_archived_inbox_segment(delivery,reader,*,authorize,verify_before_commit=None):
+def reclaim_archived_inbox_segment(delivery,reader,*,authorize,verify_before_commit=None,verify_full_suffix=True):
     if not isinstance(delivery,GraphDelivery) or not isinstance(reader,GraphArchiveReader) or reader.source_binding!=delivery.binding or not hmac.compare_digest(reader.source_key,delivery.key):raise ValueError('archive and delivery identity mismatch')
     inbox=delivery.inbox
     def check():
@@ -29,10 +30,14 @@ def reclaim_archived_inbox_segment(delivery,reader,*,authorize,verify_before_com
         if state['archive_binding'] not in (None,reader.binding) or after>reader.cursor:raise QueueUnavailable('retention archive rollback or mismatch')
     # Authenticate the complete suffix against the independently pinned head
     # before modifying the inbox. Retain only the first bounded segment.
-    first=None
-    for batches in reader.segments(after=after,previous=previous):
-        check()
-        if first is None:first=batches
+    first=None;stream=reader.segments(after=after,previous=previous)
+    try:
+        for batches in stream:
+            check()
+            if first is None:
+                first=batches
+                if not verify_full_suffix:break
+    finally:stream.close()
     if first is None:return {'status':'idle','through':after,'removed_payloads':0,'production_graph':False}
     payload=reader._payload(after,previous,first);through=payload['through']
     digest=hashlib.sha256(_canonical({'payload':payload,'mac':_mac(reader.key,'heavy-archive-segment.v1',payload)}).encode()).hexdigest()

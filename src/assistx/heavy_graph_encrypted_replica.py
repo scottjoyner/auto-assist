@@ -9,26 +9,29 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import secrets
 import sqlite3
 import stat
+from pathlib import Path
+
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from .heavy_graph_archive import MAX_BYTES,ZERO
-from .heavy_graph_delivery import _canonical,_mac,_open
-from .heavy_graph_replica import _directory,_name,_policy,_walk
+
+from .heavy_graph_archive import MAX_BYTES, ZERO
+from .heavy_graph_delivery import _canonical, _mac, _open
+from .heavy_graph_replica import _directory, _name, _policy, _validate_segment, _walk
 from .heavy_graph_restore import GraphArchiveReader
 from .heavy_task_queue import QueueUnavailable
 
 MAX_ENCRYPTED_BYTES=(MAX_BYTES*4//3)+16384
 _SCHEMA='heavy-encrypted-replica-segment.v1'
+_RECEIPT_SCHEMA='heavy-encrypted-replica-readback.v2'
 
 
 def _aad(source_binding,archive_binding,replica_id,after):
     return _canonical({'schema':_SCHEMA,'source_binding':source_binding,'archive_binding':archive_binding,'replica_id':replica_id,'start_after':after}).encode()
 
 
-def _read_encrypted(fd,name,*,source_binding,archive_binding,replica_id,encryption_key,stats=None):
+def _read_encrypted(fd,name,*,source_binding,archive_binding,replica_id,encryption_key,expected_after,stats=None):
     try:f=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
     except OSError as exc:raise QueueUnavailable('encrypted replica missing or inaccessible') from exc
     with os.fdopen(f,'rb') as stream:
@@ -38,7 +41,7 @@ def _read_encrypted(fd,name,*,source_binding,archive_binding,replica_id,encrypti
     if len(raw)>MAX_ENCRYPTED_BYTES:raise QueueUnavailable('encrypted replica file bounds')
     try:
         env=json.loads(raw)
-        if not isinstance(env,dict) or set(env)!={'schema','source_binding','archive_binding','replica_id','start_after','nonce','ciphertext'} or _canonical(env).encode()!=raw or env['schema']!=_SCHEMA or env['source_binding']!=source_binding or env['archive_binding']!=archive_binding or env['replica_id']!=replica_id or type(env['start_after']) is not int or not isinstance(env['nonce'],str) or not isinstance(env['ciphertext'],str):raise ValueError('encrypted envelope')
+        if not isinstance(env,dict) or set(env)!={'schema','source_binding','archive_binding','replica_id','start_after','nonce','ciphertext'} or _canonical(env).encode()!=raw or env['schema']!=_SCHEMA or env['source_binding']!=source_binding or env['archive_binding']!=archive_binding or env['replica_id']!=replica_id or type(env['start_after']) is not int or env['start_after']!=expected_after or not isinstance(env['nonce'],str) or not isinstance(env['ciphertext'],str):raise ValueError('encrypted envelope')
         nonce=base64.b64decode(env['nonce'],validate=True);ciphertext=base64.b64decode(env['ciphertext'],validate=True)
         if len(nonce)!=12 or not 16<=len(ciphertext)<=MAX_BYTES+16:raise ValueError('encrypted envelope bounds')
         plain=AESGCM(encryption_key).decrypt(nonce,ciphertext,_aad(source_binding,archive_binding,replica_id,env['start_after']))
@@ -46,7 +49,7 @@ def _read_encrypted(fd,name,*,source_binding,archive_binding,replica_id,encrypti
     except Exception as exc:
         if isinstance(exc,QueueUnavailable):raise
         raise QueueUnavailable('encrypted replica authentication failed') from exc
-    if stats is not None:stats[0]+=len(raw)
+    if stats is not None:stats[0]+=len(raw);stats[1]+=len(ciphertext)
     return plain
 
 
@@ -55,14 +58,62 @@ def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,e
     nonce=base64.b64decode(env['nonce']);env['ciphertext']=base64.b64encode(AESGCM(encryption_key).encrypt(nonce,raw,_aad(source_binding,archive_binding,replica_id,after))).decode();encoded=_canonical(env).encode()
     try:f=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
     except FileExistsError:
-        existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key)
+        existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
         if existing!=raw:raise QueueUnavailable('existing encrypted replica plaintext differs')
         return False
     with os.fdopen(f,'wb') as stream:
         stream.write(encoded);stream.flush();os.fsync(stream.fileno())
-    if _read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key)!=raw:raise QueueUnavailable('encrypted replica write readback mismatch')
+    if _read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)!=raw:raise QueueUnavailable('encrypted replica write readback mismatch')
     os.fsync(fd)
     return True
+
+
+
+def verify_encrypted_replica_segment(replica,*,source_binding,source_key,key,after,previous,through,digest,replica_id,encryption_key,authorize):
+    if type(after) is not int or after<0 or type(through) is not int or not after<through<=2**63-1 or not isinstance(previous,str) or len(previous)!=64 or any(c not in '0123456789abcdef' for c in previous) or (after==0)!=(previous==ZERO) or not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):raise ValueError('invalid encrypted segment scope')
+    binding=_policy(source_binding,source_key,key,through,digest,replica_id)
+    if not isinstance(encryption_key,bytes) or len(encryption_key)!=32 or hmac.compare_digest(encryption_key,key) or hmac.compare_digest(encryption_key,source_key):raise ValueError('independent 256-bit encryption key required')
+    def check():
+        if authorize(source_binding,str(replica),replica_id,through,digest) is not True:raise QueueUnavailable('encrypted segment verification unauthorized')
+    check();stats=[0,0]
+    with _directory(replica) as fd:
+        raw=_read_encrypted(fd,_name(after),source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after,stats=stats)
+    actual_through,actual_digest=_validate_segment(raw,source_binding=source_binding,source_key=source_key,key=key,binding=binding,after=after,previous=previous,cursor=through)
+    if (actual_through,actual_digest)!=(through,digest):raise QueueUnavailable('encrypted replica segment scope mismatch')
+    check()
+    p={'schema':'heavy-encrypted-replica-segment-readback.v1','archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'start_after':after,'through':through,'previous':previous,'segment_sha256':digest,'encrypted_file_bytes':stats[0],'ciphertext_bytes':stats[1],'plaintext_bytes':len(raw),'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
+    return {'payload':p,'mac':_mac(key,'heavy-encrypted-replica-segment-readback.v1',p)}
+
+
+def validate_encrypted_replica_segment_receipt(receipt,replica,*,source_binding,source_key,key,after,previous,through,digest,replica_id,encryption_key,authorize):
+    binding=_policy(source_binding,source_key,key,through,digest,replica_id)
+    if authorize(source_binding,str(replica),replica_id,through,digest) is not True:raise QueueUnavailable('encrypted segment receipt unauthorized')
+    domain='heavy-encrypted-replica-segment-readback.v1';p=_open(key,domain,receipt)
+    expected={'schema':domain,'archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'start_after':after,'through':through,'previous':previous,'segment_sha256':digest,'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
+    sizes=('encrypted_file_bytes','ciphertext_bytes','plaintext_bytes')
+    if set(p)!=set(expected)|set(sizes) or any(type(p[k]) is not type(v) or p[k]!=v for k,v in expected.items()) or any(type(p[k]) is not int or p[k]<=0 for k in sizes) or p['encrypted_file_bytes']>MAX_ENCRYPTED_BYTES or p['ciphertext_bytes']>MAX_BYTES+16 or p['plaintext_bytes']>MAX_BYTES or p['ciphertext_bytes']!=p['plaintext_bytes']+16:raise QueueUnavailable('encrypted segment receipt scope mismatch')
+    fresh=verify_encrypted_replica_segment(replica,source_binding=source_binding,source_key=source_key,key=key,after=after,previous=previous,through=through,digest=digest,replica_id=replica_id,encryption_key=encryption_key,authorize=authorize)
+    if fresh!=receipt:raise QueueUnavailable('encrypted segment receipt readback mismatch')
+    return {'status':'verified','after':after,'through':through,'digest':digest,'retention_authorized':False}
+
+
+def replicate_encrypted_archive_segment(reader,replica,*,after,previous,replica_id,encryption_key,authorize):
+    if not isinstance(reader,GraphArchiveReader) or Path(replica).resolve()==reader.root.resolve():raise ValueError('independent encrypted replica required')
+    binding=_policy(reader.source_binding,reader.source_key,reader.key,reader.cursor,reader.head,replica_id)
+    if not isinstance(encryption_key,bytes) or len(encryption_key)!=32 or hmac.compare_digest(encryption_key,reader.key) or hmac.compare_digest(encryption_key,reader.source_key):raise ValueError('independent 256-bit encryption key required')
+    stream=reader.segments(after=after,previous=previous)
+    try:batches=next(stream,None)
+    finally:stream.close()
+    if not batches:raise QueueUnavailable('encrypted archive next segment missing')
+    payload=reader._payload(after,previous,batches);raw=_canonical({'payload':payload,'mac':_mac(reader.key,'heavy-archive-segment.v1',payload)}).encode();through=payload['through'];digest=hashlib.sha256(raw).hexdigest()
+    if through>reader.cursor:raise QueueUnavailable('encrypted archive segment exceeds pinned anchor')
+    reader._check()
+    if authorize(reader.source_binding,str(replica),replica_id,through,digest) is not True:raise QueueUnavailable('encrypted segment replication unauthorized')
+    with _directory(replica) as fd:
+        written=_publish_encrypted(fd,_name(after),raw,source_binding=reader.source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,after=after)
+    receipt=verify_encrypted_replica_segment(replica,source_binding=reader.source_binding,source_key=reader.source_key,key=reader.key,after=after,previous=previous,through=through,digest=digest,replica_id=replica_id,encryption_key=encryption_key,authorize=authorize)
+    reader._check()
+    return {'receipt':receipt,'new_segments':int(written),'through':through,'digest':digest}
 
 
 def replicate_encrypted_archive(reader,replica,*,replica_id,encryption_key,authorize):
@@ -87,21 +138,21 @@ def verify_encrypted_replica(replica,*,source_binding,source_key,key,cursor,head
     if not isinstance(encryption_key,bytes) or len(encryption_key)!=32 or hmac.compare_digest(encryption_key,key) or hmac.compare_digest(encryption_key,source_key):raise ValueError('independent 256-bit encryption key required')
     def check():
         if authorize(source_binding,str(replica),replica_id,cursor,head) is not True:raise QueueUnavailable('encrypted replica verification unauthorized')
-    check();stats=[0];plain_bytes=0;count=0
-    def read(fd,name):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,stats=stats)
+    check();stats=[0,0];plain_bytes=0;count=0
+    def read(fd,name,after):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after,stats=stats)
     with _directory(replica) as fd:
         for _,_,_,_,raw in _walk(fd,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read):count+=1;plain_bytes+=len(raw)
-    p={'schema':'heavy-encrypted-replica-readback.v1','archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'segments':count,'ciphertext_bytes':stats[0],'plaintext_bytes':plain_bytes,'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
+    p={'schema':_RECEIPT_SCHEMA,'archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'segments':count,'encrypted_file_bytes':stats[0],'ciphertext_bytes':stats[1],'plaintext_bytes':plain_bytes,'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
     check()
-    return {'payload':p,'mac':_mac(key,'heavy-encrypted-replica-readback.v1',p)}
+    return {'payload':p,'mac':_mac(key,_RECEIPT_SCHEMA,p)}
 
 
 def validate_encrypted_replica_receipt(receipt,replica,*,source_binding,source_key,key,cursor,head,replica_id,encryption_key,authorize):
     binding=_policy(source_binding,source_key,key,cursor,head,replica_id)
     if authorize(source_binding,str(replica),replica_id,cursor,head) is not True:raise QueueUnavailable('encrypted replica receipt unauthorized')
-    p=_open(key,'heavy-encrypted-replica-readback.v1',receipt)
-    expected={'schema':'heavy-encrypted-replica-readback.v1','archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
-    if set(p)!=set(expected)|{'segments','ciphertext_bytes','plaintext_bytes'} or any(type(p[k]) is not type(v) or p[k]!=v for k,v in expected.items()) or any(type(p[k]) is not int or p[k]<0 for k in ('segments','ciphertext_bytes','plaintext_bytes')) or p['segments']>cursor or p['ciphertext_bytes']>p['segments']*MAX_ENCRYPTED_BYTES or p['plaintext_bytes']>p['segments']*MAX_BYTES or (cursor==0)!=(p['segments']==0) or (cursor==0)!=(p['ciphertext_bytes']==0) or (cursor==0)!=(p['plaintext_bytes']==0):raise QueueUnavailable('encrypted replica receipt scope mismatch')
+    p=_open(key,_RECEIPT_SCHEMA,receipt)
+    expected={'schema':_RECEIPT_SCHEMA,'archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
+    if set(p)!=set(expected)|{'segments','encrypted_file_bytes','ciphertext_bytes','plaintext_bytes'} or any(type(p[k]) is not type(v) or p[k]!=v for k,v in expected.items()) or any(type(p[k]) is not int or p[k]<0 for k in ('segments','encrypted_file_bytes','ciphertext_bytes','plaintext_bytes')) or p['segments']>cursor or p['encrypted_file_bytes']>p['segments']*MAX_ENCRYPTED_BYTES or p['ciphertext_bytes']>p['segments']*(MAX_BYTES+16) or p['plaintext_bytes']>p['segments']*MAX_BYTES or (cursor==0)!=(p['segments']==0) or (cursor==0)!=(p['encrypted_file_bytes']==0) or (cursor==0)!=(p['ciphertext_bytes']==0) or (cursor==0)!=(p['plaintext_bytes']==0):raise QueueUnavailable('encrypted replica receipt scope mismatch')
     fresh=verify_encrypted_replica(replica,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,encryption_key=encryption_key,authorize=authorize)
     if fresh!=receipt:raise QueueUnavailable('encrypted replica fresh readback mismatch')
     return {'status':'verified','cursor':cursor,'head':head,'retention_authorized':False}
@@ -115,10 +166,10 @@ def import_encrypted_replica(replica,destination,*,source_binding,source_key,key
     dest.mkdir(mode=0o700,exist_ok=False);path=dest/'catalog.db';f=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600);os.close(f);c=sqlite3.connect(path);c.execute('PRAGMA synchronous=FULL')
     c.execute('CREATE TABLE archive_checkpoint(id INTEGER PRIMARY KEY CHECK(id=1),binding TEXT NOT NULL,cursor INTEGER NOT NULL,head TEXT NOT NULL,segments INTEGER NOT NULL)')
     c.execute('CREATE TABLE archive_segment(start_after INTEGER PRIMARY KEY,through INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL UNIQUE,previous TEXT NOT NULL)')
-    stats=[0];count=0
+    stats=[0,0];count=0
     def check():
         if authorize(source_binding,str(replica),replica_id,cursor,head) is not True or authorize_import(source_binding,str(dest),cursor,head) is not True:raise QueueUnavailable('encrypted replica import authorization revoked')
-    def read(fd,name):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,stats=stats)
+    def read(fd,name,after):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after,stats=stats)
     try:
         with _directory(replica) as src,_directory(dest) as dst:
             for after,through,digest,previous,raw in _walk(src,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read):

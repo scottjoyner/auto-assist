@@ -9,13 +9,14 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import stat
 from contextlib import contextmanager
-from .heavy_graph_archive import MAX_BYTES,MAX_BATCHES,ZERO
-from .heavy_graph_delivery import _canonical,_mac,_open
+from pathlib import Path
+
+from .heavy_graph_archive import MAX_BATCHES, MAX_BYTES, ZERO
+from .heavy_graph_delivery import _canonical, _mac, _open
 from .heavy_graph_inbox import ExecutionProjectionInbox
 from .heavy_graph_restore import GraphArchiveReader
 from .heavy_task_queue import QueueUnavailable
@@ -56,24 +57,29 @@ def _policy(source_binding,source_key,key,cursor,head,replica_id):
     if not isinstance(source_binding,str) or not _HEX.fullmatch(source_binding) or not isinstance(source_key,bytes) or len(source_key)<32 or not isinstance(key,bytes) or len(key)<32 or hmac.compare_digest(key,source_key) or type(cursor) is not int or not 0<=cursor<=2**63-1 or not isinstance(head,str) or not _HEX.fullmatch(head) or (cursor==0)!=(head==ZERO) or not isinstance(replica_id,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',replica_id):raise ValueError('invalid replica policy')
     return _mac(key,'heavy-archive-binding.v1',{'source':source_binding})
 
+def _validate_segment(raw,*,source_binding,source_key,key,binding,after,previous,cursor):
+    try:
+        env=json.loads(raw);p=env['payload']
+        if len(raw)>MAX_BYTES or set(env)!={'payload','mac'} or _canonical(env).encode()!=raw or not isinstance(p,dict) or not isinstance(env['mac'],str) or not hmac.compare_digest(env['mac'],_mac(key,'heavy-archive-segment.v1',p)) or set(p)!={'schema','binding','after','through','previous','batches'} or p['schema']!='heavy-archive-segment.v1' or p['binding']!=binding or type(p['after']) is not int or p['after']!=after or p['previous']!=previous or not isinstance(p['batches'],list) or not 1<=len(p['batches'])<=MAX_BATCHES:raise ValueError('segment')
+        n=after
+        for batch in p['batches']:
+            q=_open(source_key,'heavy-graph-batch.v1',batch)
+            if set(q)!={'binding','after','through','events'} or q['binding']!=source_binding or type(q['after']) is not int or q['after']!=n or type(q['through']) is not int or not isinstance(q['events'],list) or not 1<=len(q['events'])<=100 or q['through']!=n+len(q['events']):raise ValueError('batch')
+            for event in q['events']:ExecutionProjectionInbox._event(event)
+            if len({e['event_id'] for e in q['events']})!=len(q['events']):raise ValueError('duplicate event')
+            n=q['through']
+        if type(p['through']) is not int or p['through']!=n or not after<n<=cursor:raise ValueError('range')
+        return n,hashlib.sha256(raw).hexdigest()
+    except (ValueError,KeyError,TypeError,UnicodeError,RecursionError) as exc:raise QueueUnavailable('replica segment integrity') from exc
+
+
 def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check,read_segment=None):
     binding=_policy(source_binding,source_key,key,cursor,head,replica_id);after=0;previous=ZERO;expected_names=set()
     while after<cursor:
-        check();name=_name(after);expected_names.add(name);raw=_read(fd,name) if read_segment is None else read_segment(fd,name)
-        try:
-            env=json.loads(raw);p=env['payload']
-            if set(env)!={'payload','mac'} or _canonical(env).encode()!=raw or not isinstance(p,dict) or not isinstance(env['mac'],str) or not hmac.compare_digest(env['mac'],_mac(key,'heavy-archive-segment.v1',p)) or set(p)!={'schema','binding','after','through','previous','batches'} or p['schema']!='heavy-archive-segment.v1' or p['binding']!=binding or type(p['after']) is not int or p['after']!=after or p['previous']!=previous or not isinstance(p['batches'],list) or not 1<=len(p['batches'])<=MAX_BATCHES:raise ValueError('segment')
-            n=after
-            for batch in p['batches']:
-                q=_open(source_key,'heavy-graph-batch.v1',batch)
-                if set(q)!={'binding','after','through','events'} or q['binding']!=source_binding or type(q['after']) is not int or q['after']!=n or type(q['through']) is not int or not isinstance(q['events'],list) or not 1<=len(q['events'])<=100 or q['through']!=n+len(q['events']):raise ValueError('batch')
-                for event in q['events']:ExecutionProjectionInbox._event(event)
-                if len({e['event_id'] for e in q['events']})!=len(q['events']):raise ValueError('duplicate event')
-                n=q['through']
-            if type(p['through']) is not int or p['through']!=n or not after<n<=cursor:raise ValueError('range')
-        except (ValueError,KeyError,TypeError,UnicodeError,RecursionError) as exc:raise QueueUnavailable('replica segment integrity') from exc
-        digest=hashlib.sha256(raw).hexdigest();check();yield after,n,digest,previous,raw
-        after=n;previous=digest
+        check();name=_name(after);expected_names.add(name);raw=_read(fd,name) if read_segment is None else read_segment(fd,name,after)
+        through,digest=_validate_segment(raw,source_binding=source_binding,source_key=source_key,key=key,binding=binding,after=after,previous=previous,cursor=cursor)
+        check();yield after,through,digest,previous,raw
+        after=through;previous=digest
     if (after,previous)!=(cursor,head):raise QueueUnavailable('replica trusted head mismatch')
     if set(os.listdir(fd))!=expected_names:raise QueueUnavailable('replica contains missing or unexpected segment files')
     check()

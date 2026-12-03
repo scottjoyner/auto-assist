@@ -6,14 +6,15 @@ no production graph is touched. SQLite free pages are reused, not compacted.
 """
 import hashlib
 import hmac
+
 from .heavy_graph_archive import ZERO
-from .heavy_graph_delivery import _canonical,_mac
+from .heavy_graph_delivery import _canonical, _mac
 from .heavy_graph_restore import GraphArchiveReader
 from .heavy_graph_staging_sink import ExecutionGraphStagingSink
 from .heavy_task_queue import QueueUnavailable
 
 
-def reclaim_archived_staging_segment(sink,reader,*,authorize,verify_before_commit=None):
+def reclaim_archived_staging_segment(sink,reader,*,authorize,verify_before_commit=None,verify_full_suffix=True):
     if not isinstance(sink,ExecutionGraphStagingSink) or not isinstance(reader,GraphArchiveReader) or reader.source_binding!=sink.binding or not hmac.compare_digest(reader.source_key,sink.key):raise ValueError('archive and staging identity mismatch')
     def check():
         sink._check();reader._check()
@@ -22,10 +23,14 @@ def reclaim_archived_staging_segment(sink,reader,*,authorize,verify_before_commi
     with sink._db() as c:
         state=sink._retention(c);after=state['through'];previous=state['archive_head'] or ZERO
         if state['archive_binding'] not in (None,reader.binding) or after>reader.cursor:raise QueueUnavailable('staging archive rollback or mismatch')
-    first=None
-    for batches in reader.segments(after=after,previous=previous):
-        check()
-        if first is None:first=batches
+    first=None;stream=reader.segments(after=after,previous=previous)
+    try:
+        for batches in stream:
+            check()
+            if first is None:
+                first=batches
+                if not verify_full_suffix:break
+    finally:stream.close()
     if first is None:return {'status':'idle','through':after,'removed_events':0,'production_graph':False}
     payload=reader._payload(after,previous,first);through=payload['through'];digest=hashlib.sha256(_canonical({'payload':payload,'mac':_mac(reader.key,'heavy-archive-segment.v1',payload)}).encode()).hexdigest()
     with sink._db() as c:
