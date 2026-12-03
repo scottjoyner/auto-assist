@@ -77,6 +77,9 @@ A successor must:
 7. Never move the archive cursor backwards. An unchanged cursor must retain its
    archive head; an advancing cursor must have a new archive head and replica
    receipt digest.
+8. A cold manifest starts at generation zero. Thereafter its generation may
+   remain unchanged only with the same digest, or advance by exactly one with
+   a different digest. It may never disappear, skip a generation, or roll back.
 
 Key rotation and index rebinding are not supported by this v1 protocol. They
 require a separate migration and witness enrollment procedure, not a silent
