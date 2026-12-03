@@ -50,7 +50,8 @@ Important properties:
 - Membership is exact binary search over the sorted fixed-width segment.
 - There is no Bloom filter in the authoritative lookup path.
 - Segment digest, key ordering, partition placement, cardinality, bounds, and
-  partition root are checked when a snapshot is opened. A changed file stat
+  partition root are checked when a snapshot is opened. This is a full streaming
+  O(N) verification pass, not a constant-time startup. A changed file stat
   fingerprint triggers revalidation before subsequent lookup.
 - The source SQLite index is never changed. There is no hot-row deletion API.
 - Previous manifests and segment files are retained; no automatic garbage
@@ -87,9 +88,11 @@ about 125 MB of key payload, but that is arithmetic, not a measured capacity
 result.
 
 The representation changes the operational shape: immutable files, bounded
-manifest metadata, exact mmap lookup, streaming rebuild, and a clear cold/hot
-boundary. It does not establish 100M or 1B throughput, cold-tier SLA, NAS
-behavior, or restore capacity.
+manifest metadata, exact mmap lookup after validation, streaming rebuild, and a
+clear cold/hot boundary. No at-rest encryption layer is implemented; the
+payload contains keyed HMAC digests rather than raw identifiers, but filesystem
+permissions are not a substitute for encrypted storage. It does not establish
+100M or 1B throughput, cold-tier SLA, NAS behavior, or restore capacity.
 
 ## Tests and evidence
 
