@@ -288,12 +288,12 @@ replica_id=sys.argv[5]
 encryption_key=bytes.fromhex(sys.argv[6])
 marker=Path(sys.argv[7])
 
-def pause_before_atomic_link(*args,**kwargs):
+def pause_before_atomic_rename(*args,**kwargs):
     marker.write_text('pending-fsynced',encoding='ascii')
     while True:
         time.sleep(1)
 
-module.os.link=pause_before_atomic_link
+module._rename_noreplace=pause_before_atomic_rename
 with module._directory(replica) as fd:
     module._publish_encrypted(
         fd,'segment-00000000000000000000.json',raw,
