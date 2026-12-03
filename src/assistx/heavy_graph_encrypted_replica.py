@@ -73,7 +73,7 @@ def _write_all(fd,raw):
 
 def _locked_pending(fd,name):
     pending=_pending_name(name)
-    flags=os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC
+    flags=os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC
     try:
         try:
             handle=os.open(pending,flags|os.O_CREAT|os.O_EXCL,0o600,dir_fd=fd)
@@ -104,7 +104,7 @@ def _locked_pending(fd,name):
 def _discard_pending_if_idle(fd,name):
     pending=_pending_name(name)
     try:
-        handle=os.open(pending,os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=fd)
+        handle=os.open(pending,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
     except FileNotFoundError:
         return
     except OSError as exc:
