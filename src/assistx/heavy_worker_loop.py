@@ -78,7 +78,10 @@ def run_heavy_worker(*, task, context, target, resolve, complete, tokenize,
             action=decoded['action']; receipts.append(response.slot_receipt)
             if action=='final':
                 if not decoded['answer'].strip() or len(decoded['answer'])>65536:return result('partial','invalid_final')
-                return result('partial' if any(x['status']!='ok' for x in observations) else 'completed',None,decoded['answer'])
+                incomplete=any(x['status']!='ok' for x in observations)
+                return result('partial' if incomplete else 'completed',
+                              'evidence_incomplete' if incomplete else None,
+                              decoded['answer'])
             if action not in available or decoded['answer']:return result('partial','invalid_model_action')
             observe(action)
         except Exception:
