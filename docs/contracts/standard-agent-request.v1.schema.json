@@ -1,0 +1,16 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "query": {
+      "maxLength": 3000,
+      "minLength": 1,
+      "title": "Query",
+      "type": "string"
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "title": "StandardAgentRequest",
+  "type": "object"
+}

@@ -515,3 +515,33 @@ def test_mobile_runtime_catalog_route_sanitizes_backend_failure(monkeypatch):
     assert response.status_code == 503
     assert response.json() == {"detail": {"error": "runtime_catalog_unavailable"}}
     assert "neo4j" not in response.text.lower()
+
+
+def test_router_completion_drops_reasoning_and_tool_internals():
+    raw = {"choices": [{"index": 0, "finish_reason": "stop", "logprobs": {"raw": "private"},
+        "message": {"role": "assistant", "content": "visible", "reasoning_content": "hidden",
+                    "reasoning": "private", "tool_calls": [{"function": {"arguments": "secret"}}],
+                    "provider_metadata": {"host": "private"}}}]}
+    result = mobile._sanitize_router_completion(raw, "model:v1:" + "b" * 32)
+    assert result["choices"] == [{"index": 0, "finish_reason": "stop",
+                                  "message": {"role": "assistant", "content": "visible"}}]
+
+
+def test_router_stream_delta_drops_hidden_channels_preserves_text_and_finish():
+    handle = "model:v1:" + "b" * 32
+    frames = [
+        {"delta": {"role": "assistant"}, "finish_reason": None},
+        {"delta": {"reasoning_content": "hidden", "reasoning": "private"}, "finish_reason": None},
+        {"delta": {"content": "hello", "thinking": "hidden"}, "finish_reason": None},
+        {"delta": {}, "finish_reason": "stop"},
+    ]
+    projected = [mobile._sanitize_router_completion({"choices": [{"index": 0, **frame}]}, handle)["choices"][0] for frame in frames]
+    assert [x["delta"] for x in projected] == [{"role": "assistant"}, {}, {"content": "hello"}, {}]
+    assert projected[-1]["finish_reason"] == "stop"
+
+
+def test_router_completion_rejects_nontext_payloads_and_unknown_choice_fields():
+    raw = {"choices": [None, {"message": {"content": {"internal": "secret"}, "role": "tool"},
+                              "finish_reason": "unknown", "index": -1, "backend": "hidden"}]}
+    result = mobile._sanitize_router_completion(raw, "model:v1:" + "b" * 32)
+    assert result["choices"] == [{"message": {}}]

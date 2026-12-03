@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 import time
+import threading
 import uuid
 from email.header import decode_header, make_header
 from typing import Any, Callable, Iterable, Optional
@@ -17,9 +19,19 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 import httpx
 
+from .mobile_standard_agent import StandardAgentRequest, StandardAgentResponse
+from .lfm3_admitted_runner import AdmissionUnavailable
+from .heavy_task_queue import QueueConflict, QueueUnavailable
+
 
 _TAILSCALE_LOGIN_HEADER = "Tailscale-User-Login"
 _mobile_security = HTTPBasic(auto_error=False)
+
+
+class HeavyTaskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    query: str = Field(min_length=1, max_length=12000)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 class MobileAgentMessageIn(BaseModel):
@@ -563,6 +575,41 @@ def _mobile_model_router_payload(
     }
 
 
+def _mobile_text_choices(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Project only text-chat fields, never provider reasoning or tool internals.
+
+    This is a channel boundary, not a classifier for reasoning embedded in text.
+    Keep streaming role/finish chunks and null content compatible with OpenAI.
+    """
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        return []
+    safe = []
+    for item in choices:
+        if not isinstance(item, dict):
+            continue
+        choice: dict[str, Any] = {}
+        index = item.get("index")
+        if type(index) is int and index >= 0:
+            choice["index"] = index
+        finish = item.get("finish_reason")
+        if finish is None or finish in ("stop", "length", "content_filter", "tool_calls", "function_call"):
+            choice["finish_reason"] = finish
+        for channel in ("message", "delta"):
+            source = item.get(channel)
+            if not isinstance(source, dict):
+                continue
+            target: dict[str, Any] = {}
+            if source.get("role") == "assistant":
+                target["role"] = "assistant"
+            if "content" in source and (source["content"] is None or isinstance(source["content"], str)):
+                target["content"] = source["content"]
+            choice[channel] = target
+        if "message" in choice or "delta" in choice:
+            safe.append(choice)
+    return safe
+
+
 def _sanitize_router_completion(
     payload: dict[str, Any],
     model_handle: str,
@@ -573,7 +620,7 @@ def _sanitize_router_completion(
         "id": str(payload.get("id") or "kipnerter-fleet-model"),
         "object": str(payload.get("object") or "chat.completion"),
         "model": model_handle,
-        "choices": payload.get("choices") if isinstance(payload.get("choices"), list) else [],
+        "choices": _mobile_text_choices(payload),
     }
     if isinstance(payload.get("created"), (int, float)):
         sanitized["created"] = payload["created"]
@@ -618,7 +665,16 @@ async def _sanitized_router_stream(
         await client.aclose()
 
 
-def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..., str]) -> None:
+def register_mobile_agent_routes(
+    router: APIRouter, auth_dependency: Callable[..., str], *,
+    standard_runner: Callable[[str], dict] | None = None,
+    standard_ready: Callable[[], bool] | None = None,
+    standard_owner_runner: Callable[[str, str, str], dict] | None = None,
+    heavy_queue=None, heavy_ready: Callable[[], bool] | None = None,
+) -> None:
+    # Process-local single-flight gate. Held by the worker thread until it
+    # actually finishes, even if the HTTP client disconnects.
+    standard_lock = threading.Lock()
     def mobile_auth(
         request: Request,
         credentials: HTTPBasicCredentials | None = Depends(_mobile_security),
@@ -634,6 +690,111 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
         if identity is not None:
             return identity[0]
         return auth_dependency(request, credentials)
+
+    def standard_identity(request: Request) -> None:
+        identity = _tailnet_identity(request)
+        allowed = {x.strip().lower() for x in
+                   os.getenv("KIPNERTER_STANDARD_AGENT_ALLOWED_LOGINS", "").split(",")
+                   if x.strip()}
+        if identity is None or identity[0].lower() not in allowed:
+            raise HTTPException(status_code=403, detail={"error": "standard_agent_not_authorized"})
+
+    def standard_enabled() -> bool:
+        if (standard_runner is None and standard_owner_runner is None) or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
+            return False
+        try:
+            return standard_ready is None or standard_ready() is True
+        except Exception:
+            return False
+
+    @router.get("/api/v1/agent/standard/capabilities", tags=["kipnerter-mobile"])
+    def standard_agent_capabilities(request: Request, user: str = Depends(mobile_auth)):
+        standard_identity(request)
+        return JSONResponse(content={"schema_version": "agent-response.v1",
+                            "available": standard_enabled(), "streaming": False,
+                            "read_only": True, "conversation_history": False},
+                            headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/v1/agent/standard/responses", tags=["kipnerter-mobile"])
+    async def standard_agent_response(
+        body: StandardAgentRequest, request: Request, user: str = Depends(mobile_auth),
+    ):
+        standard_identity(request)
+        if (standard_runner is None and standard_owner_runner is None) or os.getenv("KIPNERTER_STANDARD_AGENT_CANARY", "").strip() != "1":
+            raise HTTPException(status_code=503, detail={"error": "standard_agent_disabled"})
+
+        def execute():
+            if not standard_lock.acquire(blocking=False):
+                raise HTTPException(status_code=429, detail={"error": "standard_agent_busy"})
+            try:
+                # Recheck flag and allowlist after the thread starts.
+                standard_identity(request)
+                if not standard_enabled():
+                    raise HTTPException(status_code=503, detail={"error": "standard_agent_disabled"})
+                if standard_owner_runner is not None:
+                    identity = _tailnet_identity(request)
+                    assert identity is not None
+                    keys = request.headers.getlist("idempotency-key")
+                    if len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", keys[0]):
+                        raise HTTPException(422, detail={"error":"standard_idempotency_key_required"})
+                try:
+                    if standard_owner_runner is not None:
+                        return StandardAgentResponse.model_validate(standard_owner_runner(identity[0].lower(), keys[0], body.query))
+                    assert standard_runner is not None
+                    return StandardAgentResponse.model_validate(standard_runner(body.query))
+                except QueueConflict:
+                    raise HTTPException(409, detail={"error":"standard_request_conflict"}) from None
+                except AdmissionUnavailable:
+                    raise HTTPException(status_code=503, detail={"error":"standard_agent_admission_unavailable"}) from None
+                except Exception:
+                    raise HTTPException(status_code=502, detail={"error": "standard_agent_invalid_response"}) from None
+            finally:
+                standard_lock.release()
+
+        result = await asyncio.to_thread(execute)
+        payload = result.model_dump(mode="json")
+        if payload.get("delegated_task") is None:
+            payload.pop("delegated_task", None)
+        return JSONResponse(content=payload,
+                            headers={"Cache-Control": "no-store"})
+
+    def heavy_owner(request: Request) -> str:
+        standard_identity(request)
+        if heavy_queue is None or os.getenv("KIPNERTER_HEAVY_AGENT_CANARY", "").strip() != "1":
+            raise HTTPException(503, detail={"error":"heavy_agent_disabled"})
+        identity = _tailnet_identity(request)
+        assert identity is not None
+        return identity[0].lower()
+
+    @router.post("/api/v1/agent/heavy/tasks", tags=["kipnerter-mobile"], status_code=202)
+    def heavy_submit(body: HeavyTaskRequest, request: Request, user: str = Depends(mobile_auth)):
+        owner=heavy_owner(request)
+        try:
+            result=heavy_queue.submit(owner,body.idempotency_key,body.query,ready=heavy_ready or (lambda:False))
+        except ValueError:
+            raise HTTPException(422,detail={"error":"invalid_heavy_request"}) from None
+        except QueueConflict:
+            raise HTTPException(409,detail={"error":"heavy_request_conflict"}) from None
+        except Exception:
+            raise HTTPException(503,detail={"error":"heavy_queue_unavailable"}) from None
+        return JSONResponse(status_code=202,content=result,headers={"Cache-Control":"no-store"})
+
+    @router.get("/api/v1/agent/heavy/tasks/{task_id}", tags=["kipnerter-mobile"])
+    def heavy_status(task_id: str,request: Request,user: str = Depends(mobile_auth)):
+        owner=heavy_owner(request)
+        try: result=heavy_queue.get(owner,task_id)
+        except Exception: raise HTTPException(503,detail={"error":"heavy_queue_unavailable"}) from None
+        if result is None:raise HTTPException(404,detail={"error":"heavy_task_not_found"})
+        return JSONResponse(content=result,headers={"Cache-Control":"no-store"})
+
+    @router.post("/api/v1/agent/heavy/tasks/{task_id}/cancel", tags=["kipnerter-mobile"])
+    def heavy_cancel(task_id: str,request: Request,user: str = Depends(mobile_auth)):
+        owner=heavy_owner(request)
+        try: result=heavy_queue.cancel(owner,task_id)
+        except Exception: raise HTTPException(503,detail={"error":"heavy_queue_unavailable"}) from None
+        if result is None:raise HTTPException(404,detail={"error":"heavy_task_not_found"})
+        if result["status"]!="cancelled":raise HTTPException(409,detail={"error":"heavy_task_not_queued"})
+        return JSONResponse(content=result,headers={"Cache-Control":"no-store"})
 
     @router.get("/api/v1/auth/whoami", tags=["kipnerter-mobile"])
     def tailnet_whoami(

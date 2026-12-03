@@ -30,19 +30,15 @@ fi
 
 # A backend that trusts Tailscale identity headers must not be directly reachable
 # from LAN/tailnet clients, because direct clients could forge those headers.
-if command -v ss >/dev/null 2>&1; then
-  listeners="$(ss -ltnH 2>/dev/null | awk -v port=":${API_PORT}" '$4 ~ port"$" {print $4}' || true)"
-  if grep -Eq "^(0\.0\.0\.0|\*|\[::\]):${API_PORT}$" <<<"$listeners"; then
-    echo "ERROR: AssistX port ${API_PORT} is not localhost-only:" >&2
-    echo "$listeners" >&2
-    fail "set ASSISTX_API_BIND=127.0.0.1 and recreate the api container first"
-  fi
-  if [[ -n "$listeners" ]] && ! grep -Eq "^(127\.0\.0\.1|\[::1\]):${API_PORT}$" <<<"$listeners"; then
-    echo "ERROR: unexpected AssistX listener for port ${API_PORT}:" >&2
-    echo "$listeners" >&2
-    fail "only 127.0.0.1 or ::1 listeners are accepted for trusted identity mode"
-  fi
-fi
+command -v ss >/dev/null 2>&1 || fail "ss is required for listener safety"
+listeners="$(ss -ltnH | awk -v port=":${API_PORT}" '$4 ~ port"$" {print $4}')" || fail "listener inspection failed"
+[[ -n "$listeners" ]] || fail "no AssistX listener found"
+while IFS= read -r listener; do
+  case "$listener" in
+    "127.0.0.1:${API_PORT}"|"[::1]:${API_PORT}") ;;
+    *) fail "unexpected non-loopback AssistX listener: ${listener}" ;;
+  esac
+done <<<"$listeners"
 
 curl --fail --silent --show-error --max-time 5 \
   "http://127.0.0.1:${API_PORT}/health" >/dev/null
@@ -87,6 +83,8 @@ check_path_conflict() {
     /api/v1/auth/whoami
     /api/v1/runtime/catalog
     /api/v1/agent/chat/completions
+    /api/v1/agent/standard/capabilities
+    /api/v1/agent/standard/responses
     /api/v1/model/chat/completions
   )
 
@@ -116,6 +114,8 @@ Published AssistX paths:
   /api/v1/auth/whoami
   /api/v1/runtime/catalog
   /api/v1/agent/chat/completions
+  /api/v1/agent/standard/capabilities
+  /api/v1/agent/standard/responses
   /api/v1/model/chat/completions
 
 Existing unrelated Serve roots and Funnel mappings were not reset or replaced.

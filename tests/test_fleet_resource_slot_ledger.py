@@ -292,3 +292,30 @@ def test_default_staging_cli_does_not_create_resource_grant_or_do_inference(tmp_
     assert '"task_admission": "HOLD"' in output.stdout
     assert "EXPLICIT_STAGING_ONLY" in output.stdout
     assert list(tmp_path.iterdir()) == []
+
+
+def test_strict_heavy_claim_never_reclaims_expired_occupied_slot(ledger):
+    old=ledger.acquire('old-task','old-claim',slot_index=0,duration_ms=10,now_ms=NOW)
+    assert ledger.free_slots(now_ms=NOW+11)==(1,)
+    with pytest.raises(SlotLeaseDenied,match='resource_slots_exhausted'):
+        ledger.acquire('new-task','new-claim',slot_index=0,now_ms=NOW+11,allow_expired_reclaim=False)
+    with sqlite3.connect(ledger.path) as c:
+        assert c.execute('SELECT fence_epoch FROM resource_slot WHERE slot=0').fetchone()[0]==old.epoch
+    assert ledger.acquire('new-task','new-claim',slot_index=1,now_ms=NOW+11,allow_expired_reclaim=False).slot==1
+
+
+def test_ledger_samples_clock_after_transaction_lock(ledger,monkeypatch):
+    # Inject lock acquisition delay deterministically, without sleeps or real-time assumptions.
+    clock=[NOW]
+    monkeypatch.setattr(SLOT_MODULE.time,'time',lambda:clock[0]/1000)
+    original=ledger._transact
+    def delayed(callback):
+        def locked(conn):
+            clock[0]=NOW+200000
+            return callback(conn)
+        return original(locked)
+    monkeypatch.setattr(ledger,'_transact',delayed)
+    with pytest.raises(SlotLeaseDenied,match='resource_owner_grant_invalid_or_expired'):
+        ledger.acquire('task','claim')
+    with sqlite3.connect(ledger.path) as c:
+        assert c.execute('SELECT count(*) FROM resource_slot WHERE token_sha256 IS NOT NULL').fetchone()[0]==0
