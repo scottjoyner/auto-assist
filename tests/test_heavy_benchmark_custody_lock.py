@@ -7,7 +7,7 @@ import pytest
 from assistx.heavy_benchmark_custody import BenchmarkKeyCustody
 from assistx.heavy_task_queue import QueueUnavailable
 
-PASSPHRASE = "benchmark custody lock test passphrase"
+TEST_PHRASE = "test-test-test-test"
 
 
 def make_custody(root, replica):
@@ -17,7 +17,7 @@ def make_custody(root, replica):
         replica=replica,
         cycles=2,
         tasks_per_cycle=34,
-        passphrase=PASSPHRASE,
+        passphrase=TEST_PHRASE,
         local_storage_check=lambda _: True,
     )
 
@@ -29,7 +29,7 @@ def load_custody(root, replica):
         replica=replica,
         cycles=2,
         tasks_per_cycle=34,
-        passphrase=PASSPHRASE,
+        passphrase=TEST_PHRASE,
         local_storage_check=lambda _: True,
     )
 
@@ -55,7 +55,7 @@ replica = Path(sys.argv[2])
 BenchmarkKeyCustody.load(
     root / ".benchmark-key-custody.json",
     root=root, replica=replica, cycles=2, tasks_per_cycle=34,
-    passphrase="benchmark custody lock test passphrase",
+    passphrase="test-test-test-test",
     local_storage_check=lambda _: True,
 )
 os._exit(0)

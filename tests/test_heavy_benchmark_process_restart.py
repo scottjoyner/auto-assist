@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "benchmark-heavy-encrypted-retention.py"
-PASSPHRASE = "benchmark process restart passphrase"
+TEST_PHRASE = "test-test-test-test"
 
 
 def load_benchmark():
@@ -52,7 +52,7 @@ module.run(
 os._exit(74)
 """
     result = subprocess.run(
-        [sys.executable, "-c", child, str(SCRIPT), str(root), str(replica), PASSPHRASE],
+        [sys.executable, "-c", child, str(SCRIPT), str(root), str(replica), TEST_PHRASE],
         env=os.environ.copy(),
         capture_output=True,
         text=True,
@@ -76,7 +76,7 @@ os._exit(74)
         replica,
         cycles=2,
         tasks_per_cycle=34,
-        passphrase=PASSPHRASE,
+        passphrase=TEST_PHRASE,
         local_storage_check=lambda _: True,
         resume=True,
     )

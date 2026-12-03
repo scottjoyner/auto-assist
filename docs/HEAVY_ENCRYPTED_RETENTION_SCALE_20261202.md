@@ -313,10 +313,10 @@ The subprocess `os._exit` test exercises a real process exit and fresh-process
 resume. It is not an actual SIGKILL, power-loss or NAS-disconnect qualification.
 Those physical interruption tests remain mandatory before the million-transition run.
 
-All 265 tests across the 42 `test_heavy_*.py` files pass locally, including
-custody, process-death recovery, paired retention, encrypted import and restore.
-Python compilation and `git diff --check` pass. The run emitted one unrelated
-Starlette/httpx deprecation warning. Ruff is not installed in the current X1-370
+All 265 tests across the 42 `test_heavy_*.py` files pass locally (1 skipped),
+including custody, process-death recovery, paired retention, encrypted import
+and restore. Python compilation, local secret detection and `git diff --check`
+pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not installed in the current X1-370
 Python environment, so Ruff and the complete hosted suite remain required CI gates.
 
 The host's system Python currently reports `cryptography 41.0.7`; repository
@@ -344,6 +344,9 @@ python3 scripts/benchmark-heavy-encrypted-retention.py \
 
 Resume the same fixture with the identical arguments and add `--resume`.
 Do not reuse the old incomplete replica. Do not enable production retention.
-The 4 TB SSD was at 95% utilization in the latest host snapshot; despite
-207 GB free and a point-in-time pressure-guard PASS, sustained I/O headroom
-must be requalified before starting the new million-transition run.
+The intended benchmark root under `/home/scott/r9700-evaluation` is on the
+local root ext4 filesystem (72% used, 235 GB free in the latest snapshot); the
+NAS has 25 TB free. The separate 4 TB SSD is 95% used but is not the target
+filesystem for this benchmark. The pressure guard returned PASS at one point
+in time; require a sustained I/O-headroom window before starting the new
+million-transition run.
