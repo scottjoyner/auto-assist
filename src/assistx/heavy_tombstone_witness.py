@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from .heavy_task_queue import QueueUnavailable
 
 _RECEIPT_SCHEMA = "heavy-tombstone-witness-receipt.v1"
-_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v1"
+_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v2"
 _PARTITIONS = 256
 _MAX_COUNTER = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
