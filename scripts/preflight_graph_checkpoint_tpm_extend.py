@@ -20,7 +20,10 @@ from pathlib import Path
 APP_RANGE_START = 0x01500000
 APP_RANGE_END = 0x015FFFFF
 TPM_DEVICES = ("/dev/tpmrm0", "/dev/tpm0")
-CAPABILITY_QUERIES = ("properties-fixed", "algorithms", "commands", "handles-nv-index")
+CAPABILITY_QUERIES = (
+    "properties-fixed", "properties-variable", "algorithms", "commands",
+    "handles-nv-index",
+)
 
 
 class PreflightError(RuntimeError):
@@ -123,8 +126,27 @@ def _property_string(text: str, name: str) -> str:
     return match.group(1)
 
 
+def parse_hierarchy_auth_state(properties_variable: str) -> dict:
+    block = _property_block(properties_variable, "TPM2_PT_PERMANENT")
+    fields = (
+        "ownerAuthSet", "endorsementAuthSet", "lockoutAuthSet", "inLockout"
+    )
+    state = {}
+    for field in fields:
+        match = re.search(rf"(?m)^\s+{field}:\s+([01])\s*$", block)
+        if match is None:
+            raise PreflightError(f"TPM hierarchy property missing: {field}")
+        state[field] = match.group(1) == "1"
+    return {
+        "owner_auth_set": state["ownerAuthSet"],
+        "endorsement_auth_set": state["endorsementAuthSet"],
+        "lockout_auth_set": state["lockoutAuthSet"],
+        "in_lockout": state["inLockout"],
+    }
+
+
 def parse_capabilities(properties: str, algorithms: str, commands: str,
-                       nv_handles: str) -> dict:
+                       nv_handles: str, properties_variable: str | None = None) -> dict:
     family = _property_string(properties, "TPM2_PT_FAMILY_INDICATOR")
     manufacturer = _property_string(properties, "TPM2_PT_MANUFACTURER")
     firmware_1 = _property_raw(properties, "TPM2_PT_FIRMWARE_VERSION_1")
@@ -140,6 +162,28 @@ def parse_capabilities(properties: str, algorithms: str, commands: str,
         if APP_RANGE_START <= value <= APP_RANGE_END
     ]
     sha256 = re.search(r"(?im)^sha256:\s*$", algorithms) is not None
+    hierarchy_auth = (
+        parse_hierarchy_auth_state(properties_variable)
+        if properties_variable is not None else None
+    )
+    provisioning_blockers = []
+    if family != "2.0":
+        provisioning_blockers.append("not_tpm_2_0")
+    if not sha256:
+        provisioning_blockers.append("sha256_not_supported")
+    if int(nv_index_max, 0) < 32 or int(nv_buffer_max, 0) < 32:
+        provisioning_blockers.append("nv_extend_digest_size_unsupported")
+    if hierarchy_auth is None:
+        provisioning_blockers.append("hierarchy_auth_state_not_queried")
+    else:
+        if not hierarchy_auth["owner_auth_set"]:
+            provisioning_blockers.append("owner_hierarchy_auth_not_set")
+        if not hierarchy_auth["lockout_auth_set"]:
+            provisioning_blockers.append("lockout_hierarchy_auth_not_set")
+        if hierarchy_auth["in_lockout"]:
+            provisioning_blockers.append("tpm_in_lockout")
+    if app_handles:
+        provisioning_blockers.append("reserved_application_nv_range_occupied")
     required_commands = {
         "nv_define_space": "TPM2_CC_NV_DefineSpace",
         "nv_read": "TPM2_CC_NV_Read",
@@ -150,6 +194,8 @@ def parse_capabilities(properties: str, algorithms: str, commands: str,
         key: re.search(rf"(?im)^{re.escape(command)}:\s*$", commands) is not None
         for key, command in required_commands.items()
     }
+    if not all(command_support.values()):
+        provisioning_blockers.append("required_nv_commands_missing")
     return {
         "family": family,
         "manufacturer": manufacturer,
@@ -169,6 +215,9 @@ def parse_capabilities(properties: str, algorithms: str, commands: str,
         "nv_handles": [f"0x{value:08x}" for value in handles],
         "application_range_occupied": app_handles,
         "application_range_clear": not app_handles,
+        "hierarchy_auth": hierarchy_auth,
+        "provisioning_blockers": provisioning_blockers,
+        "provisioning_ready": not provisioning_blockers,
     }
 
 
@@ -180,6 +229,7 @@ def main(argv=None) -> int:
         "status": "HOLD",
         "read_only": True,
         "persistent_state_modified": False,
+        "provisioning_status": "HOLD",
         "device": args.device,
     }
     try:
@@ -191,6 +241,7 @@ def main(argv=None) -> int:
         report["tpm"] = parse_capabilities(
             outputs["properties-fixed"], outputs["algorithms"],
             outputs["commands"], outputs["handles-nv-index"],
+            outputs["properties-variable"],
         )
         if report["tpm"]["family"] != "2.0":
             raise PreflightError("device does not report TPM 2.0")
@@ -210,6 +261,10 @@ def main(argv=None) -> int:
         )
         if report["status"] == "HOLD_INDEX_COLLISION":
             report["reason"] = "reserved application NV-index range is already occupied"
+        report["provisioning_status"] = (
+            "PASS" if report["status"] == "PASS"
+            and report["tpm"]["provisioning_ready"] else "HOLD"
+        )
     except PreflightError as exc:
         report["reason"] = str(exc)
     print(json.dumps(report, sort_keys=True, indent=2))

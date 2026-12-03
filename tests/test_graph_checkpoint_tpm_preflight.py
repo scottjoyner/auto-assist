@@ -44,10 +44,31 @@ NV_HANDLES = """0x01000001
 0x01800001
 """
 
+VARIABLE_PROPERTIES_SET = """TPM2_PT_PERMANENT:
+  ownerAuthSet:              1
+  endorsementAuthSet:        0
+  lockoutAuthSet:            1
+  inLockout:                 0
+"""
+
+VARIABLE_PROPERTIES_UNSET = """TPM2_PT_PERMANENT:
+  ownerAuthSet:              0
+  endorsementAuthSet:        0
+  lockoutAuthSet:            1
+  inLockout:                 0
+"""
+
+VARIABLE_PROPERTIES_LOCKOUT = """TPM2_PT_PERMANENT:
+  ownerAuthSet:              1
+  endorsementAuthSet:        0
+  lockoutAuthSet:            1
+  inLockout:                 1
+"""
+
 
 def test_parse_capabilities_reports_only_reserved_range_collisions():
     report = preflight.parse_capabilities(
-        PROPERTIES, ALGORITHMS, COMMANDS, NV_HANDLES
+        PROPERTIES, ALGORITHMS, COMMANDS, NV_HANDLES, VARIABLE_PROPERTIES_SET
     )
     assert report["family"] == "2.0"
     assert report["manufacturer"] == "SWTP"
@@ -72,11 +93,20 @@ def test_parse_capabilities_reports_only_reserved_range_collisions():
     ]
     assert report["application_range_occupied"] == ["0x01500010"]
     assert report["application_range_clear"] is False
+    assert report["hierarchy_auth"] == {
+        "owner_auth_set": True,
+        "endorsement_auth_set": False,
+        "lockout_auth_set": True,
+        "in_lockout": False,
+    }
+    assert report["provisioning_ready"] is False
+    assert "reserved_application_nv_range_occupied" in report["provisioning_blockers"]
 
 
 def test_parse_capabilities_holds_if_nv_extend_or_sha256_missing():
     report = preflight.parse_capabilities(
-        PROPERTIES, "sha1:\n", "TPM2_CC_NV_Read:\n", ""
+        PROPERTIES, "sha1:\n", "TPM2_CC_NV_Read:\n", "",
+        VARIABLE_PROPERTIES_SET,
     )
     assert report["sha256_supported"] is False
     assert report["nv_extend_supported"] is False
@@ -100,7 +130,7 @@ def test_parse_capabilities_holds_if_any_required_nv_command_is_missing(
         line for line in COMMANDS.splitlines() if line != missing_command
     )
     report = preflight.parse_capabilities(
-        PROPERTIES, ALGORITHMS, commands, ""
+        PROPERTIES, ALGORITHMS, commands, "", VARIABLE_PROPERTIES_SET
     )
     assert report["required_commands_supported"] is False
     command_key = {
@@ -125,7 +155,8 @@ def test_preflight_getcap_runs_only_read_only_capability_queries(tmp_path):
         f"outputs={{'properties-fixed':{PROPERTIES!r},"
         f"'algorithms':{ALGORITHMS!r},"
         f"'commands':{COMMANDS!r},"
-        f"'handles-nv-index':{NV_HANDLES!r}}}\n"
+        f"'handles-nv-index':{NV_HANDLES!r},"
+        f"'properties-variable':{VARIABLE_PROPERTIES_SET!r}}}\n"
         "sys.stdout.write(outputs[cap])\n",
         encoding="utf-8",
     )
@@ -188,6 +219,60 @@ def test_preflight_rejects_caller_owned_symlink_when_running_as_root(
         preflight.trusted_tool_path(str(alias))
 
 
+def test_parse_hierarchy_auth_state_reports_owner_and_lockout_flags():
+    state = preflight.parse_hierarchy_auth_state(VARIABLE_PROPERTIES_UNSET)
+    assert state == {
+        "owner_auth_set": False,
+        "endorsement_auth_set": False,
+        "lockout_auth_set": True,
+        "in_lockout": False,
+    }
+
+
+def test_parse_capabilities_holds_provisioning_when_owner_auth_is_unset():
+    report = preflight.parse_capabilities(
+        PROPERTIES, ALGORITHMS, COMMANDS, "", VARIABLE_PROPERTIES_UNSET
+    )
+    assert report["application_range_clear"] is True
+    assert report["provisioning_ready"] is False
+    assert report["provisioning_blockers"] == ["owner_hierarchy_auth_not_set"]
+
+
+def test_parse_capabilities_holds_provisioning_during_tpm_lockout():
+    report = preflight.parse_capabilities(
+        PROPERTIES, ALGORITHMS, COMMANDS, "", VARIABLE_PROPERTIES_LOCKOUT
+    )
+    assert report["provisioning_ready"] is False
+    assert "tpm_in_lockout" in report["provisioning_blockers"]
+
+
+def test_preflight_main_reports_hardware_pass_but_provisioning_hold_for_empty_owner_auth(
+    monkeypatch, capsys,
+):
+    monkeypatch.setattr(
+        preflight, "check_device_access",
+        lambda device: {"path": device, "open_rw": "PASS"},
+    )
+    outputs = {
+        "properties-fixed": PROPERTIES,
+        "properties-variable": VARIABLE_PROPERTIES_UNSET,
+        "algorithms": ALGORITHMS,
+        "commands": COMMANDS,
+        "handles-nv-index": "",
+    }
+    monkeypatch.setattr(
+        preflight, "run_getcap",
+        lambda device, capability: outputs[capability],
+    )
+    assert preflight.main([]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "PASS"
+    assert report["provisioning_status"] == "HOLD"
+    assert report["tpm"]["hierarchy_auth"]["owner_auth_set"] is False
+    assert "owner_hierarchy_auth_not_set" in report["tpm"]["provisioning_blockers"]
+    assert report["persistent_state_modified"] is False
+
+
 @pytest.mark.parametrize(
     ("missing_command", "missing_key"),
     [
@@ -212,6 +297,7 @@ def test_preflight_main_holds_when_a_required_nv_command_is_missing(
             if line != missing_command
         ),
         "handles-nv-index": "",
+        "properties-variable": VARIABLE_PROPERTIES_SET,
     }
     monkeypatch.setattr(
         preflight, "run_getcap",
@@ -233,7 +319,7 @@ def test_preflight_command_parser_does_not_accept_nv_command_prefixes():
         )
     )
     report = preflight.parse_capabilities(
-        PROPERTIES, ALGORITHMS, lookalikes, ""
+        PROPERTIES, ALGORITHMS, lookalikes, "", VARIABLE_PROPERTIES_SET
     )
     assert report["command_support"] == {
         "nv_define_space": False,
@@ -258,7 +344,9 @@ def test_preflight_rejects_nv_limits_below_sha256_digest_size():
     small = PROPERTIES.replace("raw: 0x800", "raw: 0x10").replace(
         "raw: 0x400", "raw: 0x10"
     )
-    report = preflight.parse_capabilities(small, ALGORITHMS, COMMANDS, "")
+    report = preflight.parse_capabilities(
+        small, ALGORITHMS, COMMANDS, "", VARIABLE_PROPERTIES_SET
+    )
     assert report["nv_extend_digest_size_supported"] is False
 
 
@@ -279,6 +367,11 @@ def test_deathstar_physical_preflight_evidence_is_read_only_and_complete():
     assert evidence["system_service_installed"] is False
     assert evidence["physical_tpm_nv_state_modified"] is False
     assert report["status"] == "PASS"
+    assert report["provisioning_status"] == "HOLD"
+    assert report["tpm"]["hierarchy_auth"]["owner_auth_set"] is False
+    assert report["tpm"]["hierarchy_auth"]["lockout_auth_set"] is True
+    assert report["tpm"]["hierarchy_auth"]["in_lockout"] is False
+    assert "owner_hierarchy_auth_not_set" in report["tpm"]["provisioning_blockers"]
     assert report["read_only"] is True
     assert report["persistent_state_modified"] is False
     assert report["device_access"]["open_rw"] == "PASS"
@@ -293,6 +386,7 @@ def test_deathstar_physical_preflight_evidence_is_read_only_and_complete():
     assert sandbox["result"] == "success"
     assert sandbox["main_process_exit_status"] == 0
     assert sandbox["preflight_status"] == "PASS"
+    assert sandbox["provisioning_status"] == "HOLD"
     assert sandbox["same_security_properties_as_committed_preflight_unit"] is True
     assert sandbox["persistent_unit_installed"] is False
     assert sandbox["temporary_files_removed"] is True

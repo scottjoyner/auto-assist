@@ -199,13 +199,19 @@ The preflight used a root-owned temporary copy of the read-only script and its
 TPM tool-custody module; that temporary copy was removed after the report was
 captured. It was also repeated in a transient systemd service using the same
 security properties as the committed one-shot preflight unit. Systemd reported
-success and the main process exited 0 with another `PASS`; the transient unit
-and its temporary files were removed. No system package or persistent service
-was installed, and no NV index was defined, written, extended, cleared, or
-provisioned. The committed one-shot preflight unit is not installed. The
-production `assistx-graph-checkpoint-witness.service` remains absent. The
-interactive `scott` account still cannot access the TPM directly, which is
-intentional.
+success and the main process exited 0 with another hardware `PASS`; the
+transient unit and its temporary files were removed. No system package or
+persistent service was installed, and no NV index was defined, written,
+extended, cleared, or provisioned. The committed one-shot preflight unit is not
+installed. The production `assistx-graph-checkpoint-witness.service` remains
+absent. The interactive `scott` account still cannot access the TPM directly,
+which is intentional.
+
+The additional `properties-variable` GetCapability query reports
+`ownerAuthSet=0`, `endorsementAuthSet=0`, `lockoutAuthSet=1`, and `inLockout=0`.
+Therefore the hardware capability result is `PASS`, but the separate
+`provisioning_status` is **HOLD** with blocker
+`owner_hierarchy_auth_not_set`. The complete report preserves this distinction.
 
 Owner/index authorization custody is not established yet: the designated
 `/etc/assistx-witness` configuration and secret directory is absent, and
@@ -259,20 +265,30 @@ must never be mounted into the long-running witness service.
 
 `scripts/provision_graph_checkpoint_tpm_extend.py` requires root, a root-owned
 private owner-auth file, a service-owned private index-auth file, an index in
-the dedicated range, and an exact `--confirm-index` match. It uses
-`NV_DefineSpace` followed by a single genesis `NV_Extend` and verifies the
-readback. It has no clear/undefine/reuse path. If definition succeeds but the
-genesis extension or readback is interrupted, treat the index as occupied and
-HOLD; do not clear it or retry against an assumed-empty index. Provisioning
-still requires explicit operator approval after the custody review.
+the dedicated range, and an exact numeric `--confirm-index` match. Immediately
+before any NV write, it repeats all five read-only GetCapability queries and
+refuses unless TPM 2.0, SHA-256, required NV commands, digest capacity, a clear
+reserved range, `ownerAuthSet=1`, `lockoutAuthSet=1`, and `inLockout=0` are all
+verified. This prevents accidentally attempting NV definition with the
+currently empty owner hierarchy authorization.
+
+After those gates, it uses `NV_DefineSpace` followed by a single genesis
+`NV_Extend` and verifies the readback. It has no clear/undefine/reuse path. If
+definition succeeds but the genesis extension or readback is interrupted,
+treat the index as occupied and HOLD; do not clear it or retry against an
+assumed-empty index. Provisioning still requires explicit operator approval
+after owner-auth custody review and deliberate setting of a non-empty owner
+authorization.
 
 Outstanding gates:
 
 1. Complete the read-only physical GetCapability preflight on X1-370; Deathstar
    has passed, with its full report preserved in the repository.
-2. Establish TPM owner- and index-authorization custody on Deathstar, then
-   obtain explicit operator approval for provisioning the reserved index. Do
-   not clear or reset a TPM to resolve unknown authorization.
+2. Establish a root-only owner-authorization secret and deliberately set the
+   TPM owner hierarchy from its current empty state; verify `ownerAuthSet=1`.
+   Establish the separate service-owned index-auth secret. This hierarchy
+   change and subsequent NV provisioning both require explicit operator
+   approval. Never touch the already-set lockout authorization.
 3. Install and qualify the production witness service on Deathstar, preserving
    its `graph-witness` plus `tss` access boundary. The production service
    remains uninstalled.

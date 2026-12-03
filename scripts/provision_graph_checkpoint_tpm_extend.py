@@ -11,6 +11,14 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from preflight_graph_checkpoint_tpm_extend import (  # noqa: E402
+    CAPABILITY_QUERIES,
+    PreflightError,
+    check_device_access,
+    parse_capabilities,
+    run_getcap,
+)
+
 from assistx.tpm_tool_custody import (  # noqa: E402
     TPMToolCustodyError,
     resolve_tpm_tool,
@@ -91,7 +99,11 @@ def main():
         parser.error("service account must be unprivileged and distinct from the TPM owner")
     if not 0x01500000 <= args.index <= 0x015FFFFF:
         parser.error("index must be in the dedicated 0x01500000-0x015FFFFF application range")
-    if args.confirm_index.lower() != hex(args.index):
+    try:
+        confirmed_index = int(args.confirm_index, 0)
+    except ValueError:
+        parser.error("--confirm-index must be a valid integer")
+    if confirmed_index != args.index:
         parser.error("--confirm-index must exactly match --index")
     if args.device not in ("/dev/tpm0", "/dev/tpmrm0"):
         parser.error("device must be /dev/tpm0 or /dev/tpmrm0")
@@ -106,6 +118,33 @@ def main():
         "TPM2TOOLS_TCTI": f"device:{args.device}",
     }
     index = hex(args.index)
+
+    # Re-run every read-only capability and hierarchy-auth check immediately
+    # before the irreversible create-only NV_DefineSpace operation.
+    try:
+        check_device_access(args.device)
+        outputs = {
+            capability: run_getcap(args.device, capability)
+            for capability in CAPABILITY_QUERIES
+        }
+        preflight = parse_capabilities(
+            outputs["properties-fixed"], outputs["algorithms"],
+            outputs["commands"], outputs["handles-nv-index"],
+            outputs["properties-variable"],
+        )
+    except PreflightError as exc:
+        raise SystemExit(f"read-only TPM preflight failed; refusing NV provisioning: {exc}") from exc
+    if (preflight["family"] != "2.0"
+            or not preflight["sha256_supported"]
+            or not preflight["required_commands_supported"]
+            or not preflight["nv_extend_digest_size_supported"]
+            or not preflight["application_range_clear"]
+            or not preflight["provisioning_ready"]):
+        blockers = ",".join(preflight["provisioning_blockers"])
+        raise SystemExit(
+            "TPM provisioning preflight is HOLD; refusing NV provisioning: "
+            + (blockers or "hardware capability requirement failed")
+        )
 
     # NV_DefineSpace is create-only. Never clear or undefine an existing index.
     run("tpm2_nvdefine", [

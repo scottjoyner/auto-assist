@@ -38,6 +38,7 @@
       "path": "/dev/tpmrm0"
     },
     "persistent_state_modified": false,
+    "provisioning_status": "HOLD",
     "read_only": true,
     "status": "PASS",
     "tpm": {
@@ -52,6 +53,12 @@
       "family": "2.0",
       "firmware_version_1": "0xB0008",
       "firmware_version_2": "0x320D62",
+      "hierarchy_auth": {
+        "endorsement_auth_set": false,
+        "in_lockout": false,
+        "lockout_auth_set": true,
+        "owner_auth_set": false
+      },
       "manufacturer": "INTC",
       "nv_buffer_max": "0x800",
       "nv_buffer_max_bytes": 2048,
@@ -60,10 +67,18 @@
       "nv_handles": [],
       "nv_index_max": "0x800",
       "nv_index_max_bytes": 2048,
+      "provisioning_blockers": [
+        "owner_hierarchy_auth_not_set"
+      ],
+      "provisioning_ready": false,
       "required_commands_supported": true,
       "sha256_supported": true
     }
   },
+  "provisioning_blockers": [
+    "owner_hierarchy_auth_not_set"
+  ],
+  "provisioning_status": "HOLD",
   "schema": "assistx.physical-tpm-preflight-evidence.v1",
   "system_package_installed": false,
   "system_service_installed": false,
@@ -86,16 +101,18 @@
       "RestrictAddressFamilies=AF_UNIX",
       "IPAddressDeny=any"
     ],
+    "provisioning_status": "HOLD",
     "result": "success",
     "same_security_properties_as_committed_preflight_unit": true,
     "temporary_files_removed": true,
-    "timestamp": "2026-12-03T16:25:05-05:00",
-    "transient_unit": "assistx-tpm-preflight-sandbox-20261203.service"
+    "timestamp": "2026-12-03T16:48:21-05:00",
+    "transient_unit": "assistx-tpm-preflight-auth-audit-final-20261203.service"
   },
-  "timestamp": "2026-12-03T16:21:33-05:00",
+  "timestamp": "2026-12-03T16:48:21-05:00",
   "tooling": {
-    "preflight_script_sha256": "fa28435a2fa693f38840a9ea375034be90b291f37db3c5069b3e419b92f64910",
+    "preflight_script_sha256": "c8dc89c81b0af5cae528e903f1e30a3b73aaca6b31e67f05c31fa46f78d17943",
     "preflight_source_commit": "dd2c5a5db45dfa358952ef9c054564e2b597ed62",
+    "preflight_source_parent_commit": "7765b95bb080775187485d223a86ea845e217372",
     "tpm2_binary_sha256": "ff6bf9bc417ed8ed75d7e5d0ec4993d0b4d769d74f0ae7a028d6f4d3499d3e6c",
     "tpm2_tools_version": "5.6",
     "tpm_tool_custody_sha256": "5d8f9e8387aa8e35e0b4e4d0e5a4547bbace9db8f4df7ee51ed20d65a7a6e80a"
