@@ -1,0 +1,89 @@
+{
+  "execution_identity": {
+    "gid": 981,
+    "primary_group": "graph-witness",
+    "supplementary_groups": [
+      "tss"
+    ],
+    "uid": 995,
+    "user": "graph-witness"
+  },
+  "execution_method": "root SSH launched runuser as graph-witness against a root-owned temporary copy of the read-only preflight script and its TPM tool-custody module; no system package or service was installed",
+  "host": "deathstar-XPS-8920",
+  "kernel": "6.17.0-40-generic",
+  "physical_tpm_nv_state_modified": false,
+  "preflight": {
+    "device": "/dev/tpmrm0",
+    "device_access": {
+      "group_gid": 105,
+      "major": 252,
+      "minor": 65536,
+      "mode": "0o660",
+      "open_rw": "PASS",
+      "owner_uid": 105,
+      "path": "/dev/tpmrm0"
+    },
+    "persistent_state_modified": false,
+    "read_only": true,
+    "status": "PASS",
+    "tpm": {
+      "application_range_clear": true,
+      "application_range_occupied": [],
+      "command_support": {
+        "nv_define_space": true,
+        "nv_extend": true,
+        "nv_read": true,
+        "nv_read_public": true
+      },
+      "family": "2.0",
+      "firmware_version_1": "0xB0008",
+      "firmware_version_2": "0x320D62",
+      "manufacturer": "INTC",
+      "nv_buffer_max": "0x800",
+      "nv_buffer_max_bytes": 2048,
+      "nv_extend_digest_size_supported": true,
+      "nv_extend_supported": true,
+      "nv_handles": [],
+      "nv_index_max": "0x800",
+      "nv_index_max_bytes": 2048,
+      "required_commands_supported": true,
+      "sha256_supported": true
+    }
+  },
+  "schema": "assistx.physical-tpm-preflight-evidence.v1",
+  "system_package_installed": false,
+  "system_service_installed": false,
+  "systemd_sandbox_validation": {
+    "main_process_exit_status": 0,
+    "persistent_unit_installed": false,
+    "preflight_status": "PASS",
+    "properties": [
+      "User=graph-witness",
+      "Group=graph-witness",
+      "SupplementaryGroups=tss",
+      "DevicePolicy=closed",
+      "DeviceAllow=/dev/tpmrm0 rw",
+      "PrivateDevices=no",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=true",
+      "NoNewPrivileges=true",
+      "CapabilityBoundingSet=empty",
+      "RestrictAddressFamilies=AF_UNIX",
+      "IPAddressDeny=any"
+    ],
+    "result": "success",
+    "same_security_properties_as_committed_preflight_unit": true,
+    "temporary_files_removed": true,
+    "timestamp": "2026-12-03T16:25:05-05:00",
+    "transient_unit": "assistx-tpm-preflight-sandbox-20261203.service"
+  },
+  "timestamp": "2026-12-03T16:21:33-05:00",
+  "tooling": {
+    "preflight_script_sha256": "fa28435a2fa693f38840a9ea375034be90b291f37db3c5069b3e419b92f64910",
+    "preflight_source_commit": "dd2c5a5db45dfa358952ef9c054564e2b597ed62",
+    "tpm2_binary_sha256": "ff6bf9bc417ed8ed75d7e5d0ec4993d0b4d769d74f0ae7a028d6f4d3499d3e6c",
+    "tpm2_tools_version": "5.6",
+    "tpm_tool_custody_sha256": "5d8f9e8387aa8e35e0b4e4d0e5a4547bbace9db8f4df7ee51ed20d65a7a6e80a"
+  }
+}

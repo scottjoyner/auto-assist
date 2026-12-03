@@ -176,13 +176,46 @@ only. No system package was installed.
 
 Deathstar exposes `/dev/tpm0` and `/dev/tpmrm0`; the latter is `tss:tss`
 mode `0660`. The dedicated `graph-witness` account exists and is a member of
-`tss`, and `tpm2-tools` is installed. This is a better prepared device-access
-posture than the interactive account on X1-370. However, the interactive
-`scott` SSH account is not a member of `tss`, noninteractive sudo cannot switch
-to `graph-witness`, and `assistx-graph-checkpoint-witness.service` is not
-installed. The actual service-account device open and physical GetCapability
-queries therefore remain unverified. No TPM NV index was modified or
-provisioned on either machine.
+`tss`, and `tpm2-tools` 5.6 is installed. The physical read-only preflight was
+run as `graph-witness` (uid 995, supplementary group `tss`) and returned
+**PASS**. The complete machine-readable report, including source/tool hashes,
+is preserved at
+`artifacts/tpm/physical-preflight-deathstar-20261203.json`.
+
+Verified physical results:
+
+| Capability | Result |
+| --- | --- |
+| TPM family / manufacturer | 2.0 / Intel (`INTC`) |
+| SHA-256 | Supported |
+| NV DefineSpace / Read / ReadPublic / Extend | All supported |
+| NV index maximum / NV buffer maximum | 2,048 / 2,048 bytes |
+| 32-byte SHA-256 NV Extend digest | Supported |
+| Existing NV handles in reserved application range | None |
+| Reserved range `0x01500000–0x015FFFFF` | Clear |
+| `/dev/tpmrm0` open as `graph-witness` | PASS (`tss:tss`, mode `0660`) |
+
+The preflight used a root-owned temporary copy of the read-only script and its
+TPM tool-custody module; that temporary copy was removed after the report was
+captured. It was also repeated in a transient systemd service using the same
+security properties as the committed one-shot preflight unit. Systemd reported
+success and the main process exited 0 with another `PASS`; the transient unit
+and its temporary files were removed. No system package or persistent service
+was installed, and no NV index was defined, written, extended, cleared, or
+provisioned. The committed one-shot preflight unit is not installed. The
+production `assistx-graph-checkpoint-witness.service` remains absent. The
+interactive `scott` account still cannot access the TPM directly, which is
+intentional.
+
+Owner/index authorization custody is not established yet: the designated
+`/etc/assistx-witness` configuration and secret directory is absent, and
+`/var/lib/graph-witness` contains only default account files, not a witness
+authority database. No authorization secret was read or created.
+
+The X1-370 physical GetCapability inventory remains unverified because its
+Fleet Commander execution context is device-confined and the normal interactive
+account is not in `tss`; its static udev permissions and `graph-witness` group
+membership are correct, but no physical TPM command has completed there.
 
 ### Software TPM integration correction
 
@@ -204,14 +237,14 @@ they do not prove physical TPM capabilities or simulate physical power loss.
 
 Outstanding gates:
 
-1. Run the read-only physical GetCapability preflight as `graph-witness` on
-   Deathstar and on X1-370. The preflight must verify the actual TPM family,
-   SHA-256 support, NV Define/Read/ReadPublic/Extend commands, digest-sized NV
-   limits, and whether the reserved application index range is clear.
-2. Install and qualify the witness service on the separately administered
-   Deathstar host, preserving its `graph-witness` plus `tss` access boundary.
-3. Review TPM owner-authorization custody and approve a free NV index before
-   provisioning; do not clear or reset a TPM to resolve unknown authorization.
+1. Complete the read-only physical GetCapability preflight on X1-370; Deathstar
+   has passed, with its full report preserved in the repository.
+2. Establish TPM owner- and index-authorization custody on Deathstar, then
+   obtain explicit operator approval for provisioning the reserved index. Do
+   not clear or reset a TPM to resolve unknown authorization.
+3. Install and qualify the production witness service on Deathstar, preserving
+   its `graph-witness` plus `tss` access boundary. The production service
+   remains uninstalled.
 4. Register the exact checkpoint identity and verify the broker refusal key
    custody and witness public-key pin out of band.
 5. Run actual power-loss and NAS interruption qualification.

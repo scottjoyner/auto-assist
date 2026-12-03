@@ -260,3 +260,38 @@ def test_preflight_rejects_nv_limits_below_sha256_digest_size():
     )
     report = preflight.parse_capabilities(small, ALGORITHMS, COMMANDS, "")
     assert report["nv_extend_digest_size_supported"] is False
+
+
+def test_deathstar_physical_preflight_evidence_is_read_only_and_complete():
+    evidence_path = (
+        Path(__file__).resolve().parents[1]
+        / "artifacts/tpm/physical-preflight-deathstar-20261203.json"
+    )
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    report = evidence["preflight"]
+    tpm = report["tpm"]
+    sandbox = evidence["systemd_sandbox_validation"]
+
+    assert evidence["host"] == "deathstar-XPS-8920"
+    assert evidence["execution_identity"]["user"] == "graph-witness"
+    assert evidence["system_package_installed"] is False
+    assert evidence["system_service_installed"] is False
+    assert evidence["physical_tpm_nv_state_modified"] is False
+    assert report["status"] == "PASS"
+    assert report["read_only"] is True
+    assert report["persistent_state_modified"] is False
+    assert report["device_access"]["open_rw"] == "PASS"
+    assert tpm["family"] == "2.0"
+    assert tpm["manufacturer"] == "INTC"
+    assert tpm["sha256_supported"] is True
+    assert tpm["required_commands_supported"] is True
+    assert all(tpm["command_support"].values())
+    assert tpm["nv_extend_digest_size_supported"] is True
+    assert tpm["application_range_clear"] is True
+    assert tpm["application_range_occupied"] == []
+    assert sandbox["result"] == "success"
+    assert sandbox["main_process_exit_status"] == 0
+    assert sandbox["preflight_status"] == "PASS"
+    assert sandbox["same_security_properties_as_committed_preflight_unit"] is True
+    assert sandbox["persistent_unit_installed"] is False
+    assert sandbox["temporary_files_removed"] is True
