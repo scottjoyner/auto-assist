@@ -73,21 +73,26 @@ metadata and table overhead. It is not evidence of billion-event capacity.
 ### Current hardened 10-million-key qualification
 
 The current implementation, including per-lookup binding/catalog validation
-and deterministic content-root calculation, completed a separate 10-million
-key run. The machine-readable report is
-`reports/partitioned-exact-tombstone-10m-hardened-20261203.json`:
+and deterministic content-root calculation, completed two 10-million-key runs.
+Machine-readable reports:
 
-- 10,000,000 keys across all 256 partitions; 320,000,000 raw key bytes.
-- Insert throughput: 170,582 rows/s over 58.623 s.
-- Exact hit lookups: 67,286/s; exact miss lookups: 67,921/s.
-- Full streaming audit and content-root calculation: 2.857 s.
-- SQLite integrity check: 0.909 s; result `ok`.
-- Database size: 415,485,952 bytes; WAL checkpoint `[0,0,0]`.
-- Content root: `1f921c1479c94249d708355110330820f593351b0d8197955312837c7fbb8e46`.
+- `reports/partitioned-exact-tombstone-10m-hardened-20261203.json`
+- `reports/partitioned-exact-tombstone-10m-hardened-repeat2-20261203.json`
 
-This is one synthetic local-filesystem run. It establishes a current 10M
-qualification point, not repeated-run confidence, NAS behavior, 100M/1B
-capacity, or production retention readiness.
+Both runs inserted 10,000,000 keys across all 256 partitions (320,000,000 raw
+key bytes), returned exact hit/miss results, passed SQLite integrity checks,
+and completed WAL checkpoints with `[0,0,0]`. Across the two runs:
+
+- Insert throughput: 170,582–174,361 rows/s (57.35–58.62 s).
+- Exact hit lookups: 63,605–67,286/s.
+- Exact miss lookups: 60,597–67,921/s.
+- Full streaming audit plus content-root calculation: 2.857–3.035 s.
+- SQLite integrity check: 0.909–0.910 s; result `ok`.
+- Database size: 415,485,952–415,490,048 bytes.
+
+The two independent synthetic local-filesystem runs provide a preliminary
+repeatability check, not a statistically powered benchmark. They do not
+establish NAS behavior, 100M/1B capacity, or production retention readiness.
 
 A separate 1,000,000-key run also passed with all 256 partitions active:
 313,913 inserts/s, 233,935 hit lookups/s, 262,403 miss lookups/s, 0.238 s
