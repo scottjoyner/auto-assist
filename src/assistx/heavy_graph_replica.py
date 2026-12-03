@@ -86,7 +86,7 @@ def _validate_pending_entries(fd,expected_names):
             raise QueueUnavailable('replica pending publication changed') from exc
         if (
             not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
-            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink not in (1,2)
+            or info.st_mode&0o022 or info.st_nlink!=1
             or info.st_size>MAX_BYTES*2
         ):
             raise QueueUnavailable('replica pending publication custody invalid')
