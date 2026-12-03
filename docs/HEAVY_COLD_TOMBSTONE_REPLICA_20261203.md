@@ -80,13 +80,14 @@ verify_cold_replica() re-reads every object and verifies:
 
 A successful content verification is not authentication or freshness. A
 locally restored older but internally valid replica could still pass. Supplying
-expected_manifest_sha256 binds verification to a digest obtained from a
-separately trusted live witness. The receipt itself is unsigned and cannot
-authorize retention.
+expected_manifest_sha256 and expected_receipt_sha256 bind verification to
+both digests obtained from a separately trusted live witness. The receipt
+itself is unsigned and cannot authorize retention.
 
 ## Restore
 
-restore_cold_replica() requires an expected current manifest digest. It:
+restore_cold_replica() requires both the current manifest digest and the
+replica receipt digest from the external witness. It:
 
 1. Verifies the complete replica and its manifest ancestry.
 2. Copies all objects into a new local staging directory.
