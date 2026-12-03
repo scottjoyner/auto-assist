@@ -294,6 +294,7 @@ def test_restore_requires_new_destination_and_trusted_manifest_digest(tmp_path):
             verified.replica_id,
             tmp_path / "cold",
             expected_manifest_sha256=source.manifest_digest_sha256,
+            expected_receipt_sha256=verified.receipt_sha256,
         )
     with pytest.raises(QueueUnavailable, match="trusted witness head"):
         restore_cold_replica(
@@ -301,6 +302,7 @@ def test_restore_requires_new_destination_and_trusted_manifest_digest(tmp_path):
             verified.replica_id,
             tmp_path / "wrong-anchor-restore",
             expected_manifest_sha256="00" * 32,
+            expected_receipt_sha256=verified.receipt_sha256,
         )
 
     restored = restore_cold_replica(
