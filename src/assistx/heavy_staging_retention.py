@@ -13,7 +13,7 @@ from .heavy_graph_staging_sink import ExecutionGraphStagingSink
 from .heavy_task_queue import QueueUnavailable
 
 
-def reclaim_archived_staging_segment(sink,reader,*,authorize):
+def reclaim_archived_staging_segment(sink,reader,*,authorize,verify_before_commit=None):
     if not isinstance(sink,ExecutionGraphStagingSink) or not isinstance(reader,GraphArchiveReader) or reader.source_binding!=sink.binding or not hmac.compare_digest(reader.source_key,sink.key):raise ValueError('archive and staging identity mismatch')
     def check():
         sink._check();reader._check()
@@ -50,5 +50,7 @@ def reclaim_archived_staging_segment(sink,reader,*,authorize):
             c.execute('INSERT INTO staging_retired_batch VALUES(?,?,?)',(batch['mac'],p['through'],hashlib.sha256(raw.encode()).hexdigest()));c.execute('DELETE FROM staging_batch WHERE mac=?',(batch['mac'],))
         for kind,n in [('transition',events),('artifact',artifacts),('edges',events+artifacts)]:
             if n:c.execute('UPDATE staging_counts SET n=n-? WHERE kind=?',(n,kind))
-        c.execute('UPDATE staging_retention SET through=?,archive_binding=?,archive_head=? WHERE id=1',(through,reader.binding,digest));sink._counts(c);check()
+        c.execute('UPDATE staging_retention SET through=?,archive_binding=?,archive_head=? WHERE id=1',(through,reader.binding,digest));sink._counts(c)
+        if verify_before_commit is not None and verify_before_commit() is not True:raise QueueUnavailable('retention evidence not confirmed')
+        check()
         return {'status':'reclaimed','through':through,'removed_events':events,'removed_artifacts':artifacts,'archive_segment_sha256':digest,'production_graph':False}

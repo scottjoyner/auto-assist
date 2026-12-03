@@ -17,7 +17,7 @@ from .heavy_graph_restore import GraphArchiveReader
 from .heavy_task_queue import QueueUnavailable
 
 
-def reclaim_archived_inbox_segment(delivery,reader,*,authorize):
+def reclaim_archived_inbox_segment(delivery,reader,*,authorize,verify_before_commit=None):
     if not isinstance(delivery,GraphDelivery) or not isinstance(reader,GraphArchiveReader) or reader.source_binding!=delivery.binding or not hmac.compare_digest(reader.source_key,delivery.key):raise ValueError('archive and delivery identity mismatch')
     inbox=delivery.inbox
     def check():
@@ -53,6 +53,7 @@ def reclaim_archived_inbox_segment(delivery,reader,*,authorize):
         n=c.execute('DELETE FROM inbox_event WHERE seq>? AND seq<=?',(after,through)).rowcount
         if n!=len(events):raise QueueUnavailable('retention delete mismatch')
         c.execute('UPDATE inbox_retention SET through=?,archive_binding=?,archive_head=? WHERE id=1',(through,reader.binding,digest))
+        if verify_before_commit is not None and verify_before_commit() is not True:raise QueueUnavailable('retention evidence not confirmed')
         check()
         return {'status':'reclaimed','through':through,'removed_payloads':n,'archive_segment_sha256':digest,'production_graph':False}
 
