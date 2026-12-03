@@ -1,9 +1,12 @@
-import copy,sqlite3
+import copy
+import sqlite3
+
 import pytest
+from test_heavy_task_queue import ALLOW, evidence, queue
+
 from assistx.heavy_graph_inbox import ExecutionProjectionInbox
 from assistx.heavy_graph_projection import export_transition_page
 from assistx.heavy_task_queue import QueueUnavailable
-from test_heavy_task_queue import queue,ALLOW,evidence
 
 KEY=b'x'*32
 
@@ -39,3 +42,29 @@ def test_revocation_rolls_back(queue):
     seed(queue);dest=inbox(queue);p=page(queue);checks=iter([True,True,False]);dest.authorize=lambda _:next(checks)
     with pytest.raises(QueueUnavailable):dest.apply_page(0,p)
     dest.authorize=ALLOW;assert dest.cursor()==0
+
+
+def test_legacy_retired_event_index_migrates_to_keyed_fixed_width(queue):
+    dest=inbox(queue);event_id='a'*64
+    with sqlite3.connect(dest.path) as c:
+        c.execute('DROP TABLE inbox_retired_event')
+        c.execute('CREATE TABLE inbox_retired_event (event_id TEXT PRIMARY KEY) WITHOUT ROWID')
+        c.execute('INSERT INTO inbox_retired_event VALUES(?)',(event_id,))
+        c.execute('UPDATE inbox_checkpoint SET cursor=1,event_count=1 WHERE singleton=1')
+        c.execute("UPDATE inbox_retention SET through=1,archive_binding=?,archive_head=? WHERE id=1",('b'*64,'c'*64))
+    reopened=inbox(queue)
+    with sqlite3.connect(reopened.path) as c:
+        assert [r[1] for r in c.execute('PRAGMA table_info(inbox_retired_event)')]==['event_key']
+        assert c.execute('SELECT event_key FROM inbox_retired_event').fetchone()[0]==reopened._retired_event_key(event_id)
+
+
+def test_legacy_retired_event_index_migration_fails_closed_on_invalid_identity(queue):
+    dest=inbox(queue)
+    with sqlite3.connect(dest.path) as c:
+        c.execute('DROP TABLE inbox_retired_event')
+        c.execute('CREATE TABLE inbox_retired_event (event_id TEXT PRIMARY KEY) WITHOUT ROWID')
+        c.execute("INSERT INTO inbox_retired_event VALUES('not-a-hex-event-id')")
+    with pytest.raises(QueueUnavailable,match='legacy inbox replay index invalid'):inbox(queue)
+    with sqlite3.connect(dest.path) as c:
+        assert [r[1] for r in c.execute('PRAGMA table_info(inbox_retired_event)')]==['event_id']
+        assert c.execute('SELECT event_id FROM inbox_retired_event').fetchone()[0]=='not-a-hex-event-id'

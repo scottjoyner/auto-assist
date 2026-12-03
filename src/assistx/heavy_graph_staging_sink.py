@@ -5,22 +5,25 @@ nodes with explicit relationship edges. Graph effects and batch receipt share
 one SQLite transaction. The owner must separately qualify the production graph
 writer and migration; this class is only for an isolated destination file.
 """
-import hmac
 import hashlib
+import hmac
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import stat
 from contextlib import contextmanager
-from .heavy_graph_delivery import accept_graph_batch,_canonical
+from pathlib import Path
+
+from .heavy_graph_delivery import _canonical, accept_graph_batch
 from .heavy_task_queue import QueueUnavailable
+
 
 class ExecutionGraphStagingSink:
     def __init__(self,path,*,binding,key,authorize,max_events=32768):
         self.path=Path(path);self.binding=binding;self.key=key;self.authorize=authorize;self.max_events=max_events
         if not self.path.is_absolute() or not isinstance(binding,str) or not re.fullmatch(r'[0-9a-f]{64}',binding) or not isinstance(key,bytes) or len(key)<32 or type(max_events) is not int or not 100<=max_events<=131072:raise ValueError('invalid staging sink configuration')
+        self.retired_key=hmac.new(key,b'heavy-staging-retired-node-index.v1\0'+bytes.fromhex(binding),hashlib.sha256).digest()
         self._check();self._parent()
         try:
             fd=os.open(self.path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600);os.close(fd)
@@ -46,8 +49,29 @@ class ExecutionGraphStagingSink:
                     c.execute('INSERT INTO staging_counts VALUES(?,?)',(kind,n))
             c.execute('CREATE TABLE IF NOT EXISTS staging_retention (id INTEGER PRIMARY KEY CHECK(id=1),through INTEGER NOT NULL,archive_binding TEXT,archive_head TEXT)')
             c.execute('INSERT OR IGNORE INTO staging_retention VALUES(1,0,NULL,NULL)')
-            c.execute('CREATE TABLE IF NOT EXISTS staging_retired_batch (mac TEXT PRIMARY KEY,through INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL) WITHOUT ROWID')
-            c.execute('CREATE TABLE IF NOT EXISTS staging_retired_node (id TEXT PRIMARY KEY) WITHOUT ROWID')
+            c.execute('CREATE TABLE IF NOT EXISTS staging_retired_batch (mac BLOB PRIMARY KEY CHECK(length(mac)=32),through INTEGER NOT NULL UNIQUE,digest BLOB NOT NULL CHECK(length(digest)=32)) WITHOUT ROWID')
+            batch_columns={r['name']:r['type'].upper() for r in c.execute('PRAGMA table_info(staging_retired_batch)')}
+            if batch_columns=={'mac':'TEXT','through':'INTEGER','digest':'TEXT'}:
+                c.execute('CREATE TABLE staging_retired_batch_v2 (mac BLOB PRIMARY KEY CHECK(length(mac)=32),through INTEGER NOT NULL UNIQUE,digest BLOB NOT NULL CHECK(length(digest)=32)) WITHOUT ROWID')
+                count=0
+                for row in c.execute('SELECT mac,through,digest FROM staging_retired_batch').fetchall():
+                    if not isinstance(row['mac'],str) or not re.fullmatch(r'[0-9a-f]{64}',row['mac']) or not isinstance(row['digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',row['digest']) or type(row['through']) is not int:raise QueueUnavailable('legacy staging batch replay index invalid')
+                    c.execute('INSERT INTO staging_retired_batch_v2 VALUES(?,?,?)',(bytes.fromhex(row['mac']),row['through'],bytes.fromhex(row['digest'])));count+=1
+                if c.execute('SELECT count(*) FROM staging_retired_batch_v2').fetchone()[0]!=count:raise QueueUnavailable('legacy staging batch replay index migration mismatch')
+                c.execute('DROP TABLE staging_retired_batch');c.execute('ALTER TABLE staging_retired_batch_v2 RENAME TO staging_retired_batch')
+            elif batch_columns!={'mac':'BLOB','through':'INTEGER','digest':'BLOB'}:raise QueueUnavailable('unknown staging batch replay index schema')
+            c.execute('CREATE TABLE IF NOT EXISTS staging_retired_node (node_key BLOB PRIMARY KEY CHECK(length(node_key)=32)) WITHOUT ROWID')
+            columns={r['name'] for r in c.execute('PRAGMA table_info(staging_retired_node)')}
+            if columns=={'id'}:
+                c.execute('CREATE TABLE staging_retired_node_v2 (node_key BLOB PRIMARY KEY CHECK(length(node_key)=32)) WITHOUT ROWID')
+                count=0
+                for row in c.execute('SELECT id FROM staging_retired_node').fetchall():
+                    node_id=row['id']
+                    if not isinstance(node_id,str) or not re.fullmatch(r'(?:transition|artifact):[0-9a-f]{64}',node_id):raise QueueUnavailable('legacy staging replay index invalid')
+                    c.execute('INSERT INTO staging_retired_node_v2 VALUES(?)',(self._retired_node_key(node_id),));count+=1
+                if c.execute('SELECT count(*) FROM staging_retired_node_v2').fetchone()[0]!=count:raise QueueUnavailable('legacy staging replay index migration mismatch')
+                c.execute('DROP TABLE staging_retired_node');c.execute('ALTER TABLE staging_retired_node_v2 RENAME TO staging_retired_node')
+            elif columns!={'node_key'}:raise QueueUnavailable('unknown staging replay index schema')
             self._counts(c)
     def _retention(self,c):
         r=c.execute('SELECT * FROM staging_retention WHERE id=1').fetchone();cp=self._checkpoint(c)
@@ -58,6 +82,9 @@ class ExecutionGraphStagingSink:
         if not {'edges','batches'}<=rows.keys() or not rows.keys()<={'edges','batches','task','transition','artifact'} or any(type(n) is not int or n<0 for n in rows.values()) or rows.get('transition',0)!=hot or rows['edges']!=hot+rows.get('artifact',0) or not 0<=rows['batches']<=cp['event_count'] or rows.get('task',0)>cp['event_count'] or rows.get('artifact',0)>rows.get('task',0):raise QueueUnavailable('staging count invariant')
         return rows
 
+    def _retired_node_key(self,node_id):
+        if not isinstance(node_id,str) or not re.fullmatch(r'(?:transition|artifact):[0-9a-f]{64}',node_id):raise QueueUnavailable('invalid retired graph node identity')
+        return hmac.new(self.retired_key,b'heavy-staging-retired-node.v1\0'+node_id.encode(),hashlib.sha256).digest()
     def _check(self):
         if self.authorize(self.binding) is not True:raise QueueUnavailable('graph staging not authorized')
     def _parent(self):
@@ -84,9 +111,9 @@ class ExecutionGraphStagingSink:
             if old is not None:
                 if old['payload']!=raw:raise QueueUnavailable('batch replay mismatch')
                 return True
-            retired=c.execute('SELECT through,digest FROM staging_retired_batch WHERE mac=?',(mac,)).fetchone()
+            retired=c.execute('SELECT through,digest FROM staging_retired_batch WHERE mac=?',(bytes.fromhex(mac),)).fetchone()
             if retired is not None:
-                if retired['through']!=payload['through'] or not hmac.compare_digest(retired['digest'],hashlib.sha256(raw.encode()).hexdigest()):raise QueueUnavailable('retired batch replay mismatch')
+                if retired['through']!=payload['through'] or not hmac.compare_digest(retired['digest'],hashlib.sha256(raw.encode()).digest()):raise QueueUnavailable('retired batch replay mismatch')
                 return True
             if cp['cursor']!=payload['after']:raise QueueUnavailable('destination cursor conflict')
             if cp['event_count']-self._retention(c)['through']+len(payload['events'])>self.max_events:raise QueueUnavailable('staging retention capacity')
@@ -100,12 +127,12 @@ class ExecutionGraphStagingSink:
                 if prior:c.execute('UPDATE staging_node SET payload=? WHERE id=?',(task_payload,task))
                 else:
                     c.execute('INSERT INTO staging_node VALUES(?,?,?)',(task,'task',task_payload));delta['task']+=1
-                if c.execute('SELECT 1 FROM staging_retired_node WHERE id=?',(event,)).fetchone():raise QueueUnavailable('retired transition replay')
+                if c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(self._retired_node_key(event),)).fetchone():raise QueueUnavailable('retired transition replay')
                 c.execute('INSERT INTO staging_node VALUES(?,?,?)',(event,'transition',_canonical(e)))
                 c.execute('INSERT INTO staging_edge VALUES(?,?,?)',(task,event,'HAS_TRANSITION'));delta['transition']+=1;delta['edges']+=1
                 if 'artifact_ref' in e:
                     artifact='artifact:'+e['artifact_ref']
-                    if c.execute('SELECT 1 FROM staging_retired_node WHERE id=?',(artifact,)).fetchone():raise QueueUnavailable('retired artifact replay')
+                    if c.execute('SELECT 1 FROM staging_retired_node WHERE node_key=?',(self._retired_node_key(artifact),)).fetchone():raise QueueUnavailable('retired artifact replay')
                     c.execute('INSERT INTO staging_node VALUES(?,?,?)',(artifact,'artifact',_canonical({'worker_receipt_count':e['worker_receipt_count']})))
                     c.execute('INSERT INTO staging_edge VALUES(?,?,?)',(event,artifact,'HAS_ARTIFACT'));delta['artifact']+=1;delta['edges']+=1
             c.execute('INSERT INTO staging_batch VALUES(?,?,?)',(mac,raw,payload['through']))

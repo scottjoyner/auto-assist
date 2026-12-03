@@ -1,13 +1,15 @@
 import sqlite3
+
 import pytest
-from assistx.heavy_graph_retention import reclaim_archived_inbox_segment
-from assistx.heavy_graph_delivery import GraphDelivery
-from assistx.heavy_task_queue import QueueUnavailable
-from test_heavy_graph_archive import setup,open_archive
-from test_heavy_graph_restore import reader
-from test_heavy_graph_inbox import inbox
+from test_heavy_graph_archive import open_archive, setup
 from test_heavy_graph_delivery import delivery
+from test_heavy_graph_inbox import inbox
+from test_heavy_graph_restore import reader
 from test_heavy_task_queue import queue
+
+from assistx.heavy_graph_delivery import GraphDelivery
+from assistx.heavy_graph_retention import reclaim_archived_inbox_segment
+from assistx.heavy_task_queue import QueueUnavailable
 
 
 def reclaim(d,r,auth=lambda *_:True):return reclaim_archived_inbox_segment(d,r,authorize=auth)
@@ -52,10 +54,12 @@ def test_retired_event_id_cannot_be_reused(queue):
 
 def test_reclamation_restores_hot_capacity_without_resetting_sequence(queue):
     import hashlib
+
+    from test_heavy_graph_restore import reader
+
+    from assistx.heavy_graph_archive import GraphSegmentArchive
     from assistx.heavy_graph_inbox import ExecutionProjectionInbox
     from assistx.heavy_graph_staging_sink import ExecutionGraphStagingSink
-    from assistx.heavy_graph_archive import GraphSegmentArchive
-    from test_heavy_graph_restore import reader
     root=queue.path.parent
     i=ExecutionProjectionInbox(root/'capacity.db',source_id='fixture',owner='a',key=b'i'*32,authorize=lambda _:True,max_events=100)
     d=GraphDelivery(i,destination='capacity',key=b'd'*32,authorize=lambda *_:True)
@@ -95,11 +99,12 @@ def test_retention_audit_checks_exact_tombstones_and_hot_tail(queue):
     assert report['retired_payloads']==3 and report['hot_payloads']==1 and report['total_events']==4
     assert report['filesystem_compacted'] is False
     with sqlite3.connect(i.path) as c:
-        event_id=c.execute('SELECT event_id FROM inbox_retired_event LIMIT 1').fetchone()[0]
-        c.execute('UPDATE inbox_retired_event SET event_id=? WHERE event_id=?',('f'*64,event_id))
+        event_key=c.execute('SELECT event_key FROM inbox_retired_event LIMIT 1').fetchone()[0]
+        corrupt=bytes([event_key[0]^1])+event_key[1:]
+        c.execute('UPDATE inbox_retired_event SET event_key=? WHERE event_key=?',(corrupt,event_key))
     with pytest.raises(QueueUnavailable,match='identity'):audit_inbox_retention(d,r,authorize=lambda *_:True)
     with sqlite3.connect(i.path) as c:
-        c.execute('UPDATE inbox_retired_event SET event_id=? WHERE event_id=?',(event_id,'f'*64))
+        c.execute('UPDATE inbox_retired_event SET event_key=? WHERE event_key=?',(event_key,corrupt))
         c.execute('DELETE FROM inbox_event WHERE seq=4')
     with pytest.raises(QueueUnavailable,match='sequence incomplete'):audit_inbox_retention(d,r,authorize=lambda *_:True)
 

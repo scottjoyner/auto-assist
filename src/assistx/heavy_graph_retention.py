@@ -54,7 +54,7 @@ def reclaim_archived_inbox_segment(delivery,reader,*,authorize,verify_before_com
         # durability and independent replication remain installer obligations.
         sealed=reader._read(after)
         if sealed is None or sealed[1]!=digest:raise QueueUnavailable('retention segment changed')
-        c.executemany('INSERT INTO inbox_retired_event VALUES(?)',[(e['event_id'],) for e in events])
+        c.executemany('INSERT INTO inbox_retired_event VALUES(?)',[(inbox._retired_event_key(e['event_id']),) for e in events])
         n=c.execute('DELETE FROM inbox_event WHERE seq>? AND seq<=?',(after,through)).rowcount
         if n!=len(events):raise QueueUnavailable('retention delete mismatch')
         c.execute('UPDATE inbox_retention SET through=?,archive_binding=?,archive_head=? WHERE id=1',(through,reader.binding,digest))
@@ -84,7 +84,8 @@ def audit_inbox_retention(delivery,reader,*,authorize):
         delivery._state(c)
         if c.execute('SELECT 1 FROM inbox_delivery WHERE cursor<? OR cursor>? LIMIT 1',(retired,total)).fetchone():raise QueueUnavailable('retention destination cursor mismatch')
         if c.execute('SELECT count(*) FROM inbox_retired_event').fetchone()[0]!=retired:raise QueueUnavailable('retention tombstone count mismatch')
-        if c.execute('SELECT 1 FROM inbox_retired_event t JOIN inbox_event e ON e.event_id=t.event_id LIMIT 1').fetchone():raise QueueUnavailable('retention duplicate live event')
+        for row in c.execute('SELECT event_id FROM inbox_event'):
+            if c.execute('SELECT 1 FROM inbox_retired_event WHERE event_key=?',(inbox._retired_event_key(row['event_id']),)).fetchone():raise QueueUnavailable('retention duplicate live event')
         cursor=0;previous=ZERO;boundary=retired==0
         for batches in reader.segments():
             check()
@@ -94,7 +95,7 @@ def audit_inbox_retention(delivery,reader,*,authorize):
                 for event in batch['payload']['events']:
                     cursor+=1
                     if cursor<=retired:
-                        if c.execute('SELECT 1 FROM inbox_retired_event WHERE event_id=?',(event['event_id'],)).fetchone() is None:raise QueueUnavailable('retention tombstone identity mismatch')
+                        if c.execute('SELECT 1 FROM inbox_retired_event WHERE event_key=?',(inbox._retired_event_key(event['event_id']),)).fetchone() is None:raise QueueUnavailable('retention tombstone identity mismatch')
                     else:
                         row=c.execute('SELECT event_id,task_ref,payload FROM inbox_event WHERE seq=?',(cursor,)).fetchone()
                         if row is None or tuple(row)!=(event['event_id'],event['task_ref'],inbox._event(event)):raise QueueUnavailable('retention archived hot evidence mismatch')

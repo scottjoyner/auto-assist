@@ -1,12 +1,14 @@
 import sqlite3
+
 import pytest
-from assistx.heavy_staging_retention import reclaim_archived_staging_segment
-from assistx.heavy_graph_staging_sink import ExecutionGraphStagingSink
-from assistx.heavy_graph_archive import GraphSegmentArchive
-from assistx.heavy_task_queue import QueueUnavailable
-from test_heavy_graph_archive import setup,open_archive
+from test_heavy_graph_archive import open_archive, setup
 from test_heavy_graph_restore import reader
-from test_heavy_task_queue import queue,ALLOW
+from test_heavy_task_queue import ALLOW, queue
+
+from assistx.heavy_graph_archive import GraphSegmentArchive
+from assistx.heavy_graph_staging_sink import ExecutionGraphStagingSink
+from assistx.heavy_staging_retention import reclaim_archived_staging_segment
+from assistx.heavy_task_queue import QueueUnavailable
 
 
 def reclaim(s,r,auth=lambda *_:True):return reclaim_archived_staging_segment(s,r,authorize=auth)
@@ -15,7 +17,7 @@ def reclaim(s,r,auth=lambda *_:True):return reclaim_archived_staging_segment(s,r
 def test_retire_replay_reopen_and_continue(queue):
     i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s);batch=next(r.segments())[0];ack=s.accept(batch)
     assert reclaim(s,r)['removed_events']==3
-    s=ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=ALLOW)
+    s=ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=lambda *_:True)
     assert s.accept(batch)==ack and s.health()['hot_events']==0 and s.health()['nodes']=={'task':1}
     assert s.audit_counts()['status']=='verified'
     queue.submit('a','new','query');i.tick(queue);d.tick(lambda b,_:s.accept(b));a.tick()
@@ -34,6 +36,7 @@ def test_retention_mismatch_and_revocation_atomic(queue):
 
 def test_staging_capacity_rollover_preserves_live_task_and_replay(queue):
     import hashlib
+
     from assistx.heavy_graph_delivery import _envelope
     root=queue.path.parent
     s=ExecutionGraphStagingSink(root/'bounded.db',binding='a'*64,key=b'k'*32,authorize=ALLOW,max_events=100)
@@ -43,7 +46,7 @@ def test_staging_capacity_rollover_preserves_live_task_and_replay(queue):
     b=batch(0,[event(n,None,'queued',n) for n in range(100)]);ack=s.accept(b)
     next_batch=batch(100,[event(n,'queued','running',100+n) for n in range(100)])
     with pytest.raises(QueueUnavailable,match='capacity'):s.accept(next_batch)
-    ar=root/'bounded-archive';ar.mkdir(mode=0o700);a=GraphSegmentArchive(ar,source=s,key=b'z'*32,authorize=ALLOW);a.tick()
+    ar=root/'bounded-archive';ar.mkdir(mode=0o700);a=GraphSegmentArchive(ar,source=s,key=b'z'*32,authorize=lambda *_:True);a.tick()
     assert reclaim(s,reader(a,s))['removed_events']==100
     assert s.accept(b)==ack and s.health()['hot_events']==0
     s.accept(next_batch);a.tick();assert reclaim(s,reader(a,s))['through']==200
@@ -56,4 +59,47 @@ def test_staging_capacity_rollover_preserves_live_task_and_replay(queue):
 def test_retired_counter_loss_fails_closed(queue):
     _,_,s,root=setup(queue);a=open_archive(s,root);a.tick();reclaim(s,reader(a,s))
     with sqlite3.connect(s.path) as c:c.execute('DROP TABLE staging_counts')
-    with pytest.raises(QueueUnavailable,match='reconstruction'):ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=ALLOW)
+    with pytest.raises(QueueUnavailable,match='reconstruction'):ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=lambda *_:True)
+
+
+def test_keyed_retired_node_index_migration_and_archive_audit(queue):
+    from assistx.heavy_staging_retention import audit_staging_retention
+    i,d,s,root=setup(queue);a=open_archive(s,root);a.tick();r=reader(a,s)
+    assert reclaim(s,r)['removed_events']==3
+    report=audit_staging_retention(s,r,authorize=lambda *_:True)
+    assert report['status']=='verified' and report['retired_events']==3 and report['retired_nodes']==4 and report['retired_artifacts']==1 and report['retired_batches']==3
+    with sqlite3.connect(s.path) as c:
+        node_key=c.execute('SELECT node_key FROM staging_retired_node LIMIT 1').fetchone()[0]
+        corrupt=bytes([node_key[0]^1])+node_key[1:]
+        c.execute('UPDATE staging_retired_node SET node_key=? WHERE node_key=?',(corrupt,node_key))
+    with pytest.raises(QueueUnavailable,match='identity'):audit_staging_retention(s,r,authorize=lambda *_:True)
+    with sqlite3.connect(s.path) as c:
+        c.execute('UPDATE staging_retired_node SET node_key=? WHERE node_key=?',(node_key,corrupt))
+        mac,digest=c.execute('SELECT mac,digest FROM staging_retired_batch LIMIT 1').fetchone()
+        bad_digest=bytes([digest[0]^1])+digest[1:]
+        c.execute('UPDATE staging_retired_batch SET digest=? WHERE mac=?',(bad_digest,mac))
+    with pytest.raises(QueueUnavailable,match='batch identity'):audit_staging_retention(s,r,authorize=lambda *_:True)
+    with sqlite3.connect(s.path) as c:c.execute('UPDATE staging_retired_batch SET digest=? WHERE mac=?',(digest,mac))
+    assert audit_staging_retention(s,r,authorize=lambda *_:True)['status']=='verified'
+
+
+def test_legacy_retired_node_index_migrates_to_keyed_fixed_width(queue):
+    root=queue.path.parent
+    s=ExecutionGraphStagingSink(root/'legacy-retired-node.db',binding='a'*64,key=b'k'*32,authorize=lambda *_:True)
+    node='transition:'+'d'*64;mac='e'*64;digest='f'*64
+    with sqlite3.connect(s.path) as c:
+        c.execute('DROP TABLE staging_retired_node')
+        c.execute('CREATE TABLE staging_retired_node (id TEXT PRIMARY KEY) WITHOUT ROWID')
+        c.execute('INSERT INTO staging_retired_node VALUES(?)',(node,))
+        c.execute('DROP TABLE staging_retired_batch')
+        c.execute('CREATE TABLE staging_retired_batch (mac TEXT PRIMARY KEY,through INTEGER NOT NULL UNIQUE,digest TEXT NOT NULL) WITHOUT ROWID')
+        c.execute('INSERT INTO staging_retired_batch VALUES(?,?,?)',(mac,1,digest))
+        c.execute('UPDATE staging_checkpoint SET cursor=1,event_count=1 WHERE singleton=1')
+        c.execute("UPDATE staging_retention SET through=1,archive_binding=?,archive_head=? WHERE id=1",('b'*64,'c'*64))
+        c.execute("UPDATE staging_counts SET n=1 WHERE kind='batches'")
+    reopened=ExecutionGraphStagingSink(s.path,binding=s.binding,key=s.key,authorize=lambda *_:True)
+    with sqlite3.connect(reopened.path) as c:
+        assert [r[1] for r in c.execute('PRAGMA table_info(staging_retired_node)')]==['node_key']
+        assert c.execute('SELECT node_key FROM staging_retired_node').fetchone()[0]==reopened._retired_node_key(node)
+        assert {r[1]:r[2] for r in c.execute('PRAGMA table_info(staging_retired_batch)')}=={'mac':'BLOB','through':'INTEGER','digest':'BLOB'}
+        assert c.execute('SELECT mac,through,digest FROM staging_retired_batch').fetchone()==(bytes.fromhex(mac),1,bytes.fromhex(digest))

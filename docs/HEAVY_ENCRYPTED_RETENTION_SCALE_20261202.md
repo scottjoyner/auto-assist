@@ -103,3 +103,37 @@ Ornith 35B at 10.9 GiB RSS, and Bonsai 27B at 9.1 GiB RSS. The guard reported
 `MEMORY_PRESSURE`; no processes were killed or restarted. The partial fixture
 is retained as incomplete synthetic evidence and must not be treated as a
 complete replica or restore point.
+
+
+## Keyed replay-index compaction — implementation slice
+
+The next storage slice replaces plaintext 64-character retired identifiers
+with domain-separated HMAC-SHA256 BLOB keys (32 bytes):
+
+- inbox retired event IDs use a key derived from the inbox owner/source key;
+- staging retired transition and artifact node IDs use a key derived from the
+  graph transport key;
+- retired staging batch MACs and payload digests are stored as 32-byte BLOBs
+  rather than 64-character hexadecimal strings;
+- the existing archive remains the authoritative source for identity audits;
+- an explicit staging-retention audit now checks archived event, artifact,
+  batch-receipt and tombstone identity, plus the hot suffix;
+- legacy TEXT tombstone tables are migrated transactionally and fail closed
+  on malformed identities, unexpected schemas or digest collisions.
+
+This halves the raw identifier width before SQLite index overhead and avoids
+retaining readable event/node identifiers in the tombstone tables. The HMAC
+keys are derived with distinct domain labels and the database binding, and are
+never written to the DB. Their root keys must remain available across
+restart/restore; key rotation requires an explicit migration. Cryptographic collision resistance is relied
+upon, and any detected collision is rejected rather than silently accepted.
+
+The existing 27,000-transition benchmark predates this change, so no storage
+reduction percentage is claimed yet. A small end-to-end benchmark fixture now
+records exact replay-index key payload bytes; the fixture asserts 32 bytes per
+retired ID and 64 bytes per retired batch receipt. The complete heavy-graph,
+archive, retention and replica regression selection passes (96 tests), along
+with Ruff import ordering, syntax/undefined-name checks, compileall and
+`git diff --check`. Hosted CI is the next gate. Task-state keys and live
+staging-node identifiers remain un-compacted and are the next storage target
+after this tombstone migration is qualified.

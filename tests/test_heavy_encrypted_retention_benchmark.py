@@ -16,7 +16,11 @@ def test_encrypted_retention_benchmark_small_end_to_end(tmp_path):
     assert report['source_unavailable_during_restore'] is True
     assert report['restored_counts']=={'task':68,'transition':204,'artifact':68,'edges':272,'batches':4}
     assert report['replay_indexes']['inbox_retired_event']['rows']==204
+    assert report['replay_indexes']['inbox_retired_event']['key_payload_bytes']==204*32
     assert report['replay_indexes']['staging_retired_node']['rows']==272
+    assert report['replay_indexes']['staging_retired_node']['key_payload_bytes']==272*32
+    assert report['replay_indexes']['staging_retired_batch']['rows']==4
+    assert report['replay_indexes']['staging_retired_batch']['key_payload_bytes']==4*64
     assert (tmp_path/'local'/'report.json').exists()
 
 
