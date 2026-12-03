@@ -245,7 +245,17 @@ def _checkpoint(tmp_path,args):
     root.chmod(0o700)
     return PartitionCheckpoint(root,contract_sha256=args["contract"].fingerprint,
         grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
-        plan=args["plan"],initialize=True,clock_ms=lambda:1500)
+        plan=args["plan"],model_identifier=args["profiles"][0].model,
+        initialize=True,clock_ms=lambda:1500)
+
+def _reopen_checkpoint(tmp_path,args):
+    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint
+    return PartitionCheckpoint(tmp_path/"partition-checkpoint",
+        contract_sha256=args["contract"].fingerprint,
+        grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
+        plan=args["plan"],model_identifier=args["profiles"][0].model,
+        initialize=False,clock_ms=lambda:1500)
+
 
 def test_checkpoint_writes_a_durable_dispatch_fence_and_finalizes(tmp_path):
     args,flags,metrics=setup(tmp_path)
@@ -273,6 +283,47 @@ def test_checkpoint_in_flight_after_crash_never_dispatches_again(tmp_path):
         run_partition_workflow(**args)
     assert metrics["dispatch"]==0
     assert checkpoint.snapshot()[task]["state"]=="in_flight"
+
+
+def test_checkpoint_in_flight_survives_abrupt_process_exit_and_blocks_retry(tmp_path):
+    import os
+    import pickle
+    import subprocess
+    import sys
+    from pathlib import Path
+    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint
+    from assistx.heavy_agent_supervisor import PlanRejected
+    args,flags,metrics=setup(tmp_path)
+    checkpoint=_checkpoint(tmp_path,args)
+    task=args["plan"].fragments[0].work.task_id
+    plan_path=tmp_path/"plan.pickle"
+    plan_path.write_bytes(pickle.dumps(args["plan"],protocol=pickle.HIGHEST_PROTOCOL))
+    root=Path(__file__).resolve().parents[1]
+    child="""
+import os,pickle,sys
+from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint
+root,plan_path,contract,grant,principal,model,task=sys.argv[1:]
+with open(plan_path,'rb') as stream: plan=pickle.load(stream)
+checkpoint=PartitionCheckpoint(root,contract_sha256=contract,grant_sha256=grant,
+    principal=principal,plan=plan,model_identifier=model,initialize=False)
+checkpoint.mark_in_flight(task)
+os._exit(73)
+"""
+    env=os.environ.copy()
+    env["PYTHONPATH"]=str(root/"src")+os.pathsep+env.get("PYTHONPATH","")
+    exited=subprocess.run([sys.executable,"-c",child,str(checkpoint.root),str(plan_path),
+        args["contract"].fingerprint,args["bound"].grant.fingerprint,args["principal"],
+        args["profiles"][0].model,task],cwd=root,env=env,capture_output=True,text=True,timeout=10)
+    assert exited.returncode==73,exited.stderr
+    args["checkpoint"]=PartitionCheckpoint(checkpoint.root,
+        contract_sha256=args["contract"].fingerprint,
+        grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
+        plan=args["plan"],model_identifier=args["profiles"][0].model,
+        initialize=False,clock_ms=lambda:1500)
+    with pytest.raises(PlanRejected,match="unresolved"):
+        run_partition_workflow(**args)
+    assert metrics["dispatch"]==0
+    assert args["checkpoint"].snapshot()[task]["state"]=="in_flight"
 
 def test_checkpoint_resumes_only_certified_pre_dispatch_refusal(tmp_path):
     from assistx.heavy_agent_graph_partition_execution import PreDispatchRefusal
@@ -315,6 +366,7 @@ def test_checkpoint_revalidates_persisted_terminal_without_repeating_inference(t
     assert checkpoint.snapshot()[first]["state"]=="terminal_received"
     dispatch_count=metrics["dispatch"]
     args["review_fragment"]=original
+    args["checkpoint"]=_reopen_checkpoint(tmp_path,args)
     second_result=run_partition_workflow(**args)
     assert second_result["status"]=="verified"
     assert second_result["execution"]["recovered_fragments"]==3
@@ -353,6 +405,7 @@ def test_checkpoint_retries_aggregate_review_without_repeating_fragments(tmp_pat
     assert checkpoint.snapshot()["__invocation__"]["state"]=="running"
     dispatch_count=metrics["dispatch"]
     args["review_aggregate"]=original
+    args["checkpoint"]=_reopen_checkpoint(tmp_path,args)
     second=run_partition_workflow(**args)
     assert second["status"]=="verified"
     assert metrics["dispatch"]==dispatch_count
@@ -366,7 +419,7 @@ def test_checkpoint_plan_identity_and_hash_chain_are_enforced(tmp_path):
     with pytest.raises(PartitionCheckpointHold):
         PartitionCheckpoint(checkpoint.root,contract_sha256="f"*64,
             grant_sha256=args["bound"].grant.fingerprint,principal=args["principal"],
-            plan=args["plan"])
+            plan=args["plan"],model_identifier=args["profiles"][0].model)
     with sqlite3.connect(checkpoint.path) as db:
         db.execute("DROP TRIGGER events_no_update")
         db.execute("UPDATE events SET payload='{}' WHERE sequence=2")
@@ -438,6 +491,49 @@ def test_pre_dispatch_receipt_cannot_be_replayed_after_checkpoint_resume(tmp_pat
     assert row["dispatch_state"]=="ambiguous"
     assert row["safe_to_retry_without_duplicate_inference"] is False
     assert checkpoint.snapshot()[first]["state"]=="ambiguous"
+
+
+def test_checkpoint_model_identity_is_bound_even_when_profile_id_is_reused(tmp_path):
+    from assistx.heavy_agent_graph_partition_execution import run_partition_workflow
+    from assistx.heavy_agent_supervisor import PlanRejected
+    args,flags,metrics=setup(tmp_path)
+    checkpoint=_checkpoint(tmp_path,args);args["checkpoint"]=checkpoint
+    args["profiles"]=[replace(args["profiles"][0],model="different-model-same-profile")]
+    with pytest.raises(PlanRejected,match="checkpoint identity mismatch"):
+        run_partition_workflow(**args)
+    assert metrics["dispatch"]==0
+
+
+def test_checkpoint_refuses_receiptless_in_flight_to_not_dispatched(tmp_path):
+    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpointHold
+    args,flags,metrics=setup(tmp_path)
+    checkpoint=_checkpoint(tmp_path,args)
+    task=args["plan"].fragments[0].work.task_id
+    checkpoint.mark_in_flight(task)
+    with pytest.raises(PartitionCheckpointHold,match="broker refusal receipt"):
+        checkpoint.mark_not_dispatched(task,"unverified refusal")
+    assert checkpoint.snapshot()[task]["state"]=="in_flight"
+    checkpoint.mark_not_dispatched(task,"broker refused before request",receipt_id="refusal-receipt-0001")
+    assert checkpoint.snapshot()[task]["state"]=="not_dispatched"
+
+
+def test_checkpoint_history_rejects_receiptless_in_flight_recovery_event(tmp_path):
+    import sqlite3
+    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpointHold,_canonical,_sha
+    args,flags,metrics=setup(tmp_path)
+    checkpoint=_checkpoint(tmp_path,args)
+    task=args["plan"].fragments[0].work.task_id
+    checkpoint.mark_in_flight(task)
+    with sqlite3.connect(checkpoint.path) as db:
+        rows=db.execute("SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum FROM events ORDER BY sequence").fetchall()
+        payload={"reason":"unverified refusal"}
+        unsigned={"sequence":len(rows)+1,"task_id":task,"state":"not_dispatched",
+            "payload":payload,"created_at_ms":1500,"previous_hash":rows[-1][6]}
+        db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?)",
+            (unsigned["sequence"],task,"not_dispatched",_canonical(payload),1500,
+             rows[-1][6],_sha(_canonical(unsigned))))
+    with pytest.raises(PartitionCheckpointHold,match="broker refusal receipt"):
+        checkpoint.snapshot()
 
 def test_checkpoint_rejects_duplicate_refusal_receipts_in_event_history(tmp_path):
     import sqlite3

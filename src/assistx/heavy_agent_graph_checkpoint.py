@@ -40,17 +40,19 @@ class PartitionCheckpoint:
     """Owner-provisioned, append-only hash-chained checkpoint.
 
     The checkpoint identity binds contract, grant, principal, complete plan,
-    model profile and tokenizer. The caller supplies a pre-created private
+    profile, exact model identifier and tokenizer. The caller supplies a pre-created private
     directory (0700). The SQLite file is created with mode 0600.
     """
     def __init__(self,directory,*,contract_sha256,grant_sha256,principal,
-                 plan,initialize=False,clock_ms=None):
+                 plan,model_identifier,initialize=False,clock_ms=None):
         root=Path(directory)
         if (not root.is_absolute() or root.is_symlink()
             or not isinstance(plan,PartitionPlan)
             or not isinstance(contract_sha256,str) or not _SHA.fullmatch(contract_sha256)
             or not isinstance(grant_sha256,str) or not _SHA.fullmatch(grant_sha256)
-            or not isinstance(principal,str) or not principal):
+            or not isinstance(principal,str) or not principal
+            or not isinstance(model_identifier,str) or not model_identifier.strip()
+            or model_identifier!=model_identifier.strip() or len(model_identifier)>512):
             raise PartitionCheckpointHold("invalid private checkpoint identity")
         try:st=root.stat()
         except OSError as exc:raise PartitionCheckpointHold("checkpoint directory unavailable") from exc
@@ -61,12 +63,13 @@ class PartitionCheckpoint:
         self._thread_lock=RLock()
         self.clock_ms=clock_ms or (lambda:int(time.time()*1000))
         self.identity={
-            "schema":"graph-partition-checkpoint.v1",
+            "schema":"graph-partition-checkpoint.v2",
             "contract_sha256":contract_sha256,
             "grant_sha256":grant_sha256,
             "principal_sha256":_sha(principal),
             "plan_sha256":plan.plan_sha256,
             "profile_id":plan.profile_id,
+            "model_identifier_sha256":_sha(model_identifier),
             "tokenizer_identity":plan.tokenizer_identity,
             "context_limit":plan.context_limit,
             "reserve":plan.reserve,
@@ -170,6 +173,9 @@ class PartitionCheckpoint:
             calculated=_sha(_canonical(unsigned))
             if calculated!=checksum:raise PartitionCheckpointHold("checkpoint hash-chain corruption")
             old=states.get(task_id,{}).get("state")
+            if (task_id!=_INVOCATION and state=="not_dispatched"
+                and old=="in_flight" and "receipt_id" not in payload):
+                raise PartitionCheckpointHold("in-flight recovery requires broker refusal receipt")
             if not self._transition_allowed(task_id,old,state):
                 raise PartitionCheckpointHold("checkpoint transition corruption")
             if not self._valid_payload(task_id,state,payload):
@@ -282,6 +288,9 @@ class PartitionCheckpoint:
         if (old!=expected or not self._transition_allowed(task_id,old,state)
             or not self._valid_payload(task_id,state,payload)):
             raise PartitionCheckpointHold("checkpoint state transition refused")
+        if (task_id!=_INVOCATION and state=="not_dispatched"
+            and old=="in_flight" and "receipt_id" not in payload):
+            raise PartitionCheckpointHold("in-flight recovery requires broker refusal receipt")
         if state=="not_dispatched" and "receipt_id" in payload:
             prior=db.execute("SELECT payload FROM events WHERE state='not_dispatched'").fetchall()
             if any(json.loads(raw).get("receipt_id")==payload["receipt_id"] for (raw,) in prior):

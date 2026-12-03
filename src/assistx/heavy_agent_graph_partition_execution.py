@@ -291,6 +291,7 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
         or type(parallel) is not int or not 1<=parallel<=4 or type(seconds) is not int
         or not 10<=seconds<=1800 or not isinstance(profiles,(tuple,list)) or len(profiles)!=1
         or not isinstance(profiles[0],Profile) or profiles[0].profile_id!=plan.profile_id
+        or not isinstance(profiles[0].model,str) or not profiles[0].model.strip()
         or profiles[0].reasoning_mode!="strict"
         or profiles[0].measured_context_per_slot!=plan.context_limit
         or tokenizer_identity!=plan.tokenizer_identity or type(context_reserve) is not int
@@ -312,6 +313,7 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
             or identity["principal_sha256"]!=_sha(principal)
             or identity["plan_sha256"]!=plan.plan_sha256
             or identity["profile_id"]!=plan.profile_id
+            or identity["model_identifier_sha256"]!=_sha(profiles[0].model)
             or identity["tokenizer_identity"]!=plan.tokenizer_identity
             or identity["task_ids"]!=[f.work.task_id for f in plan.fragments]):
             raise PlanRejected("partition checkpoint identity mismatch")
