@@ -9,6 +9,37 @@
     "user": "graph-witness"
   },
   "execution_method": "root SSH launched runuser as graph-witness against a root-owned temporary copy of the read-only preflight script and its TPM tool-custody module; no system package or service was installed",
+  "final_physical_recheck": {
+    "deathstar": {
+      "backup_media_writes": 0,
+      "endorsement_auth_set": false,
+      "in_lockout": false,
+      "loaded_transient_handle_count": 0,
+      "lockout_auth_set": true,
+      "owner_auth_directory": "absent",
+      "owner_auth_set": false,
+      "preexisting_nv_handles": [
+        "0x1410001",
+        "0x1410002",
+        "0x1410004",
+        "0x1820002",
+        "0x1C00002"
+      ],
+      "seagate_backup_candidate_mounted": false,
+      "tpm_owner_auth_writes": 0,
+      "witness_systemd_unit": "absent"
+    },
+    "result": "HOLD; no TPM owner authorization change, witness service installation, or backup media write occurred",
+    "timestamp": "2026-12-03T18:56:42-05:00",
+    "x1_370": {
+      "installer_usb_device": "/dev/sde",
+      "installer_usb_filesystem": "iso9660",
+      "installer_usb_label": "PVE",
+      "installer_usb_modified": false,
+      "installer_usb_mounted": false,
+      "installer_usb_serial": "07215AB0E3154772"
+    }
+  },
   "host": "deathstar-XPS-8920",
   "host_custody_audit": {
     "assistx_witness_config_directory_present": false,

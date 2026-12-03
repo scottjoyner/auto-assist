@@ -343,6 +343,13 @@ X1-370 enumerate at 0 bytes and contain no inserted media. Therefore no
 separate dedicated backup medium is currently available. No medium has been
 selected or written to. The Seagate remains unmounted.
 
+A final read-only physical recheck on 2026-12-03 18:56 EST confirmed
+`ownerAuthSet=0`, `endorsementAuthSet=0`, `lockoutAuthSet=1`, `inLockout=0`,
+zero transient handles, and the same five pre-existing NV handles. The owner
+credential directory and witness systemd unit remain absent. The PVE installer
+USB remains unmounted and unmodified. No TPM authorization or backup-media
+writes have occurred; provisioning remains **HOLD**.
+
 The `set` subcommand requires both an exact owner-change confirmation and an
 explicit offline-backup confirmation. It refuses to run unless the hostname
 is exactly `deathstar-XPS-8920`, the TPM manufacturer/firmware match the
