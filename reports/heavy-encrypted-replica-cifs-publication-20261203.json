@@ -1,0 +1,103 @@
+{
+  "schema": "assistx.encrypted-replica-cifs-publication-probe.v1",
+  "observed_date": "2026-12-03",
+  "host": "x1-370",
+  "repository": "scottjoyner/auto-assist",
+  "tested_commit": "a79b0edb0d4e0574f7ccb2183f360889f2b4a519",
+  "branch": "feat/heavy-retention-resume-keys-20261203",
+  "filesystem": {
+    "target": "/nas",
+    "source": "//192.168.1.202/fileserver",
+    "type": "cifs",
+    "smb_version": "3.0",
+    "uid": 1000,
+    "gid": 1000,
+    "directory_mode": "0755",
+    "file_mode": "0755",
+    "options_relevant_to_custody": [
+      "nounix",
+      "noperm",
+      "file_mode=0755",
+      "dir_mode=0755"
+    ],
+    "capacity_tb_rounded": {
+      "total": 81,
+      "used": 56,
+      "available": 25
+    }
+  },
+  "probe_scope": {
+    "location": "unique disposable directory created under /nas",
+    "payload": "synthetic non-sensitive bytes only",
+    "production_archive_data_used": false,
+    "production_keys_used": false,
+    "production_retention_invoked": false,
+    "probe_directory_removed": true
+  },
+  "operations": [
+    {
+      "name": "pending_file_write_and_fsync",
+      "result": "PASS"
+    },
+    {
+      "name": "exclusive_advisory_lock",
+      "result": "PASS",
+      "details": "A second nonblocking flock was denied while the child held the lock. CIFS surfaced the conflict as EACCES (errno 13)."
+    },
+    {
+      "name": "lock_release_after_sigkill",
+      "result": "PASS",
+      "details": "After SIGKILL of the lock holder, a new process acquired the pending-file lock."
+    },
+    {
+      "name": "hard_link_publication",
+      "result": "UNSUPPORTED",
+      "details": "os.link returned EINVAL on this CIFS mount; hard-link publication is not used."
+    },
+    {
+      "name": "renameat2_noreplace",
+      "result": "PASS",
+      "details": "libc renameat2 with RENAME_NOREPLACE atomically moved the pending object to the final segment name."
+    },
+    {
+      "name": "existing_destination_protection",
+      "result": "PASS",
+      "details": "A second rename to an existing final name returned EEXIST and preserved the original destination bytes."
+    },
+    {
+      "name": "directory_fsync_after_publication",
+      "result": "PASS"
+    },
+    {
+      "name": "encrypted_replica_module_sigkill_recovery",
+      "result": "PASS",
+      "details": "The PR branch module was paused after pending-file fsync and before atomic rename, killed with SIGKILL, then resumed in a fresh process."
+    },
+    {
+      "name": "aes_256_gcm_authenticated_readback",
+      "result": "PASS",
+      "details": "The resumed module publication decrypted and authenticated to the exact synthetic source bytes."
+    },
+    {
+      "name": "pending_object_cleanup",
+      "result": "PASS"
+    }
+  ],
+  "local_regression": {
+    "command": "PYTHONPATH=src python3 -m pytest -q tests/test_heavy_graph_encrypted_replica.py",
+    "result": "PASS",
+    "passed": 15,
+    "elapsed_seconds": 8.07,
+    "python": "3.12.3",
+    "cryptography": "41.0.7",
+    "dependency_note": "The X1-370 system cryptography version is below the repository-declared >=43.0.0,<46 range. Hosted CI validation against the declared range remains required."
+  },
+  "qualification_limits": [
+    "This validates process-kill recovery and the observed CIFS operations, not sudden power-loss durability.",
+    "NAS server reboot, network partition, and disconnect/reconnect recovery remain outstanding.",
+    "This does not establish independent physical failure-domain custody.",
+    "This does not qualify production SensorGraph history or authorize production reclamation.",
+    "Large-scale replication throughput and complete source-independent restoration on the actual NAS remain outstanding."
+  ],
+  "decision": "Atomic encrypted segment publication on the observed X1-370 CIFS mount: process-interruption probe PASS. Production archive admission and reclamation: HOLD."
+}
