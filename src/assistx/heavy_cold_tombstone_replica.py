@@ -255,7 +255,7 @@ def _verify_segment(
     partition: int,
     descriptor: Mapping[str, Any],
     manifest: Mapping[str, Any],
-) -> None:
+) -> str:
     fd = _open_regular(path)
     content_digest = hashlib.sha256()
     partition_digest = hashlib.sha256()
@@ -288,17 +288,19 @@ def _verify_segment(
     finally:
         os.close(fd)
     partition_key = f"{partition:02x}"
+    actual_partition_root = partition_digest.hexdigest()
     if (
         count != descriptor["count"]
         or count * _KEY_BYTES != descriptor["bytes"]
         or content_digest.hexdigest() != digest
-        or partition_digest.hexdigest() != manifest["partition_roots_sha256"][partition_key]
+        or actual_partition_root != manifest["partition_roots_sha256"][partition_key]
         or first is None
         or last is None
         or first.hex() != descriptor["min_key_hex"]
         or last.hex() != descriptor["max_key_hex"]
     ):
         raise QueueUnavailable("replica segment content does not match its manifest")
+    return actual_partition_root
 
 
 def _source_inventory(
@@ -601,7 +603,7 @@ def verify_cold_replica(
     current_digest = receipt["manifest_sha256"]
     expected_generation = receipt["manifest_generation"]
     used_manifests: set[str] = set()
-    used_segments: dict[str, tuple[int, dict[str, Any]]] = {}
+    used_segments: dict[str, tuple[int, dict[str, Any], str]] = {}
     current_manifest: dict[str, Any] | None = None
 
     while True:
@@ -640,17 +642,19 @@ def verify_cold_replica(
                 raise QueueUnavailable("replica manifest references a missing segment")
             prior = used_segments.get(segment_digest)
             identity = (partition, dict(descriptor))
-            if prior is not None and prior != identity:
-                raise QueueUnavailable("replica segment is referenced inconsistently")
-            if prior is None:
-                _verify_segment(
+            expected_root = manifest["partition_roots_sha256"][partition_key]
+            if prior is not None:
+                if prior[:2] != identity or prior[2] != expected_root:
+                    raise QueueUnavailable("replica segment is referenced inconsistently")
+            else:
+                actual_root = _verify_segment(
                     _object_path(replica_dir, "segment", segment_digest),
                     digest=segment_digest,
                     partition=partition,
                     descriptor=descriptor,
                     manifest=manifest,
                 )
-                used_segments[segment_digest] = identity
+                used_segments[segment_digest] = (*identity, actual_root)
 
         if expected_generation == 0:
             if manifest["previous_manifest_sha256"] is not None:
