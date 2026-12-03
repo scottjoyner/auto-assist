@@ -302,9 +302,11 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
         or not callable(authorize) or not callable(count_tokens) or not callable(broker)
         or not callable(review_fragment) or not callable(review_aggregate)
         or not callable(getattr(store,"put",None))
+        or model_artifact_fingerprint is not None and (
+            not isinstance(model_artifact_fingerprint,str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}",model_artifact_fingerprint))
         or checkpoint is not None and (not callable(getattr(store,"_load",None))
-            or not isinstance(model_artifact_fingerprint,str)
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}",model_artifact_fingerprint))):
+            or model_artifact_fingerprint is None)):
         raise PlanRejected("invalid partition execution budget")
     _pages,_key,expected_ids=_validate_plan(contract,bound,plan)
     g=bound.grant
