@@ -135,6 +135,8 @@ module.run(
     process.stdin.write(TEST_PHRASE + "\n")
     process.stdin.flush()
     process.stdin.close()
+    # communicate() flushes stdin unless the closed pipe reference is cleared.
+    process.stdin = None
 
     deadline = time.monotonic() + 30
     while not marker.is_file():
