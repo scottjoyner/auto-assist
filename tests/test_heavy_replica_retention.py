@@ -73,3 +73,26 @@ def test_paired_retention_rejects_multi_segment_or_wrong_head_lead(queue):
     with pytest.raises(QueueUnavailable):reclaim_replica_backed_pair(d,s,r,**args)
     with sqlite3.connect(i.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==3
     assert s.health()['events']==3
+
+
+def test_paired_retention_advances_one_bounded_segment_at_a_time(queue):
+    from assistx.heavy_replica_retention import reclaim_replica_backed_pair
+    from test_heavy_graph_archive import open_archive
+    from test_heavy_graph_restore import reader
+    i,d,s,old_reader,old_rep,old_args=prepare(queue)
+    root=old_reader.root
+    for n in range(20):
+        t=queue.submit('a','next'+str(n),'query');queue.cancel('a',t['task_id'])
+    i.tick(queue)
+    while d.pending(limit=1):d.tick(lambda b,_:s.accept(b),limit=1)
+    a=open_archive(s,root);assert [a.tick()['cursor'],a.tick()['cursor'],a.tick()['cursor']]==[19,35,43]
+    r=reader(a,s);rep=root.parent/'replica-many';rep.mkdir(mode=0o755)
+    from assistx.heavy_graph_replica import replicate_archive
+    receipt=replicate_archive(r,rep,replica_id='fixture-many',authorize=lambda *_:True)['receipt']
+    args=dict(replica=rep,replica_id='fixture-many',receipt=receipt,authorize_replica=lambda *_:True,authorize_retention=lambda *_:True)
+    results=[reclaim_replica_backed_pair(d,s,r,**args) for _ in range(4)]
+    assert [x['through'] for x in results]==[3,19,35,43]
+    assert [x['status'] for x in results]==['partial','partial','partial','complete']
+    assert all(x['completed_segments']==1 for x in results)
+    with sqlite3.connect(i.path) as c:assert c.execute('SELECT count(*) FROM inbox_event').fetchone()[0]==0
+    assert s.health()['events']==43 and s.health()['nodes'].get('transition',0)==0
