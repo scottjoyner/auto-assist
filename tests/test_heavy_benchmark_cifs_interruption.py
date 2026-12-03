@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 
-
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "benchmark-heavy-encrypted-retention.py"
 ENABLED = bool(
     os.environ.get("HEAVY_BENCHMARK_LOCAL_TEST_ROOT")
