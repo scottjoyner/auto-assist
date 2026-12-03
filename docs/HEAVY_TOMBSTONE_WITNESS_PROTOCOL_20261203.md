@@ -129,6 +129,8 @@ validation service or a source-owner attestation protocol.
   without generation advancement: reject.
 - A local cold audit whose counts, roots, content root, or manifest identity
   differs from the signed receipt: reject.
+- A checkpoint that names a cold manifest but is verified without a local cold
+  audit: HOLD.
 
 The client does not fall back to a local sequence file, a fleet-host TPM, or a
 second SQLite database if the witness is unavailable.
