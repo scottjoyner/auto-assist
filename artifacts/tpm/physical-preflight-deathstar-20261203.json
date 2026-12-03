@@ -25,6 +25,51 @@
     "witness_authority_database_present": false
   },
   "kernel": "6.17.0-40-generic",
+  "nv_index_public_inventory": {
+    "all_entries_outside_reserved_application_range": true,
+    "any_index_modified": false,
+    "command": "TPM2_NV_ReadPublic",
+    "entries": [
+      {
+        "attributes": "authwrite|nt=0x1|authread|no_da|orderly|written",
+        "attributes_raw": "0x26040014",
+        "handle": "0x01410001",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "authwrite|nt=0x1|authread|no_da|written",
+        "attributes_raw": "0x22040014",
+        "handle": "0x01410002",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "ownerwrite|ownerread|no_da|written",
+        "attributes_raw": "0x22020002",
+        "handle": "0x01410004",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "authwrite|authread|no_da|written",
+        "attributes_raw": "0x22040004",
+        "handle": "0x01820002",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "ppwrite|ppread|ownerread|authread|no_da|written|platformcreate",
+        "attributes_raw": "0x62070001",
+        "handle": "0x01c00002",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 1216
+      }
+    ],
+    "nv_contents_read": false,
+    "read_only": true,
+    "timestamp": "2026-12-03T17:39:53-05:00"
+  },
   "physical_tpm_nv_state_modified": false,
   "post_tooling_audit": {
     "endorsement_auth_set": false,

@@ -388,6 +388,7 @@ def test_deathstar_physical_preflight_evidence_is_read_only_and_complete():
     tpm = report["tpm"]
     sandbox = evidence["systemd_sandbox_validation"]
     custody = evidence["host_custody_audit"]
+    public_inventory = evidence["nv_index_public_inventory"]
 
     assert evidence["host"] == "deathstar-XPS-8920"
     assert evidence["execution_identity"]["user"] == "graph-witness"
@@ -411,6 +412,17 @@ def test_deathstar_physical_preflight_evidence_is_read_only_and_complete():
     assert tpm["nv_extend_digest_size_supported"] is True
     assert tpm["application_range_clear"] is True
     assert tpm["application_range_occupied"] == []
+    assert tpm["nv_handles"] == [
+        "0x01410001", "0x01410002", "0x01410004",
+        "0x01820002", "0x01c00002",
+    ]
+    assert public_inventory["command"] == "TPM2_NV_ReadPublic"
+    assert public_inventory["read_only"] is True
+    assert public_inventory["nv_contents_read"] is False
+    assert [entry["handle"] for entry in public_inventory["entries"]] == tpm["nv_handles"]
+    assert all(entry["size_bytes"] in (8, 1216) for entry in public_inventory["entries"])
+    assert public_inventory["all_entries_outside_reserved_application_range"] is True
+    assert public_inventory["any_index_modified"] is False
     assert sandbox["result"] == "success"
     assert sandbox["main_process_exit_status"] == 0
     assert sandbox["preflight_status"] == "PASS"
