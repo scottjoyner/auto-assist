@@ -688,10 +688,11 @@ def restore_cold_replica(
     destination_root: str | Path,
     *,
     expected_manifest_sha256: str,
-    expected_receipt_sha256: str | None = None,
+    expected_receipt_sha256: str,
 ) -> ColdTombstoneSnapshot:
-    """Restore into a new local POSIX directory, anchored to a trusted digest.
+    """Restore into a new local POSIX directory, anchored to trusted digests.
 
+    Both the manifest and receipt digests must come from the external witness.
     Existing destinations are never overwritten. The replica is fully checked
     before staging, and the reconstructed snapshot is opened and checked
     before the directory is atomically renamed into place.
@@ -702,6 +703,8 @@ def restore_cold_replica(
         raise ValueError("replica and restore roots must be absolute")
     if not _is_digest(expected_manifest_sha256):
         raise ValueError("expected_manifest_sha256 must be a SHA-256 digest")
+    if not _is_digest(expected_receipt_sha256):
+        raise ValueError("expected_receipt_sha256 must be a SHA-256 digest")
     verified = verify_cold_replica(
         root,
         replica_id,
