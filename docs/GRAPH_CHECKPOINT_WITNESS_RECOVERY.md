@@ -413,7 +413,7 @@ sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py backup \
 # Unmount and physically disconnect the drive. Reconnect and mount it
 # read-only, then verify the encrypted backup before changing the TPM.
 sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py verify \
-  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.aesgcm \
+  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.gpg \
   --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
   --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5
 sudo python3 scripts/set_graph_checkpoint_tpm_owner_auth.py set \
@@ -421,7 +421,7 @@ sudo python3 scripts/set_graph_checkpoint_tpm_owner_auth.py set \
   --confirm-offline-backup OFFLINE-BACKUP-VERIFIED
 # If the local owner-auth file is later lost, restore it without overwriting.
 sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py restore \
-  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.aesgcm \
+  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.gpg \
   --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
   --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
   --confirm-restore-owner-auth RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP

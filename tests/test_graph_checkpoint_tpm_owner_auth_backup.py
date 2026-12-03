@@ -39,6 +39,11 @@ def root_owned_file_metadata(monkeypatch):
 
     monkeypatch.setattr(backup.os, "fstat", fake_fstat)
 
+def test_backup_filename_matches_openpgp_container():
+    assert backup.BACKUP_FILENAME == "deathstar-owner-auth.gpg"
+    assert backup.BACKUP_FILENAME.endswith(".gpg")
+
+
 def test_gpg_passphrase_is_not_in_argv_or_environment(monkeypatch):
     captured = {}
 
