@@ -185,6 +185,11 @@ def validate_removable_directory(
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
         except OSError as exc:
             raise BackupHold("cannot create a private backup directory on removable media") from exc
     else:
@@ -214,7 +219,7 @@ def _validate_passphrase(passphrase: str) -> bytes:
 
 
 def _trusted_gpg() -> str:
-    candidate = shutil.which("gpg")
+    candidate = shutil.which("gpg", path=os.defpath)
     if not candidate:
         raise BackupHold("GnuPG is not installed")
     try:
@@ -223,7 +228,7 @@ def _trusted_gpg() -> str:
     except OSError as exc:
         raise BackupHold("GnuPG executable is unavailable") from exc
     if (not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK)
-            or info.st_uid not in {0, os.geteuid()} or info.st_mode & 0o022):
+            or info.st_uid != 0 or info.st_mode & 0o022):
         raise BackupHold("GnuPG executable is not root-controlled")
     return str(path)
 
@@ -243,7 +248,9 @@ def _gpg_transform(operation: str, data: bytes, passphrase: str) -> bytes:
         finally:
             os.close(write_fd)
 
-        with tempfile.TemporaryDirectory(prefix="assistx-owner-auth-gpg-") as home:
+        with tempfile.TemporaryDirectory(
+            prefix="assistx-owner-auth-gpg-", dir="/tmp"
+        ) as home:
             os.chmod(home, 0o700)
             args = [
                 gpg, "--homedir", home, "--no-options", "--no-autostart",

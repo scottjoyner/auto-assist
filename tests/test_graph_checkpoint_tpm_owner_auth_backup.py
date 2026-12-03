@@ -39,6 +39,26 @@ def root_owned_file_metadata(monkeypatch):
 
     monkeypatch.setattr(backup.os, "fstat", fake_fstat)
 
+def test_gpg_passphrase_is_not_in_argv_or_environment(monkeypatch):
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout=b"synthetic-ciphertext", stderr=b"")
+
+    monkeypatch.setattr(backup.subprocess, "run", fake_run)
+    result = backup.encrypt_credential(SECRET, PASSPHRASE)
+    args = captured["args"]
+    kwargs = captured["kwargs"]
+    assert PASSPHRASE not in repr(args)
+    assert PASSPHRASE not in repr(kwargs.get("env"))
+    assert "--passphrase-fd" in args
+    assert kwargs["pass_fds"]
+    assert kwargs["input"] == SECRET
+    assert result == backup.MAGIC + b"synthetic-ciphertext"
+
+
 def test_encryption_round_trip_and_randomized_ciphertext():
     first = backup.encrypt_credential(SECRET, PASSPHRASE)
     second = backup.encrypt_credential(SECRET, PASSPHRASE)
