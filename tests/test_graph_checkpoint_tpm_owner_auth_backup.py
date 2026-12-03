@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import backup_graph_checkpoint_tpm_owner_auth as backup
 
-SECRET = bytes(range(32))
-PASSPHRASE = "correct horse battery staple plus 2026"
+SOURCE_CREDENTIAL = b"X" * 32
+TEST_PHRASE = "unit-test-only-unit-test-only"
 
 
 @pytest.fixture(autouse=True)
@@ -48,46 +48,46 @@ def test_gpg_passphrase_is_not_in_argv_or_environment(monkeypatch):
         return SimpleNamespace(returncode=0, stdout=b"synthetic-ciphertext", stderr=b"")
 
     monkeypatch.setattr(backup.subprocess, "run", fake_run)
-    result = backup.encrypt_credential(SECRET, PASSPHRASE)
+    result = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
     args = captured["args"]
     kwargs = captured["kwargs"]
-    assert PASSPHRASE not in repr(args)
-    assert PASSPHRASE not in repr(kwargs.get("env"))
+    assert TEST_PHRASE not in repr(args)
+    assert TEST_PHRASE not in repr(kwargs.get("env"))
     assert "--passphrase-fd" in args
     assert kwargs["pass_fds"]
-    assert kwargs["input"] == SECRET
+    assert kwargs["input"] == SOURCE_CREDENTIAL
     assert result == backup.MAGIC + b"synthetic-ciphertext"
 
 
 def test_encryption_round_trip_and_randomized_ciphertext():
-    first = backup.encrypt_credential(SECRET, PASSPHRASE)
-    second = backup.encrypt_credential(SECRET, PASSPHRASE)
+    first = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    second = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
     assert first != second
-    assert backup.decrypt_credential(first, PASSPHRASE) == SECRET
-    assert backup.decrypt_credential(second, PASSPHRASE) == SECRET
-    assert SECRET not in first
+    assert backup.decrypt_credential(first, TEST_PHRASE) == SOURCE_CREDENTIAL
+    assert backup.decrypt_credential(second, TEST_PHRASE) == SOURCE_CREDENTIAL
+    assert SOURCE_CREDENTIAL not in first
 
 
 @pytest.mark.parametrize("bad", ["", "too-short", "0123456789012345678"])
 def test_encryption_rejects_short_passphrases(bad):
     with pytest.raises(backup.BackupHold, match="at least 20 characters"):
-        backup.encrypt_credential(SECRET, bad)
+        backup.encrypt_credential(SOURCE_CREDENTIAL, bad)
 
 
 def test_decryption_rejects_wrong_passphrase_and_tampering():
-    blob = backup.encrypt_credential(SECRET, PASSPHRASE)
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
     with pytest.raises(backup.BackupHold, match="authentication failed"):
-        backup.decrypt_credential(blob, "a completely wrong passphrase 2026")
+        backup.decrypt_credential(blob, "wrong-test-phrase-wrong-test")
     changed = bytearray(blob)
     changed[-1] ^= 1
     with pytest.raises(backup.BackupHold, match="authentication failed"):
-        backup.decrypt_credential(bytes(changed), PASSPHRASE)
+        backup.decrypt_credential(bytes(changed), TEST_PHRASE)
 
 
 @pytest.mark.parametrize("blob", [b"", b"bad-header" * 10, backup.MAGIC + bytes(8)])
 def test_decryption_rejects_invalid_format(blob):
     with pytest.raises(backup.BackupHold, match="unsupported format or length"):
-        backup.decrypt_credential(blob, PASSPHRASE)
+        backup.decrypt_credential(blob, TEST_PHRASE)
 
 
 def test_encrypted_backup_is_created_exclusively_and_restore_tested(
@@ -99,7 +99,7 @@ def test_encrypted_backup_is_created_exclusively_and_restore_tested(
     directory.chmod(0o700)
     monkeypatch.setattr(backup, "_check_root", lambda: None)
     monkeypatch.setattr(backup, "_check_host", lambda: None)
-    monkeypatch.setattr(backup, "_read_owner_auth", lambda: SECRET)
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: SOURCE_CREDENTIAL)
     monkeypatch.setattr(
         backup, "validate_removable_directory",
         lambda path, serial, uuid, create: {
@@ -109,19 +109,19 @@ def test_encrypted_backup_is_created_exclusively_and_restore_tested(
             "device_bus": "usb", "mount_read_write": True,
         },
     )
-    report = backup.backup_owner_auth(directory, "serial", "uuid", PASSPHRASE)
+    report = backup.backup_owner_auth(directory, "serial", "uuid", TEST_PHRASE)
     target = directory / backup.BACKUP_FILENAME
     assert report["status"] == "PASS"
     assert report["restore_test"] == "PASS"
     assert report["credential_matches_source"] is True
     assert report["secret_contents_recorded"] is False
-    assert target.read_bytes() != SECRET
+    assert target.read_bytes() != SOURCE_CREDENTIAL
     info = target.stat()
     assert stat.S_IMODE(info.st_mode) == 0o600
     assert info.st_nlink == 1
     with pytest.raises(backup.BackupHold, match="refusing overwrite"):
         backup._write_backup_file(target, b"second copy")
-    assert backup.decrypt_credential(target.read_bytes(), PASSPHRASE) == SECRET
+    assert backup.decrypt_credential(target.read_bytes(), TEST_PHRASE) == SOURCE_CREDENTIAL
 
 
 def test_verify_backup_requires_match_with_live_owner_auth(
@@ -131,15 +131,15 @@ def test_verify_backup_requires_match_with_live_owner_auth(
     directory.mkdir(parents=True, mode=0o700)
     directory.chmod(0o700)
     target = directory / backup.BACKUP_FILENAME
-    backup._write_backup_file(target, backup.encrypt_credential(SECRET, PASSPHRASE))
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
     monkeypatch.setattr(backup, "_check_root", lambda: None)
     monkeypatch.setattr(backup, "_check_host", lambda: None)
-    monkeypatch.setattr(backup, "_read_owner_auth", lambda: SECRET)
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: SOURCE_CREDENTIAL)
     monkeypatch.setattr(
         backup, "validate_removable_directory",
         lambda path, serial, uuid, create: {"filesystem": "ext4", "device_bus": "usb"},
     )
-    report = backup.verify_owner_auth_backup(target, "serial", "uuid", PASSPHRASE)
+    report = backup.verify_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
     assert report["status"] == "PASS"
     assert report["credential_matches_source"] is True
 
@@ -151,16 +151,16 @@ def test_verify_backup_rejects_different_live_credential(
     directory.mkdir(parents=True, mode=0o700)
     directory.chmod(0o700)
     target = directory / backup.BACKUP_FILENAME
-    backup._write_backup_file(target, backup.encrypt_credential(SECRET, PASSPHRASE))
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
     monkeypatch.setattr(backup, "_check_root", lambda: None)
     monkeypatch.setattr(backup, "_check_host", lambda: None)
-    monkeypatch.setattr(backup, "_read_owner_auth", lambda: bytes(reversed(SECRET)))
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: b"Y" * 32)
     monkeypatch.setattr(
         backup, "validate_removable_directory",
         lambda path, serial, uuid, create: {"filesystem": "ext4", "device_bus": "usb"},
     )
     with pytest.raises(backup.BackupHold, match="does not match"):
-        backup.verify_owner_auth_backup(target, "serial", "uuid", PASSPHRASE)
+        backup.verify_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
 
 
 def test_restore_backup_creates_missing_root_only_owner_file(
@@ -170,7 +170,7 @@ def test_restore_backup_creates_missing_root_only_owner_file(
     directory.mkdir(parents=True, mode=0o700)
     directory.chmod(0o700)
     target = directory / backup.BACKUP_FILENAME
-    backup._write_backup_file(target, backup.encrypt_credential(SECRET, PASSPHRASE))
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
     auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
     monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
     monkeypatch.setattr(backup, "_check_root", lambda: None)
@@ -188,11 +188,11 @@ def test_restore_backup_creates_missing_root_only_owner_file(
         backup, "validate_removable_directory",
         lambda path, serial, uuid, create: {"filesystem": "ext4", "device_bus": "usb"},
     )
-    report = backup.restore_owner_auth_backup(target, "serial", "uuid", PASSPHRASE)
+    report = backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
     assert report["status"] == "PASS"
     assert report["restore_test"] == "PASS"
     assert report["secret_contents_recorded"] is False
-    assert auth_file.read_bytes() == SECRET
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
     assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
 
 
@@ -203,10 +203,10 @@ def test_restore_backup_refuses_to_overwrite_existing_owner_file(
     directory.mkdir(parents=True, mode=0o700)
     directory.chmod(0o700)
     target = directory / backup.BACKUP_FILENAME
-    backup._write_backup_file(target, backup.encrypt_credential(SECRET, PASSPHRASE))
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
     auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
     auth_file.parent.mkdir(parents=True, mode=0o700)
-    auth_file.write_bytes(bytes(reversed(SECRET)))
+    auth_file.write_bytes(bytes(reversed(SOURCE_CREDENTIAL)))
     auth_file.chmod(0o600)
     monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
     monkeypatch.setattr(backup, "_check_root", lambda: None)
@@ -217,8 +217,8 @@ def test_restore_backup_refuses_to_overwrite_existing_owner_file(
         lambda path, serial, uuid, create: {"filesystem": "ext4", "device_bus": "usb"},
     )
     with pytest.raises(backup.BackupHold, match="already exists; refusing overwrite"):
-        backup.restore_owner_auth_backup(target, "serial", "uuid", PASSPHRASE)
-    assert auth_file.read_bytes() == bytes(reversed(SECRET))
+        backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
 
 
 def test_restore_backup_rejects_wrong_passphrase_before_creating_owner_file(
@@ -228,7 +228,7 @@ def test_restore_backup_rejects_wrong_passphrase_before_creating_owner_file(
     directory.mkdir(parents=True, mode=0o700)
     directory.chmod(0o700)
     target = directory / backup.BACKUP_FILENAME
-    backup._write_backup_file(target, backup.encrypt_credential(SECRET, PASSPHRASE))
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
     auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
     monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
     monkeypatch.setattr(backup, "_check_root", lambda: None)
@@ -239,13 +239,13 @@ def test_restore_backup_rejects_wrong_passphrase_before_creating_owner_file(
         lambda path, serial, uuid, create: {"filesystem": "ext4", "device_bus": "usb"},
     )
     with pytest.raises(backup.BackupHold, match="authentication failed"):
-        backup.restore_owner_auth_backup(target, "serial", "uuid", "wrong passphrase 2026 very wrong")
+        backup.restore_owner_auth_backup(target, "serial", "uuid", "wrong-test-phrase-wrong-test")
     assert not auth_file.exists()
 
 
 def test_backup_file_reader_rejects_symlink(tmp_path):
     target = tmp_path / "target"
-    target.write_bytes(backup.encrypt_credential(SECRET, PASSPHRASE))
+    target.write_bytes(backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
     link = tmp_path / "backup.enc"
     link.symlink_to(target)
     with pytest.raises(backup.BackupHold, match="symlink-free"):
