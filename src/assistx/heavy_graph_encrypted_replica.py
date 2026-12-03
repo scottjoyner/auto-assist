@@ -5,6 +5,7 @@ key is distinct from the archive MAC and transport keys and is never written
 by this module. A signed readback receipt is evidence, never a deletion grant.
 """
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -54,19 +55,136 @@ def _read_encrypted(fd,name,*,source_binding,archive_binding,replica_id,encrypti
     return plain
 
 
+def _pending_name(name):
+    return f'.{name}.pending'
+
+
+def _write_all(fd,raw):
+    view=memoryview(raw)
+    while view:
+        try:
+            written=os.write(fd,view)
+        except InterruptedError:
+            continue
+        if written<=0:
+            raise OSError('short encrypted replica publication write')
+        view=view[written:]
+
+
+def _locked_pending(fd,name,*,create):
+    pending=_pending_name(name)
+    flags=os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC
+    try:
+        try:
+            handle=os.open(pending,flags|os.O_CREAT|os.O_EXCL,0o600,dir_fd=fd)
+        except FileExistsError:
+            handle=os.open(pending,flags,dir_fd=fd)
+    except OSError as exc:
+        raise QueueUnavailable('encrypted replica pending publication unavailable') from exc
+    try:
+        try:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise QueueUnavailable('encrypted replica publication already in progress') from exc
+        except OSError as exc:
+            raise QueueUnavailable('encrypted replica publication lock unavailable') from exc
+        info=os.fstat(handle)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1
+            or info.st_size>MAX_ENCRYPTED_BYTES
+        ):
+            raise QueueUnavailable('encrypted replica pending publication custody invalid')
+        return handle
+    except BaseException:
+        os.close(handle)
+        raise
+
+
+def _discard_pending_if_idle(fd,name):
+    pending=_pending_name(name)
+    try:
+        handle=os.open(pending,os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise QueueUnavailable('encrypted replica pending publication unavailable') from exc
+    try:
+        try:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            raise QueueUnavailable('encrypted replica publication lock unavailable') from exc
+        info=os.fstat(handle)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink not in (1,2)
+            or info.st_size>MAX_ENCRYPTED_BYTES
+        ):
+            raise QueueUnavailable('encrypted replica pending publication custody invalid')
+        if info.st_nlink==2:
+            final=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            if (info.st_dev,info.st_ino)!=(final.st_dev,final.st_ino):
+                raise QueueUnavailable('encrypted replica pending link mismatch')
+        os.unlink(pending,dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        os.close(handle)
+
+
 def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,encryption_key,after):
-    env={'schema':_SCHEMA,'source_binding':source_binding,'archive_binding':archive_binding,'replica_id':replica_id,'start_after':after,'nonce':base64.b64encode(secrets.token_bytes(12)).decode(),'ciphertext':''}
-    nonce=base64.b64decode(env['nonce']);env['ciphertext']=base64.b64encode(AESGCM(encryption_key).encrypt(nonce,raw,_aad(source_binding,archive_binding,replica_id,after))).decode();encoded=_canonical(env).encode()
-    try:f=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
-    except FileExistsError:
+    pending=_pending_name(name)
+    try:
+        os.stat(name,dir_fd=fd,follow_symlinks=False)
+    except FileNotFoundError:
+        final_exists=False
+    else:
+        final_exists=True
+    if final_exists:
         existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
-        if existing!=raw:raise QueueUnavailable('existing encrypted replica plaintext differs')
+        if existing!=raw:
+            raise QueueUnavailable('existing encrypted replica plaintext differs')
+        _discard_pending_if_idle(fd,name)
         return False
-    with os.fdopen(f,'wb') as stream:
-        stream.write(encoded);stream.flush();os.fsync(stream.fileno())
-    if _read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)!=raw:raise QueueUnavailable('encrypted replica write readback mismatch')
-    os.fsync(fd)
-    return True
+
+    handle=_locked_pending(fd,name,create=True)
+    try:
+        info=os.fstat(handle)
+        if info.st_nlink!=1:
+            raise QueueUnavailable('encrypted replica pending object unexpectedly linked')
+        env={'schema':_SCHEMA,'source_binding':source_binding,'archive_binding':archive_binding,'replica_id':replica_id,'start_after':after,'nonce':base64.b64encode(secrets.token_bytes(12)).decode(),'ciphertext':''}
+        nonce=base64.b64decode(env['nonce'])
+        env['ciphertext']=base64.b64encode(AESGCM(encryption_key).encrypt(nonce,raw,_aad(source_binding,archive_binding,replica_id,after))).decode()
+        encoded=_canonical(env).encode()
+        os.ftruncate(handle,0)
+        os.lseek(handle,0,os.SEEK_SET)
+        _write_all(handle,encoded)
+        os.fsync(handle)
+        if _read_encrypted(fd,pending,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)!=raw:
+            raise QueueUnavailable('encrypted replica pending readback mismatch')
+        opened=os.fstat(handle)
+        named=os.stat(pending,dir_fd=fd,follow_symlinks=False)
+        if (opened.st_dev,opened.st_ino)!=(named.st_dev,named.st_ino):
+            raise QueueUnavailable('encrypted replica pending object changed')
+        try:
+            os.link(pending,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+            created=True
+        except FileExistsError:
+            existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
+            if existing!=raw:
+                raise QueueUnavailable('concurrent encrypted replica plaintext differs')
+            created=False
+        else:
+            final=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            if (opened.st_dev,opened.st_ino)!=(final.st_dev,final.st_ino):
+                raise QueueUnavailable('encrypted replica atomic publication identity mismatch')
+            os.fsync(fd)
+        os.unlink(pending,dir_fd=fd)
+        os.fsync(fd)
+        return created
+    finally:
+        os.close(handle)
 
 
 
@@ -142,7 +260,7 @@ def verify_encrypted_replica(replica,*,source_binding,source_key,key,cursor,head
     check();stats=[0,0];plain_bytes=0;count=0
     def read(fd,name,after):return _read_encrypted(fd,name,source_binding=source_binding,archive_binding=binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after,stats=stats)
     with _directory(replica) as fd:
-        for _,_,_,_,raw in _walk(fd,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read):count+=1;plain_bytes+=len(raw)
+        for _,_,_,_,raw in _walk(fd,source_binding=source_binding,source_key=source_key,key=key,cursor=cursor,head=head,replica_id=replica_id,check=check,read_segment=read,allow_pending=True):count+=1;plain_bytes+=len(raw)
     p={'schema':_RECEIPT_SCHEMA,'archive_binding':binding,'replica_id':replica_id,'destination_sha256':hashlib.sha256(os.fsencode(Path(replica).resolve())).hexdigest(),'cursor':cursor,'head':head,'segments':count,'encrypted_file_bytes':stats[0],'ciphertext_bytes':stats[1],'plaintext_bytes':plain_bytes,'encryption':'AES-256-GCM','observed_bytes_verified':True,'retention_authorized':False}
     check()
     return {'payload':p,'mac':_mac(key,_RECEIPT_SCHEMA,p)}
