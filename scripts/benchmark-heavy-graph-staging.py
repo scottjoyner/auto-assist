@@ -15,7 +15,7 @@ from assistx.heavy_graph_delivery import GraphDelivery
 from assistx.heavy_graph_staging_sink import ExecutionGraphStagingSink
 
 
-def run(root, tasks, *, guard=None):
+def run(root, tasks, *, guard=None, restore=False):
     if not root.is_absolute() or type(tasks) is not int or not 1 <= tasks <= 10000:
         raise ValueError('bounded absolute benchmark destination required')
     if guard is not None and guard() is not True:raise RuntimeError('benchmark host pressure HOLD')
@@ -57,13 +57,39 @@ def run(root, tasks, *, guard=None):
     assert delivery.pending() is None
     def percentile(seq,p):return sorted(seq)[min(len(seq)-1,int((len(seq)-1)*p))]
     report={'schema':'heavy-graph-staging-benchmark.v1','synthetic_source':True,'production_graph':False,'task_count':tasks,'transition_count':cursor,'nodes':tasks*5,'edges':tasks*4,'batches':len(durations),'elapsed_seconds':elapsed,'transitions_per_second':cursor/elapsed,'batch_seconds_median':statistics.median(durations),'batch_seconds_p95':percentile(durations,.95),'health_seconds_p95':percentile(health_times,.95),'health_seconds_first':health_times[0],'health_seconds_last':health_times[-1],'audit_seconds':audit_seconds,'audit_status':audit['status'],'lost_ack_restart_replayed':replayed,'peak_rss_kib_linux':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'database_bytes':{p.name:p.stat().st_size for p in root.glob('*.db')}}
+    if restore:
+        from assistx.heavy_graph_archive import GraphSegmentArchive
+        from assistx.heavy_graph_restore import GraphArchiveReader,restore_archive
+        archive_root=root/'archive';archive_root.mkdir(mode=0o700);archive_key=secrets.token_bytes(32)
+        archive=GraphSegmentArchive(archive_root,source=sink,key=archive_key,authorize=lambda _:True)
+        def pressure_check():
+            if guard is not None and guard() is not True:raise RuntimeError('archive benchmark host pressure HOLD')
+        t=time.monotonic()
+        while True:
+            pressure_check();r=archive.tick()
+            if r['status']=='idle':break
+        anchor=archive.audit();archive_seconds=time.monotonic()-t
+        pressure_check()
+        last_checked=[time.monotonic()]
+        def restore_guard(_):
+            if time.monotonic()-last_checked[0]>=0.5:
+                pressure_check();last_checked[0]=time.monotonic()
+            return True
+        reader=GraphArchiveReader(archive_root,source_binding=sink.binding,source_key=transport_key,key=archive_key,authorize=restore_guard,expected_cursor=anchor['cursor'],expected_head=anchor['head'])
+        # Make the original source unavailable for the actual restore.
+        sink.path.rename(root/'staging.offline.db')
+        t=time.monotonic()
+        restored=restore_archive(reader,root/'restored.db',authorize=lambda *_:True)
+        restore_seconds=time.monotonic()-t
+        assert restored['cursor']==cursor and restored['counts']==audit['counts']
+        report['archive_restore']={'archive_seconds':archive_seconds,'restore_seconds':restore_seconds,'segments':anchor['segments'],'cursor':restored['cursor'],'content_audit':restored['status'],'source_unavailable_during_restore':True,'synthetic_keys_ephemeral':True,'archive_bytes':sum(p.stat().st_size for p in archive_root.glob('segment-*.json')),'restored_db_bytes':(root/'restored.db').stat().st_size,'peak_rss_kib_linux':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
     (root/'report.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
     return report
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--tasks',type=int,default=3000);parser.add_argument('--require-x1-pressure-pass',action='store_true');args=parser.parse_args();os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--tasks',type=int,default=3000);parser.add_argument('--require-x1-pressure-pass',action='store_true');parser.add_argument('--restore',action='store_true');args=parser.parse_args();os.umask(0o077)
     def guard():
         p=subprocess.run(['/usr/bin/python3','/home/scott/.local/libexec/fleet-launch-pressure-guard-v1.py'],capture_output=True,text=True,timeout=5)
         return p.returncode==0 and p.stdout.strip()=='FLEET_LAUNCH_PASS'
-    print(json.dumps(run(args.output,args.tasks,guard=guard if args.require_x1_pressure_pass else None),sort_keys=True))
+    print(json.dumps(run(args.output,args.tasks,guard=guard if args.require_x1_pressure_pass else None,restore=args.restore),sort_keys=True))
