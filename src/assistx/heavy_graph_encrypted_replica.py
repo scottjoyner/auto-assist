@@ -71,7 +71,7 @@ def _write_all(fd,raw):
         view=view[written:]
 
 
-def _locked_pending(fd,name,*,create):
+def _locked_pending(fd,name):
     pending=_pending_name(name)
     flags=os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC
     try:
@@ -148,7 +148,7 @@ def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,e
         _discard_pending_if_idle(fd,name)
         return False
 
-    handle=_locked_pending(fd,name,create=True)
+    handle=_locked_pending(fd,name)
     try:
         info=os.fstat(handle)
         if info.st_nlink!=1:
@@ -377,7 +377,7 @@ def import_encrypted_replica(replica,destination,*,source_binding,source_key,key
             for after,through,digest,previous,raw in _walk(
                 src,source_binding=source_binding,source_key=source_key,key=key,
                 cursor=cursor,head=head,replica_id=replica_id,check=check,
-                read_segment=read,
+                read_segment=read,allow_pending=True,
             ):
                 publish_imported(dst,_name(after),raw)
                 expected_names.add(_name(after))
