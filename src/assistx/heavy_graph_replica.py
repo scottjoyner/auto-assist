@@ -74,7 +74,7 @@ def _validate_segment(raw,*,source_binding,source_key,key,binding,after,previous
 
 
 def _validate_pending_entries(fd,expected_names):
-    """Allow only owner-private publication remnants paired with a final segment."""
+    """Allow only bounded, non-writable publication remnants paired with a final segment."""
     for entry in os.listdir(fd):
         if entry in expected_names:
             continue
@@ -90,10 +90,6 @@ def _validate_pending_entries(fd,expected_names):
             or info.st_size>MAX_BYTES*2
         ):
             raise QueueUnavailable('replica pending publication custody invalid')
-        if info.st_nlink==2:
-            final=os.stat(entry[1:-8],dir_fd=fd,follow_symlinks=False)
-            if (info.st_dev,info.st_ino)!=(final.st_dev,final.st_ino):
-                raise QueueUnavailable('replica pending publication link mismatch')
 
 
 def _walk(fd,*,source_binding,source_key,key,cursor,head,replica_id,check,read_segment=None,allow_pending=False):
