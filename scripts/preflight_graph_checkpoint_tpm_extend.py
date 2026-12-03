@@ -155,7 +155,7 @@ def parse_capabilities(properties: str, algorithms: str, commands: str,
     nv_buffer_max = _property_raw(properties, "TPM2_PT_NV_BUFFER_MAX")
     handles = sorted({
         int(value, 16)
-        for value in re.findall(r"(?i)0x[0-9a-f]{8}", nv_handles)
+        for value in re.findall(r"(?i)0x[0-9a-f]{1,8}(?![0-9a-f])", nv_handles)
     })
     app_handles = [
         f"0x{value:08x}" for value in handles

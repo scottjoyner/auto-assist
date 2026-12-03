@@ -182,6 +182,18 @@ run as `graph-witness` (uid 995, supplementary group `tss`) and returned
 is preserved at
 `artifacts/tpm/physical-preflight-deathstar-20261203.json`.
 
+A follow-up audit found that TPM NV handle strings may be seven or eight
+hexadecimal digits; the original parser only accepted exactly eight and had
+omitted the five existing handles from its inventory. The parser now accepts
+one through eight hex digits, rejects overlong tokens, and normalizes every
+handle to eight digits. The corrected physical preflight lists
+`0x01410001`, `0x01410002`, `0x01410004`, `0x01820002`, and `0x01c00002`.
+All five are outside `0x01500000–0x015FFFFF`. The updated script was rerun as
+`graph-witness` directly and in a transient systemd sandbox; both reports
+match, both hardware checks return `PASS`, and provisioning remains `HOLD`
+solely because `ownerAuthSet=0`. Temporary files and the transient unit were
+removed. No NV state was modified.
+
 Verified physical results:
 
 | Capability | Result |
@@ -191,7 +203,7 @@ Verified physical results:
 | NV DefineSpace / Read / ReadPublic / Extend | All supported |
 | NV index maximum / NV buffer maximum | 2,048 / 2,048 bytes |
 | 32-byte SHA-256 NV Extend digest | Supported |
-| Existing NV handles in reserved application range | None |
+| Existing NV handles | 5, all outside the reserved application range |
 | Reserved range `0x01500000–0x015FFFFF` | Clear |
 | `/dev/tpmrm0` open as `graph-witness` | PASS (`tss:tss`, mode `0660`) |
 

@@ -66,6 +66,34 @@ VARIABLE_PROPERTIES_LOCKOUT = """TPM2_PT_PERMANENT:
 """
 
 
+def test_parse_capabilities_accepts_seven_digit_nv_handles_and_normalizes_them():
+    handles = """- 0x1410001
+- 0x1410002
+- 0x1410004
+- 0x1820002
+- 0x1C00002
+"""
+    report = preflight.parse_capabilities(
+        PROPERTIES, ALGORITHMS, COMMANDS, handles, VARIABLE_PROPERTIES_SET
+    )
+    assert report["nv_handles"] == [
+        "0x01410001", "0x01410002", "0x01410004",
+        "0x01820002", "0x01c00002",
+    ]
+    assert report["application_range_occupied"] == []
+    assert report["application_range_clear"] is True
+
+
+def test_parse_capabilities_detects_seven_digit_reserved_range_collision():
+    report = preflight.parse_capabilities(
+        PROPERTIES, ALGORITHMS, COMMANDS, "0x1500010\n",
+        VARIABLE_PROPERTIES_SET,
+    )
+    assert report["nv_handles"] == ["0x01500010"]
+    assert report["application_range_occupied"] == ["0x01500010"]
+    assert report["application_range_clear"] is False
+
+
 def test_parse_capabilities_reports_only_reserved_range_collisions():
     report = preflight.parse_capabilities(
         PROPERTIES, ALGORITHMS, COMMANDS, NV_HANDLES, VARIABLE_PROPERTIES_SET

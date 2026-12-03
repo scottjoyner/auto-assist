@@ -26,6 +26,25 @@
   },
   "kernel": "6.17.0-40-generic",
   "physical_tpm_nv_state_modified": false,
+  "post_tooling_audit": {
+    "endorsement_auth_set": false,
+    "in_lockout": false,
+    "lockout_auth_set": true,
+    "nv_handles": [
+      "0x01410001",
+      "0x01410002",
+      "0x01410004",
+      "0x01820002",
+      "0x01c00002"
+    ],
+    "owner_auth_directory_present": false,
+    "owner_auth_set": false,
+    "production_witness_service_installed": false,
+    "read_only": true,
+    "reserved_application_range": "0x01500000-0x015FFFFF",
+    "reserved_application_range_occupied": [],
+    "timestamp": "2026-12-03T17:33:59-05:00"
+  },
   "preflight": {
     "device": "/dev/tpmrm0",
     "device_access": {
@@ -64,7 +83,13 @@
       "nv_buffer_max_bytes": 2048,
       "nv_extend_digest_size_supported": true,
       "nv_extend_supported": true,
-      "nv_handles": [],
+      "nv_handles": [
+        "0x01410001",
+        "0x01410002",
+        "0x01410004",
+        "0x01820002",
+        "0x01c00002"
+      ],
       "nv_index_max": "0x800",
       "nv_index_max_bytes": 2048,
       "provisioning_blockers": [
@@ -105,12 +130,12 @@
     "result": "success",
     "same_security_properties_as_committed_preflight_unit": true,
     "temporary_files_removed": true,
-    "timestamp": "2026-12-03T16:48:21-05:00",
-    "transient_unit": "assistx-tpm-preflight-auth-audit-final-20261203.service"
+    "timestamp": "2026-12-03T17:35:33-05:00",
+    "transient_unit": "assistx-tpm-preflight-handle-audit-20261203.service"
   },
-  "timestamp": "2026-12-03T16:48:21-05:00",
+  "timestamp": "2026-12-03T17:35:32-05:00",
   "tooling": {
-    "preflight_script_sha256": "c8dc89c81b0af5cae528e903f1e30a3b73aaca6b31e67f05c31fa46f78d17943",
+    "preflight_script_sha256": "c93915d2c1627386762aa871ee0624e570bbb316d638796e3636249e444f2206",
     "preflight_source_commit": "dd2c5a5db45dfa358952ef9c054564e2b597ed62",
     "preflight_source_parent_commit": "7765b95bb080775187485d223a86ea845e217372",
     "tpm2_binary_sha256": "ff6bf9bc417ed8ed75d7e5d0ec4993d0b4d769d74f0ae7a028d6f4d3499d3e6c",
