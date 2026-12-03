@@ -35,6 +35,31 @@ class Completion:
     reasoning_tokens: int = 0
 
 @dataclass(frozen=True)
+class BrokerPreDispatchReceipt:
+    """Broker-issued evidence that an invocation stopped before upstream dispatch."""
+    task_id: str
+    profile_id: str
+    model_artifact_fingerprint: str
+    runtime_instance_id: str
+    generation: int
+    receipt_id: str
+    reason: str
+    request_sent: bool = False
+
+    def __post_init__(self):
+        if (not isinstance(self.task_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",self.task_id)
+            or not isinstance(self.profile_id,str) or not self.profile_id or len(self.profile_id)>128
+            or not isinstance(self.model_artifact_fingerprint,str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}",self.model_artifact_fingerprint)
+            or not isinstance(self.runtime_instance_id,str) or not self.runtime_instance_id
+            or len(self.runtime_instance_id)>256 or type(self.generation) is not int or self.generation<1
+            or not isinstance(self.receipt_id,str)
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{16,256}",self.receipt_id)
+            or not isinstance(self.reason,str) or not self.reason or len(self.reason)>128
+            or self.request_sent is not False):
+            raise ValueError("invalid broker pre-dispatch receipt")
+
+@dataclass(frozen=True)
 class Planned:
     work: Work
     prompt_tokens: int

@@ -216,7 +216,7 @@ def test_certified_pre_dispatch_refusal_is_safe_to_retry_but_not_retried(tmp_pat
     def broker(profile,planned,deadline):
         if planned.work.task_id==first:raise PreDispatchRefusal(task_id=planned.work.task_id,
             plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
-            receipt_id="refusal-"+planned.work.task_id,reason="slot busy before request")
+            model_artifact_fingerprint=args["model_artifact_fingerprint"],receipt_id="refusal-"+planned.work.task_id,reason="slot busy before request")
         return original(profile,planned,deadline)
     args["broker"]=broker
     result=run_partition_workflow(**args)
@@ -334,7 +334,7 @@ os._exit(73)
     assert args["checkpoint"].snapshot()[task]["state"]=="in_flight"
 
 def test_checkpoint_resumes_only_certified_pre_dispatch_refusal(tmp_path):
-    from assistx.heavy_agent_graph_partition_execution import PreDispatchRefusal
+    from assistx.heavy_agent_supervisor import BrokerPreDispatchReceipt
     args,flags,metrics=setup(tmp_path)
     checkpoint=_checkpoint(tmp_path,args);args["checkpoint"]=checkpoint
     first=args["plan"].fragments[0].work.task_id;refused={"once":False}
@@ -342,10 +342,14 @@ def test_checkpoint_resumes_only_certified_pre_dispatch_refusal(tmp_path):
     def broker(profile,planned,deadline):
         if planned.work.task_id==first and not refused["once"]:
             refused["once"]=True
-            raise PreDispatchRefusal(task_id=planned.work.task_id,
-                plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
-                receipt_id="refusal-"+planned.work.task_id,
-                reason="slot was occupied before HTTP dispatch")
+            exc=RuntimeError("slot was occupied before HTTP dispatch")
+            exc.pre_dispatch_receipt=BrokerPreDispatchReceipt(
+                task_id=planned.work.task_id,profile_id=profile.profile_id,
+                model_artifact_fingerprint=args["model_artifact_fingerprint"],
+                runtime_instance_id="runtime-fixture",generation=1,
+                receipt_id="broker-pre-dispatch-"+planned.work.task_id,
+                reason="resource_guard")
+            raise exc
         return original(profile,planned,deadline)
     args["broker"]=broker
     first_result=run_partition_workflow(**args)
@@ -445,7 +449,7 @@ def test_forged_pre_dispatch_refusal_is_ambiguous_not_retryable(tmp_path):
         if planned.work.task_id==first:
             raise PreDispatchRefusal(task_id=planned.work.task_id,
                 plan_sha256="0"*64,profile_id=profile.profile_id,
-                receipt_id="forged-refusal-receipt",reason="forged")
+                model_artifact_fingerprint=args["model_artifact_fingerprint"],receipt_id="forged-refusal-receipt",reason="forged")
         return original(profile,planned,deadline)
     args["broker"]=broker
     result=run_partition_workflow(**args)
@@ -453,6 +457,29 @@ def test_forged_pre_dispatch_refusal_is_ambiguous_not_retryable(tmp_path):
     assert row["dispatch_state"]=="ambiguous"
     assert row["safe_to_retry_without_duplicate_inference"] is False
 
+
+
+def test_broker_pre_dispatch_receipt_from_different_artifact_is_ambiguous(tmp_path):
+    from assistx.heavy_agent_supervisor import BrokerPreDispatchReceipt
+    args,flags,metrics=setup(tmp_path)
+    first=args["plan"].fragments[0].work.task_id
+    original=args["broker"]
+    def broker(profile,planned,deadline):
+        if planned.work.task_id==first:
+            exc=RuntimeError("resource hold")
+            exc.pre_dispatch_receipt=BrokerPreDispatchReceipt(
+                task_id=planned.work.task_id,profile_id=profile.profile_id,
+                model_artifact_fingerprint="sha256:"+"d"*64,
+                runtime_instance_id="runtime-fixture",generation=1,
+                receipt_id="broker-pre-dispatch-wrong-artifact",
+                reason="resource_guard")
+            raise exc
+        return original(profile,planned,deadline)
+    args["broker"]=broker
+    result=run_partition_workflow(**args)
+    row=next(x for x in result["fragments"] if x["task_id"]==first)
+    assert row["dispatch_state"]=="ambiguous"
+    assert row["safe_to_retry_without_duplicate_inference"] is False
 
 def test_duplicate_pre_dispatch_receipt_cannot_clear_two_dispatch_fences(tmp_path):
     from assistx.heavy_agent_graph_partition_execution import PreDispatchRefusal
@@ -463,6 +490,7 @@ def test_duplicate_pre_dispatch_receipt_cannot_clear_two_dispatch_fences(tmp_pat
         if planned.work.task_id in (first,second):
             raise PreDispatchRefusal(task_id=planned.work.task_id,
                 plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
+                model_artifact_fingerprint=args["model_artifact_fingerprint"],
                 receipt_id="reused-refusal-receipt",reason="slot busy")
         return original(profile,planned,deadline)
     args["broker"]=broker
@@ -481,7 +509,7 @@ def test_pre_dispatch_receipt_cannot_be_replayed_after_checkpoint_resume(tmp_pat
         if planned.work.task_id==first:
             raise PreDispatchRefusal(task_id=planned.work.task_id,
                 plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
-                receipt_id=receipt,reason="slot busy")
+                model_artifact_fingerprint=args["model_artifact_fingerprint"],receipt_id=receipt,reason="slot busy")
         return setup_original(profile,planned,deadline)
     setup_original=args["broker"]
     args["broker"]=broker
@@ -492,7 +520,7 @@ def test_pre_dispatch_receipt_cannot_be_replayed_after_checkpoint_resume(tmp_pat
         if planned.work.task_id==first:
             raise PreDispatchRefusal(task_id=planned.work.task_id,
                 plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
-                receipt_id=receipt,reason="replayed refusal")
+                model_artifact_fingerprint=args["model_artifact_fingerprint"],receipt_id=receipt,reason="replayed refusal")
         return setup_original(profile,planned,deadline)
     args["broker"]=replay
     second_result=run_partition_workflow(**args)

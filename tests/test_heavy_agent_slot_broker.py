@@ -46,7 +46,8 @@ def test_parallel_distinct_slot_and_release(setup):
         assert c.execute("SELECT COUNT(*) FROM resource_slot WHERE token_sha256 IS NOT NULL").fetchone()[0]==0
 def test_timeout_fences_after_restart(setup):
     def fail(*args):raise TimeoutError
-    with pytest.raises(TimeoutError):invoke(broker(setup,fail))
+    with pytest.raises(TimeoutError) as caught:invoke(broker(setup,fail))
+    assert not hasattr(caught.value,"pre_dispatch_receipt")
     assert len(list(setup[1].glob("*.inflight")))==1
     with pytest.raises(AdmissionUnavailable,match="unresolved"):invoke(broker(setup,lambda *_:pytest.fail("dispatch")))
 def test_wrong_physical_slot_fenced(setup):
@@ -176,6 +177,28 @@ def test_workflow_uses_real_ledger_with_parallel_isolated_workers(setup):
     assert not list(d.glob("*.inflight"))
     with sqlite3.connect(l.path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM resource_slot WHERE token_sha256 IS NOT NULL").fetchone()[0]==0
+
+def test_pre_dispatch_failure_attaches_runtime_bound_receipt(setup):
+    from assistx.heavy_agent_resource_guard import ResourceHold
+    from assistx.heavy_agent_supervisor import BrokerPreDispatchReceipt
+    l,d,t=setup;calls=[]
+    def guard(*_):
+        calls.append(True)
+        if len(calls)==2:raise ResourceHold("runtime_swap_resident")
+        return True
+    b=HeavySlotBroker(l,d,P,t,lambda *_:True,
+        lambda *_:pytest.fail("upstream must not be called"),resource_guard=guard)
+    with pytest.raises(ResourceHold) as caught:invoke(b)
+    receipt=caught.value.pre_dispatch_receipt
+    assert isinstance(receipt,BrokerPreDispatchReceipt)
+    assert receipt.request_sent is False
+    assert receipt.task_id==W.work.task_id and receipt.profile_id==P.profile_id
+    assert receipt.model_artifact_fingerprint==t.pin.artifact_fingerprint
+    assert receipt.runtime_instance_id==t.pin.runtime_instance_id
+    assert receipt.generation==t.generation
+    assert receipt.receipt_id.startswith("broker-pre-dispatch-")
+    assert not list(d.glob("*.inflight"))
+
 
 def test_resource_guard_rechecks_before_dispatch_and_releases_unused_slot(setup):
     l,d,t=setup

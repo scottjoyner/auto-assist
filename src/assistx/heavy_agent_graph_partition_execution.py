@@ -16,7 +16,7 @@ from .heavy_agent_graph_context import BoundProjection,ProjectionBinding
 from .heavy_agent_context import Assignment,Evidence
 from .heavy_agent_task_contract import Contract
 from .heavy_agent_graph_codec import decode_page
-from .heavy_agent_supervisor import PlanRejected,execute,Work,Completion
+from .heavy_agent_supervisor import PlanRejected,execute,Work,Completion,BrokerPreDispatchReceipt
 from .heavy_agent_capacity import Profile
 from .heavy_agent_graph_partition import PartitionPlan,Fragment,render_fragment_prompt
 from .heavy_agent_graph_checkpoint import PartitionCheckpoint,PartitionCheckpointHold
@@ -30,16 +30,19 @@ _SHA=re.compile(r"[0-9a-f]{64}")
 
 class PreDispatchRefusal(Exception):
     """Typed broker refusal receipt proving no inference request was sent."""
-    def __init__(self,*,task_id,plan_sha256,profile_id,receipt_id,reason):
+    def __init__(self,*,task_id,plan_sha256,profile_id,model_artifact_fingerprint,receipt_id,reason):
         if (not isinstance(task_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",task_id)
             or not isinstance(plan_sha256,str) or not _SHA.fullmatch(plan_sha256)
             or not isinstance(profile_id,str) or not profile_id
+            or not isinstance(model_artifact_fingerprint,str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}",model_artifact_fingerprint)
             or not isinstance(receipt_id,str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{16,256}",receipt_id)
             or not isinstance(reason,str) or not reason or len(reason)>128):
             raise ValueError("invalid pre-dispatch refusal receipt")
         self.task_id=task_id
         self.plan_sha256=plan_sha256
         self.profile_id=profile_id
+        self.model_artifact_fingerprint=model_artifact_fingerprint
         self.receipt_id=receipt_id
         self.reason=reason
         self.request_sent=False
@@ -391,6 +394,26 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
         if (not current() or n!=f.prompt_tokens or sequence!=f.token_sequence_sha256):
             raise PlanRejected("partition tokenizer identity drift")
         return n
+    def record_pre_dispatch_refusal(task_id,refusal):
+        certified=(refusal.task_id==task_id
+            and refusal.plan_sha256==plan.plan_sha256
+            and refusal.profile_id==plan.profile_id
+            and refusal.model_artifact_fingerprint==model_artifact_fingerprint
+            and refusal.request_sent is False
+            and isinstance(refusal.receipt_id,str)
+            and re.fullmatch(r"[A-Za-z0-9_.:-]{16,256}",refusal.receipt_id)
+            and isinstance(refusal.reason,str) and 0<len(refusal.reason)<=128)
+        with pre_dispatch_receipt_lock:
+            if refusal.receipt_id in pre_dispatch_receipts:certified=False
+            elif certified:pre_dispatch_receipts.add(refusal.receipt_id)
+        if not certified:
+            dispatch_states[task_id]="ambiguous"
+            if checkpoint is not None:checkpoint.mark_ambiguous(task_id,"uncertified_pre_dispatch_refusal")
+            raise PlanRejected("pre-dispatch refusal receipt failed identity or uniqueness checks")
+        dispatch_states[task_id]="not_dispatched"
+        if checkpoint is not None:
+            checkpoint.mark_not_dispatched(task_id,refusal.reason,receipt_id=refusal.receipt_id)
+
     def guarded_broker(profile,planned,deadline):
         nonlocal active,max_active
         task_id=planned.work.task_id
@@ -414,25 +437,26 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
         try:
             try:r=broker(profile,planned,deadline)
             except PreDispatchRefusal as refusal:
-                certified=(refusal.task_id==task_id
-                    and refusal.plan_sha256==plan.plan_sha256
-                    and refusal.profile_id==profile.profile_id
-                    and refusal.request_sent is False
-                    and isinstance(refusal.receipt_id,str)
-                    and re.fullmatch(r"[A-Za-z0-9_.:-]{16,256}",refusal.receipt_id)
-                    and isinstance(refusal.reason,str) and 0<len(refusal.reason)<=128)
-                with pre_dispatch_receipt_lock:
-                    if refusal.receipt_id in pre_dispatch_receipts:certified=False
-                    elif certified:pre_dispatch_receipts.add(refusal.receipt_id)
-                if not certified:
-                    dispatch_states[task_id]="ambiguous"
-                    if checkpoint is not None:checkpoint.mark_ambiguous(task_id,"uncertified_pre_dispatch_refusal")
-                    raise PlanRejected("pre-dispatch refusal receipt failed identity or uniqueness checks")
-                dispatch_states[task_id]="not_dispatched"
-                if checkpoint is not None:
-                    checkpoint.mark_not_dispatched(task_id,refusal.reason,receipt_id=refusal.receipt_id)
+                record_pre_dispatch_refusal(task_id,refusal)
                 raise
             except Exception as exc:
+                receipt=getattr(exc,"pre_dispatch_receipt",None)
+                if isinstance(receipt,BrokerPreDispatchReceipt):
+                    target=getattr(broker,"target",None)
+                    pin=getattr(target,"pin",None)
+                    if pin is not None and (
+                        receipt.runtime_instance_id!=pin.runtime_instance_id
+                        or receipt.generation!=getattr(target,"generation",None)
+                        or receipt.model_artifact_fingerprint!=pin.artifact_fingerprint):
+                        dispatch_states[task_id]="ambiguous"
+                        if checkpoint is not None:checkpoint.mark_ambiguous(task_id,"broker_pre_dispatch_runtime_mismatch")
+                        raise PlanRejected("broker pre-dispatch receipt runtime identity mismatch") from exc
+                    refusal=PreDispatchRefusal(task_id=receipt.task_id,
+                        plan_sha256=plan.plan_sha256,profile_id=receipt.profile_id,
+                        model_artifact_fingerprint=receipt.model_artifact_fingerprint,
+                        receipt_id=receipt.receipt_id,reason=receipt.reason)
+                    record_pre_dispatch_refusal(task_id,refusal)
+                    raise refusal from exc
                 dispatch_states[task_id]="ambiguous"
                 if checkpoint is not None:checkpoint.mark_ambiguous(task_id,type(exc).__name__)
                 raise

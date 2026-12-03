@@ -18,7 +18,7 @@ from threading import Event, Thread
 import time
 from uuid import uuid4
 
-from .heavy_agent_supervisor import Completion
+from .heavy_agent_supervisor import Completion,BrokerPreDispatchReceipt
 from .lfm3_admitted_runner import AdmissionUnavailable
 from .heavy_agent_capacity import select_profiles
 from .heavy_agent_drain import check_drain
@@ -232,6 +232,21 @@ class HeavySlotBroker:
                 return Completion(w.task_id,profile.profile_id,profile.model,result.content,
                                   result.prompt_tokens,result.completion_tokens,True,result.finish_reason,
                                   receipt,result.reasoning_tokens)
+            except Exception as exc:
+                # The flag changes immediately before the upstream call.
+                # Only failures before that boundary receive a typed receipt.
+                if not dispatched:
+                    try:
+                        exc.pre_dispatch_receipt=BrokerPreDispatchReceipt(
+                            task_id=w.task_id,profile_id=profile.profile_id,
+                            model_artifact_fingerprint=self.target.pin.artifact_fingerprint,
+                            runtime_instance_id=self.target.pin.runtime_instance_id,
+                            generation=self.target.generation,
+                            receipt_id="broker-pre-dispatch-"+call,
+                            reason=type(exc).__name__)
+                    except Exception:
+                        pass
+                raise
             finally:
                 stop.set()
                 if heartbeat is not None:heartbeat.join()
