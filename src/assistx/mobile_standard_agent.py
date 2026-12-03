@@ -187,8 +187,8 @@ class StandardLocationRequest(StrictWire):
 class SignedLocationDeviceVerifier:
     """Optional installer-owned HMAC verifier; not registered in production.
 
-    Lookup must return an independently enrolled, owner-bound per-device key.
-    A separately provisioned, pinned durable nonce ledger is required.
+    An independently provisioned, owner-bound device registry and pinned
+    durable nonce ledger are required.
     No in-memory fallback is allowed.
     """
     WINDOW_MS = 30_000
@@ -197,12 +197,13 @@ class SignedLocationDeviceVerifier:
         "POST": "/api/v1/agent/standard/location/responses",
     }
 
-    def __init__(self, key_lookup, *, ledger, clock_ms=None):
+    def __init__(self, registry, *, ledger, clock_ms=None):
         import time
         from .location_nonce_ledger import LocationNonceLedger
-        if not isinstance(ledger, LocationNonceLedger):
-            raise ValueError("durable location nonce ledger required")
-        self._lookup = key_lookup
+        from .location_device_registry import LocationDeviceRegistry
+        if not isinstance(ledger, LocationNonceLedger) or not isinstance(registry, LocationDeviceRegistry):
+            raise ValueError("pinned device registry and durable nonce ledger required")
+        self._registry = registry
         self._clock = clock_ms or (lambda: int(time.time() * 1000))
         self._ledger = ledger
 
@@ -239,14 +240,13 @@ class SignedLocationDeviceVerifier:
             wire = b"" if body is None else request.state.standard_location_wire
             if not isinstance(wire, bytes) or len(wire) > 4096:
                 return False
-            key = self._lookup(owner, handle)
-            if not isinstance(key, bytes) or len(key) < 32:
-                return False
             message = ("kipnerter-standard-location-v1\n" + method + "\n" + path + "\n"
                        + owner + "\n" + handle + "\n" + timestamp + "\n" + nonce + "\n").encode() + wire
-            expected = "sha256=" + hmac.new(key, message, hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(signature, expected):
-                return False
-            return self._ledger.consume(owner, handle, nonce, timestamp_ms=ts, clock_ms=self._clock)
+            def verify_and_consume(key):
+                expected = "sha256=" + hmac.new(key, message, hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(signature, expected):
+                    return False
+                return self._ledger.consume(owner, handle, nonce, timestamp_ms=ts, clock_ms=self._clock)
+            return self._registry.authorize(owner, handle, clock_ms=self._clock, check=verify_and_consume)
         except Exception:
             return False

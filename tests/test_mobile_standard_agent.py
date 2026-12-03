@@ -275,13 +275,15 @@ def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce
     import time
     from assistx.mobile_standard_agent import SignedLocationDeviceVerifier
     monkeypatch.setenv("KIPNERTER_STANDARD_LOCATION_CANARY", "1")
-    key = b"fixture-key-not-production-" + b"x"*16
     owner = "operator@example.test"
-    device = "device:v1:" + "a"*32
     from assistx.location_nonce_ledger import LocationNonceLedger
+    from assistx.location_device_registry import LocationDeviceRegistry
     ledger = LocationNonceLedger.provision(tmp_path / "nonces.sqlite")
-    verifier = SignedLocationDeviceVerifier(
-        lambda login, handle: key if (login, handle) == (owner, device) else None, ledger=ledger)
+    registry = LocationDeviceRegistry.provision(tmp_path / "devices.sqlite")
+    now = int(time.time()*1000)
+    grant = registry.enroll(owner, now_ms=now, expires_ms=now+60000)
+    key, device = grant.key, grant.handle
+    verifier = SignedLocationDeviceVerifier(registry, ledger=ledger)
     c = TestClient(location_app(lambda body: reply(body.query), verifier, lambda: True))
 
     def signed(method, path, nonce, wire, *, timestamp=None):
@@ -296,7 +298,7 @@ def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce
     cap = signed("GET", LOCATION_CAPS, "c"*32, b"")
     assert c.get(LOCATION_CAPS, headers=cap).json()["available"] is True
     assert c.get(LOCATION_CAPS, headers=cap).json()["available"] is False
-    body = location_payload()
+    body = location_payload(device_handle=device)
     wire = json.dumps(body).encode()
     headers = signed("POST", LOCATION_PATH, body["request_id"], wire)
     tampered = json.dumps({**body, "evidence":{**body["evidence"],"placeCategory":"home"}}).encode()
@@ -304,7 +306,12 @@ def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce
     assert c.post(LOCATION_PATH, headers={**headers,"X-Kipnerter-Device-Handle":"device:v1:"+"b"*32}, content=wire).status_code == 403
     assert c.post(LOCATION_PATH, headers=headers, content=wire).status_code == 200
     assert c.post(LOCATION_PATH, headers=headers, content=wire).status_code == 403
-    fresh = location_payload()
+    fresh = location_payload(device_handle=device)
     fresh_wire = json.dumps(fresh).encode()
     stale = signed("POST", LOCATION_PATH, fresh["request_id"], fresh_wire, timestamp=0)
     assert c.post(LOCATION_PATH, headers=stale, content=fresh_wire).status_code == 403
+
+    registry.revoke(owner, device, expected_revision=grant.revision)
+    fresh = location_payload(device_handle=device)
+    wire = json.dumps(fresh).encode()
+    assert c.post(LOCATION_PATH, headers=signed("POST", LOCATION_PATH, fresh["request_id"], wire), content=wire).status_code == 403
