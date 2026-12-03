@@ -44,7 +44,15 @@ class ExecutionProjectionInbox:
                 c.execute('DROP TABLE inbox_event');c.execute('ALTER TABLE inbox_event_v2 RENAME TO inbox_event')
             c.execute('CREATE TABLE IF NOT EXISTS inbox_task (task_ref TEXT PRIMARY KEY,status TEXT NOT NULL)')
             c.execute('INSERT OR IGNORE INTO inbox_checkpoint(singleton,binding,cursor,event_count) VALUES(1,?,0,0)',(self.binding,))
-            self._checkpoint(c)
+            c.execute('CREATE TABLE IF NOT EXISTS inbox_retention (id INTEGER PRIMARY KEY CHECK(id=1),through INTEGER NOT NULL,archive_binding TEXT,archive_head TEXT)')
+            c.execute('INSERT OR IGNORE INTO inbox_retention VALUES(1,0,NULL,NULL)')
+            c.execute('CREATE TABLE IF NOT EXISTS inbox_retired_event (event_id TEXT PRIMARY KEY) WITHOUT ROWID')
+            self._checkpoint(c);self._retention(c)
+
+    def _retention(self,c):
+        r=c.execute('SELECT * FROM inbox_retention WHERE id=1').fetchone();cp=self._checkpoint(c)
+        if r is None or type(r['through']) is not int or not 0<=r['through']<=cp['event_count'] or (r['through']==0 and (r['archive_binding'] is not None or r['archive_head'] is not None)) or (r['through']>0 and any(not isinstance(r[k],str) or not _HEX.fullmatch(r[k]) for k in ('archive_binding','archive_head'))):raise QueueUnavailable('inbox retention checkpoint invalid')
+        return r
 
     def _check(self):
         if self.authorize(self.owner) is not True:raise QueueUnavailable('inbox not authorized')
@@ -90,9 +98,9 @@ class ExecutionProjectionInbox:
                 if cp['cursor']==end and cp['last_after']==after and cp['last_digest']==digest:return {'status':'replayed','cursor':end,'inserted':0}
                 raise QueueUnavailable('checkpoint conflict')
             if not events:return {'status':'idle','cursor':after,'inserted':0}
-            if cp['event_count']+len(events)>self.max_events:raise QueueUnavailable('inbox retention capacity')
+            if cp['event_count']-self._retention(c)['through']+len(events)>self.max_events:raise QueueUnavailable('inbox retention capacity')
             for sequence,(e,payload) in enumerate(zip(events,payloads),cp['event_count']+1):
-                if c.execute('SELECT 1 FROM inbox_event WHERE event_id=?',(e['event_id'],)).fetchone():raise QueueUnavailable('event replay outside checkpoint')
+                if c.execute('SELECT 1 FROM inbox_event WHERE event_id=? UNION ALL SELECT 1 FROM inbox_retired_event WHERE event_id=? LIMIT 1',(e['event_id'],e['event_id'])).fetchone():raise QueueUnavailable('event replay outside checkpoint')
                 old=c.execute('SELECT status FROM inbox_task WHERE task_ref=?',(e['task_ref'],)).fetchone()
                 if (old['status'] if old else None)!=e['previous']:raise QueueUnavailable('task transition conflict')
                 c.execute('INSERT INTO inbox_event(seq,event_id,task_ref,payload) VALUES(?,?,?,?)',(sequence,e['event_id'],e['task_ref'],payload))

@@ -39,6 +39,7 @@ class GraphDelivery:
         with inbox._db() as c:
             inbox._checkpoint(c)
             c.execute('''CREATE TABLE IF NOT EXISTS inbox_delivery (destination TEXT PRIMARY KEY,binding TEXT NOT NULL,cursor INTEGER NOT NULL,pending TEXT)''')
+            if inbox._retention(c)['through'] and c.execute('SELECT 1 FROM inbox_delivery WHERE destination=?',(destination,)).fetchone() is None:raise QueueUnavailable('new destination requires archived bootstrap')
             c.execute('INSERT OR IGNORE INTO inbox_delivery VALUES(?,?,0,NULL)',(destination,self.binding))
             self._state(c);self._check()
     def _check(self):
@@ -46,7 +47,7 @@ class GraphDelivery:
     def _state(self,c):
         self.inbox._checkpoint(c)
         r=c.execute('SELECT * FROM inbox_delivery WHERE destination=?',(self.destination,)).fetchone()
-        if r is None or not isinstance(r['binding'],str) or not hmac.compare_digest(r['binding'],self.binding) or type(r['cursor']) is not int or not 0<=r['cursor']<=self.inbox._checkpoint(c)['event_count']:raise QueueUnavailable('delivery binding or cursor mismatch')
+        if r is None or not isinstance(r['binding'],str) or not hmac.compare_digest(r['binding'],self.binding) or type(r['cursor']) is not int or not self.inbox._retention(c)['through']<=r['cursor']<=self.inbox._checkpoint(c)['event_count']:raise QueueUnavailable('delivery binding or cursor mismatch')
         return r
     def pending(self,*,limit=50):
         if type(limit) is not int or not 1<=limit<=100:raise ValueError('invalid delivery limit')
