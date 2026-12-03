@@ -1,0 +1,308 @@
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import sqlite3
+
+import pytest
+
+import assistx.heavy_cold_tombstone as cold_module
+import assistx.heavy_cold_tombstone_replica as replica_module
+from assistx.heavy_cold_tombstone import (
+    ColdTombstoneSnapshot,
+    compact_partitioned_index_to_cold,
+)
+from assistx.heavy_cold_tombstone_replica import (
+    replicate_cold_snapshot,
+    restore_cold_replica,
+    verify_cold_replica,
+)
+from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
+from assistx.heavy_task_queue import QueueUnavailable
+
+NAMESPACE = "inbox_retired_event"
+BINDING = "ab" * 32
+KEY_EPOCH = "cd" * 32
+
+
+def key(partition, number):
+    suffix = hashlib.sha256(f"key:{partition}:{number}".encode()).digest()[1:]
+    return bytes((partition,)) + suffix
+
+
+def make_index(path, keys):
+    connection = sqlite3.connect(path)
+    index = PartitionedExactTombstoneIndex(NAMESPACE)
+    connection.execute("BEGIN")
+    index.bind(connection, binding=BINDING)
+    index.insert_many(connection, keys)
+    connection.commit()
+    return connection, index
+
+
+def snapshot(root, connection, index):
+    connection.execute("BEGIN")
+    result = compact_partitioned_index_to_cold(
+        root, index, connection, key_epoch=KEY_EPOCH
+    )
+    connection.commit()
+    return result
+
+
+def build_two_generations(tmp_path):
+    old_keys = [key(0x10, 1), key(0x10, 2), key(0x20, 3)]
+    first_connection, first_index = make_index(tmp_path / "first.db", old_keys)
+    first = snapshot(tmp_path / "cold", first_connection, first_index)
+    first_connection.close()
+
+    delta_keys = [old_keys[1], key(0x10, 4), key(0x30, 5)]
+    second_connection, second_index = make_index(tmp_path / "delta.db", delta_keys)
+    second = snapshot(tmp_path / "cold", second_connection, second_index)
+    second_connection.close()
+    return first, second, old_keys + delta_keys
+
+
+def test_replica_readback_restore_and_exact_content_match(tmp_path):
+    _, source, expected_keys = build_two_generations(tmp_path)
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+
+    verified = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="a" * 32,
+    )
+    assert verified.freshness_anchored is True
+    assert verified.manifest_sha256 == source.manifest_digest_sha256
+    assert verified.object_count >= 4
+
+    reverified = verify_cold_replica(
+        replica_root,
+        verified.replica_id,
+        expected_manifest_sha256=source.manifest_digest_sha256,
+        expected_receipt_sha256=verified.receipt_sha256,
+    )
+    assert reverified == verified
+
+    restored = restore_cold_replica(
+        replica_root,
+        verified.replica_id,
+        tmp_path / "restored",
+        expected_manifest_sha256=source.manifest_digest_sha256,
+        expected_receipt_sha256=verified.receipt_sha256,
+    )
+    assert restored.manifest_digest_sha256 == source.manifest_digest_sha256
+    assert restored.audit()["content_root_sha256"] == source.audit()["content_root_sha256"]
+    assert restored.audit()["rows"] == len(set(expected_keys))
+    assert all(restored.contains(item) for item in set(expected_keys))
+    assert not restored.contains(key(0x10, 99))
+
+
+def test_replication_does_not_require_hardlinks_locks_or_posix_modes(
+    tmp_path, monkeypatch
+):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x01, 1), key(0x02, 2)]
+    )
+    cold = snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+
+    def unsupported(*_args, **_kwargs):
+        raise OSError(errno.EINVAL, "operation not supported by CIFS")
+
+    def denied_lock(*_args, **_kwargs):
+        raise OSError(errno.EACCES, "lock denied by CIFS")
+
+    monkeypatch.setattr(cold_module.os, "link", unsupported)
+    monkeypatch.setattr(fcntl, "flock", denied_lock)
+
+    verified = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="b" * 32,
+    )
+    replica_dir = replica_root / "replicas" / verified.replica_id
+    receipt_path = replica_dir / "RECEIPT.json"
+    os.chmod(receipt_path, 0o444)
+    for path in (replica_dir / "objects").iterdir():
+        os.chmod(path, 0o555)
+
+    assert verify_cold_replica(
+        replica_root,
+        verified.replica_id,
+        expected_manifest_sha256=cold.manifest_digest_sha256,
+    ).receipt_sha256 == verified.receipt_sha256
+
+
+def test_interrupted_new_replica_does_not_damage_previous_verified_copy(
+    tmp_path, monkeypatch
+):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x01, 1), key(0x02, 2)]
+    )
+    snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+
+    good = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="c" * 32,
+    )
+    original_copy = replica_module._copy_atomic
+    calls = 0
+
+    def fail_second_copy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise QueueUnavailable("simulated transfer interruption")
+        return original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(replica_module, "_copy_atomic", fail_second_copy)
+    with pytest.raises(QueueUnavailable, match="simulated transfer interruption"):
+        replicate_cold_snapshot(
+            tmp_path / "cold",
+            replica_root,
+            namespace=NAMESPACE,
+            binding=BINDING,
+            key_epoch=KEY_EPOCH,
+            replica_id="d" * 32,
+        )
+
+    failed_dir = replica_root / "replicas" / ("d" * 32)
+    assert failed_dir.is_dir()
+    assert not (failed_dir / "RECEIPT.json").exists()
+    assert verify_cold_replica(
+        replica_root,
+        good.replica_id,
+        expected_manifest_sha256=good.manifest_sha256,
+    ) == good
+
+
+def test_replica_rejects_corrupt_object_and_stale_manifest_anchor(tmp_path):
+    _, source, _ = build_two_generations(tmp_path)
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    verified = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="e" * 32,
+    )
+
+    with pytest.raises(QueueUnavailable, match="trusted witness head"):
+        verify_cold_replica(
+            replica_root,
+            verified.replica_id,
+            expected_manifest_sha256="00" * 32,
+        )
+
+    receipt = json.loads(
+        (replica_root / "replicas" / verified.replica_id / "RECEIPT.json").read_text()
+    )
+    segment = next(item for item in receipt["objects"] if item["kind"] == "segment")
+    object_path = (
+        replica_root
+        / "replicas"
+        / verified.replica_id
+        / "objects"
+        / f"segment-{segment['sha256']}.blob"
+    )
+    os.chmod(object_path, 0o644)
+    raw = object_path.read_bytes()
+    object_path.write_bytes(bytes((raw[0] ^ 0xFF,)) + raw[1:])
+    with pytest.raises(QueueUnavailable):
+        verify_cold_replica(
+            replica_root,
+            verified.replica_id,
+            expected_manifest_sha256=source.manifest_digest_sha256,
+        )
+
+
+def test_replica_requires_complete_manifest_ancestry(tmp_path):
+    _, source, _ = build_two_generations(tmp_path)
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    verified = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="f" * 32,
+    )
+    receipt = json.loads(
+        (replica_root / "replicas" / verified.replica_id / "RECEIPT.json").read_text()
+    )
+    old_manifest = next(
+        item
+        for item in receipt["objects"]
+        if item["kind"] == "manifest"
+        and item["sha256"] != source.manifest_digest_sha256
+    )
+    old_path = (
+        replica_root
+        / "replicas"
+        / verified.replica_id
+        / "objects"
+        / f"manifest-{old_manifest['sha256']}.blob"
+    )
+    old_path.unlink()
+    with pytest.raises(QueueUnavailable):
+        verify_cold_replica(
+            replica_root,
+            verified.replica_id,
+            expected_manifest_sha256=source.manifest_digest_sha256,
+        )
+
+
+def test_restore_requires_new_destination_and_trusted_manifest_digest(tmp_path):
+    _, source, _ = build_two_generations(tmp_path)
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    verified = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="1" * 32,
+    )
+    with pytest.raises(QueueUnavailable, match="already exists"):
+        restore_cold_replica(
+            replica_root,
+            verified.replica_id,
+            tmp_path / "cold",
+            expected_manifest_sha256=source.manifest_digest_sha256,
+        )
+    with pytest.raises(QueueUnavailable, match="trusted witness head"):
+        restore_cold_replica(
+            replica_root,
+            verified.replica_id,
+            tmp_path / "wrong-anchor-restore",
+            expected_manifest_sha256="00" * 32,
+        )
+
+    restored = restore_cold_replica(
+        replica_root,
+        verified.replica_id,
+        tmp_path / "restored",
+        expected_manifest_sha256=source.manifest_digest_sha256,
+    )
+    assert restored.manifest_digest_sha256 == source.manifest_digest_sha256
