@@ -188,23 +188,23 @@ class SignedLocationDeviceVerifier:
     """Optional installer-owned HMAC verifier; not registered in production.
 
     Lookup must return an independently enrolled, owner-bound per-device key.
-    Nonce storage is process-local and bounded; restart/multi-worker replay
-    protection requires an external durable authority before deployment.
+    A separately provisioned, pinned durable nonce ledger is required.
+    No in-memory fallback is allowed.
     """
-    MAX_NONCES = 4096
     WINDOW_MS = 30_000
     PATHS = {
         "GET": "/api/v1/agent/standard/location/capabilities",
         "POST": "/api/v1/agent/standard/location/responses",
     }
 
-    def __init__(self, key_lookup, *, clock_ms=None):
-        import threading
+    def __init__(self, key_lookup, *, ledger, clock_ms=None):
         import time
+        from .location_nonce_ledger import LocationNonceLedger
+        if not isinstance(ledger, LocationNonceLedger):
+            raise ValueError("durable location nonce ledger required")
         self._lookup = key_lookup
         self._clock = clock_ms or (lambda: int(time.time() * 1000))
-        self._lock = threading.Lock()
-        self._seen = {}
+        self._ledger = ledger
 
     def __call__(self, request, owner: str, body: StandardLocationRequest | None) -> bool:
         import hashlib
@@ -247,15 +247,6 @@ class SignedLocationDeviceVerifier:
             expected = "sha256=" + hmac.new(key, message, hashlib.sha256).hexdigest()
             if not hmac.compare_digest(signature, expected):
                 return False
-            with self._lock:
-                now = self._clock()
-                if not 0 <= now - ts <= self.WINDOW_MS:
-                    return False
-                self._seen = {k: v for k, v in self._seen.items() if v >= now}
-                identity = (owner, handle, nonce)
-                if identity in self._seen or len(self._seen) >= self.MAX_NONCES:
-                    return False
-                self._seen[identity] = ts + self.WINDOW_MS
-            return True
+            return self._ledger.consume(owner, handle, nonce, timestamp_ms=ts, clock_ms=self._clock)
         except Exception:
             return False

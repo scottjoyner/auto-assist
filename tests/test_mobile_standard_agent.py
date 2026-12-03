@@ -268,7 +268,7 @@ def test_location_runner_cannot_claim_independent_verification(monkeypatch):
     assert c.post(LOCATION_PATH, headers=HEADER, json=location_payload()).status_code == 502
 
 
-def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce(monkeypatch):
+def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce(monkeypatch, tmp_path):
     import hashlib
     import hmac
     import json
@@ -278,7 +278,10 @@ def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce
     key = b"fixture-key-not-production-" + b"x"*16
     owner = "operator@example.test"
     device = "device:v1:" + "a"*32
-    verifier = SignedLocationDeviceVerifier(lambda login, handle: key if (login, handle) == (owner, device) else None)
+    from assistx.location_nonce_ledger import LocationNonceLedger
+    ledger = LocationNonceLedger.provision(tmp_path / "nonces.sqlite")
+    verifier = SignedLocationDeviceVerifier(
+        lambda login, handle: key if (login, handle) == (owner, device) else None, ledger=ledger)
     c = TestClient(location_app(lambda body: reply(body.query), verifier, lambda: True))
 
     def signed(method, path, nonce, wire, *, timestamp=None):
