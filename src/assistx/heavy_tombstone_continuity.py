@@ -9,6 +9,7 @@ retention, verify archive custody, or establish independent administration.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -91,9 +92,7 @@ def verify_exact_set_successor(
     candidate = _validate_successor(current, candidate_payload)
     canonical = _canonical(candidate)
     # Freeze the input before invoking readers supplied by the caller.
-    import json
-
-    candidate = json.loads(canonical)
+    candidate = _validate_successor(current, json.loads(canonical))
     old = current.payload
     try:
         for partition in range(256):
