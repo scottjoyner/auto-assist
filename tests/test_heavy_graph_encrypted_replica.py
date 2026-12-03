@@ -334,3 +334,42 @@ with module._directory(replica) as fd:
     assert result['new_segments']==1
     assert final.is_file() and not pending.exists()
     assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+
+
+
+def test_encrypted_replica_verifies_and_cleans_stale_pending_ciphertext(queue):
+    _,r,rep,args=prepare(queue)
+    replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    pending=rep/'.segment-00000000000000000000.json.pending'
+    pending.write_bytes(b'stale incomplete ciphertext')
+    pending.chmod(0o600)
+
+    assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
+    result=replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    assert result['new_segments']==0
+    assert not pending.exists()
+
+
+def test_atomic_no_replace_rename_preserves_existing_destination(tmp_path):
+    import os
+
+    from assistx.heavy_graph_encrypted_replica import _rename_noreplace
+
+    root=tmp_path/'rename-no-replace'
+    root.mkdir()
+    (root/'source').write_bytes(b'new payload')
+    (root/'destination').write_bytes(b'original payload')
+    directory=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        with pytest.raises(FileExistsError):
+            _rename_noreplace(directory,'source','destination')
+    finally:
+        os.close(directory)
+    assert (root/'source').read_bytes()==b'new payload'
+    assert (root/'destination').read_bytes()==b'original payload'
