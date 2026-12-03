@@ -218,29 +218,29 @@ def test_encrypted_replica_recovers_interrupted_temporary_write(queue,monkeypatc
     assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
 
 
-def test_encrypted_replica_recovers_after_atomic_link_before_cleanup(queue,monkeypatch):
+def test_encrypted_replica_recovers_after_atomic_rename_before_directory_fsync(queue,monkeypatch):
     import assistx.heavy_graph_encrypted_replica as replica_module
 
     _,r,rep,args=prepare(queue)
-    original_link=replica_module.os.link
+    original_rename=replica_module._rename_noreplace
     pending=rep/'.segment-00000000000000000000.json.pending'
     final=rep/'segment-00000000000000000000.json'
 
-    def interrupt_after_link(*link_args,**link_kwargs):
-        original_link(*link_args,**link_kwargs)
-        raise RuntimeError('simulated interruption after atomic link')
+    def interrupt_after_rename(*rename_args,**rename_kwargs):
+        original_rename(*rename_args,**rename_kwargs)
+        raise RuntimeError('simulated interruption after atomic rename')
 
-    monkeypatch.setattr(replica_module.os,'link',interrupt_after_link)
-    with pytest.raises(RuntimeError,match='after atomic link'):
+    monkeypatch.setattr(replica_module,'_rename_noreplace',interrupt_after_rename)
+    with pytest.raises(RuntimeError,match='after atomic rename'):
         replicate_encrypted_archive(
             r,rep,replica_id=args['replica_id'],
             encryption_key=args['encryption_key'],authorize=args['authorize'],
         )
-    assert final.is_file() and pending.is_file()
+    assert final.is_file() and not pending.exists()
     published=final.read_bytes()
     assert verify_encrypted_replica(rep,**args)['payload']['segments']==1
 
-    monkeypatch.setattr(replica_module.os,'link',original_link)
+    monkeypatch.setattr(replica_module,'_rename_noreplace',original_rename)
     result=replicate_encrypted_archive(
         r,rep,replica_id=args['replica_id'],
         encryption_key=args['encryption_key'],authorize=args['authorize'],
