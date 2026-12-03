@@ -143,3 +143,41 @@ def test_encrypted_segment_receipt_is_exact_and_fresh(queue):
     with pytest.raises(QueueUnavailable):validate_encrypted_replica_segment_receipt(result['receipt'],rep,**args)
     p.write_bytes(raw)
     assert validate_encrypted_replica_segment_receipt(result['receipt'],rep,**args)['status']=='verified'
+
+
+
+def test_encrypted_import_resumes_after_interrupted_segment_publication(queue,monkeypatch):
+    import sqlite3
+    import assistx.heavy_graph_encrypted_replica as replica_module
+
+    _,r,rep,args=prepare(queue)
+    replicate_encrypted_archive(
+        r,rep,replica_id=args['replica_id'],
+        encryption_key=args['encryption_key'],authorize=args['authorize'],
+    )
+    destination=rep.parent/'encrypted-import-resume'
+    original_walk=replica_module._walk
+    calls={'count':0}
+
+    def interrupt_import(*walk_args,**walk_kwargs):
+        calls['count']+=1
+        for item in original_walk(*walk_args,**walk_kwargs):
+            yield item
+            if calls['count']==2:
+                raise RuntimeError('simulated process interruption after segment publication')
+
+    monkeypatch.setattr(replica_module,'_walk',interrupt_import)
+    with pytest.raises(RuntimeError,match='simulated process interruption'):
+        import_encrypted_replica(
+            rep,destination,authorize_import=lambda *_:True,**args,
+        )
+    assert list(destination.glob('segment-*.json'))
+    with sqlite3.connect(destination/'catalog.db') as connection:
+        assert connection.execute('SELECT count(*) FROM archive_segment').fetchone()[0]==0
+        assert connection.execute('SELECT count(*) FROM archive_checkpoint').fetchone()[0]==0
+
+    monkeypatch.setattr(replica_module,'_walk',original_walk)
+    imported=import_encrypted_replica(
+        rep,destination,authorize_import=lambda *_:True,**args,
+    )
+    assert imported.cursor==r.cursor and imported.audit()['status']=='verified'
