@@ -41,12 +41,16 @@ with it; a separate trusted monotonic receipt is still required.
 
 ## Synthetic microbenchmark
 
-Runs were performed on the X1-370 local root ext4 filesystem using SQLite WAL
-and synchronous=FULL. Both partitioned and single-table baseline runs used
-the same 32-byte HMAC-SHA256 key-generation method, 10,000,000 synthetic
-keys, 4,096-row insert batches, a 64 MiB SQLite cache, 512 cached statements,
-100,000 hit lookups, 100,000 miss lookups, a full streaming key scan and
-PRAGMA integrity_check. Temporary databases were removed after each run.
+### Historical initial-prototype comparison
+
+The following paired runs were performed on the X1-370 local root ext4
+filesystem using SQLite WAL and synchronous=FULL. Both the partitioned and
+single-table baseline runs used the same 32-byte HMAC-SHA256 key-generation
+method, 10,000,000 synthetic keys, 4,096-row insert batches, a 64 MiB SQLite
+cache, 512 cached statements, 100,000 hit lookups, 100,000 miss lookups, a
+full streaming key scan and `PRAGMA integrity_check`. Temporary databases
+were removed after each run. These measurements are from the initial
+prototype before per-lookup binding/catalog checks and content-root auditing.
 
 | Measurement | 256 partitions | Single exact B-tree |
 |---|---:|---:|
@@ -61,10 +65,29 @@ PRAGMA integrity_check. Temporary databases were removed after each run.
 | Integrity | ok | ok |
 
 This is one run per configuration, not a statistically repeated benchmark.
-The results are directional: partitioning did not materially regress insert
-or lookup throughput at 10 million rows, and the extra schema/catalog overhead
-was small. The roughly 0.5% database-size difference is expected partition
+The results are directional for that initial build only. They are not the
+current hardened implementation and should not be used as its performance
+claim. The roughly 0.5% database-size difference is expected partition
 metadata and table overhead. It is not evidence of billion-event capacity.
+
+### Current hardened 10-million-key qualification
+
+The current implementation, including per-lookup binding/catalog validation
+and deterministic content-root calculation, completed a separate 10-million
+key run. The machine-readable report is
+`reports/partitioned-exact-tombstone-10m-hardened-20261203.json`:
+
+- 10,000,000 keys across all 256 partitions; 320,000,000 raw key bytes.
+- Insert throughput: 170,582 rows/s over 58.623 s.
+- Exact hit lookups: 67,286/s; exact miss lookups: 67,921/s.
+- Full streaming audit and content-root calculation: 2.857 s.
+- SQLite integrity check: 0.909 s; result `ok`.
+- Database size: 415,485,952 bytes; WAL checkpoint `[0,0,0]`.
+- Content root: `1f921c1479c94249d708355110330820f593351b0d8197955312837c7fbb8e46`.
+
+This is one synthetic local-filesystem run. It establishes a current 10M
+qualification point, not repeated-run confidence, NAS behavior, 100M/1B
+capacity, or production retention readiness.
 
 A separate 1,000,000-key run also passed with all 256 partitions active:
 313,913 inserts/s, 233,935 hit lookups/s, 262,403 miss lookups/s, 0.238 s
