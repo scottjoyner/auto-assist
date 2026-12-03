@@ -323,12 +323,14 @@ and restore. Python compilation, local secret detection and `git diff --check`
 pass. The run emitted one unrelated Starlette/httpx deprecation warning. Ruff is not
 installed in the current X1-370 environment; the corrected hosted revision has
 passed Ruff, formatting, mypy, secret detection, recovery canary and handoff.
-Hosted unit tests and runtime-image qualification are still running.
+The latest hosted revision completed successfully: 2,422 passed, 19 skipped,
+60 deselected and 10 warnings in the full non-integration suite. Push and PR
+CI, recovery canary, implementer handoff and runtime-image build/smoke all passed.
 
-The host's system Python currently reports `cryptography 41.0.7`; repository
-requirements specify `cryptography>=43.0.0,<46`. Local tests therefore verify
-the implementation against the host's older compatible API, not the declared
-production dependency. Hosted CI must establish dependency-version parity.
+The X1-370 system Python still reports `cryptography 41.0.7`; repository
+requirements specify `cryptography>=43.0.0,<46`. Hosted CI installed
+`cryptography 45.0.7`, so the declared dependency range is now verified in the
+full hosted suite. The local environment discrepancy remains.
 
 ### Million-transition execution gate
 
