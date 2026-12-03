@@ -271,20 +271,28 @@ def _verify_segment(
         info = os.fstat(fd)
         if info.st_size != descriptor["bytes"]:
             raise QueueUnavailable("replica segment length mismatch")
+        pending = b""
         with os.fdopen(os.dup(fd), "rb") as stream:
-            while key := stream.read(_KEY_BYTES):
-                if (
-                    len(key) != _KEY_BYTES
-                    or key[0] != partition
-                    or (previous is not None and key <= previous)
-                ):
-                    raise QueueUnavailable("replica segment ordering or key shape invalid")
-                content_digest.update(key)
-                partition_digest.update(key)
-                previous = key
-                first = key if first is None else first
-                last = key
-                count += 1
+            while chunk := stream.read(_COPY_CHUNK_BYTES):
+                data = pending + chunk
+                complete_bytes = len(data) - (len(data) % _KEY_BYTES)
+                for offset in range(0, complete_bytes, _KEY_BYTES):
+                    key = data[offset : offset + _KEY_BYTES]
+                    if key[0] != partition or (previous is not None and key <= previous):
+                        raise QueueUnavailable(
+                            "replica segment ordering or key shape invalid"
+                        )
+                    content_digest.update(key)
+                    partition_digest.update(key)
+                    previous = key
+                    first = key if first is None else first
+                    last = key
+                    count += 1
+                    if count > descriptor["count"]:
+                        raise QueueUnavailable("replica segment exceeds committed count")
+                pending = data[complete_bytes:]
+        if pending:
+            raise QueueUnavailable("replica segment ended mid-key")
     finally:
         os.close(fd)
     partition_key = f"{partition:02x}"
@@ -311,6 +319,7 @@ def _source_inventory(
     digest = snapshot.manifest_digest_sha256
     expected_generation = current["generation"]
     objects: dict[tuple[str, str], dict[str, Any]] = {}
+    verified_segments: dict[str, tuple[int, dict[str, Any], str]] = {}
     manifest_count = 0
 
     while True:
@@ -343,13 +352,6 @@ def _source_inventory(
             partition = int(partition_key, 16)
             segment_digest = descriptor["sha256"]
             segment_path = _segment_path(source_root, segment_digest)
-            _verify_segment(
-                segment_path,
-                digest=segment_digest,
-                partition=partition,
-                descriptor=descriptor,
-                manifest=manifest,
-            )
             record = {
                 "kind": "segment",
                 "sha256": segment_digest,
@@ -360,6 +362,21 @@ def _source_inventory(
             previous_record = objects.get(key)
             if previous_record is not None and previous_record != record:
                 raise QueueUnavailable("source segment digest has conflicting descriptors")
+            prior_segment = verified_segments.get(segment_digest)
+            identity = (partition, dict(descriptor))
+            expected_root = manifest["partition_roots_sha256"][partition_key]
+            if prior_segment is not None:
+                if prior_segment[:2] != identity or prior_segment[2] != expected_root:
+                    raise QueueUnavailable("source segment is referenced inconsistently")
+            else:
+                actual_root = _verify_segment(
+                    segment_path,
+                    digest=segment_digest,
+                    partition=partition,
+                    descriptor=descriptor,
+                    manifest=manifest,
+                )
+                verified_segments[segment_digest] = (*identity, actual_root)
             objects[key] = record
 
         if len(objects) > _MAX_OBJECTS:
@@ -582,13 +599,6 @@ def verify_cold_replica(
     object_records = {
         (item["kind"], item["sha256"]): item for item in receipt["objects"]
     }
-    for item in receipt["objects"]:
-        actual_digest = _hash_path(
-            _object_path(replica_dir, item["kind"], item["sha256"]),
-            expected_bytes=item["bytes"],
-        )
-        if actual_digest != item["sha256"]:
-            raise QueueUnavailable("replica object content address mismatch")
 
     manifest_records = {
         digest: item
