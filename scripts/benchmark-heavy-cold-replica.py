@@ -53,6 +53,35 @@ def _mount_root(path):
     return None
 
 
+def _mount_type(path):
+    resolved = path.resolve()
+    matches = []
+    try:
+        with Path("/proc/self/mountinfo").open(encoding="utf-8") as stream:
+            for line in stream:
+                left, separator, right = line.partition(" - ")
+                if not separator:
+                    continue
+                fields = left.split()
+                if len(fields) < 5:
+                    continue
+                mount_text = fields[4]
+                for escaped, literal in (
+                    ("\\040", " "),
+                    ("\\011", "\\t"),
+                    ("\\012", "\\n"),
+                    ("\\134", "\\\\"),
+                ):
+                    mount_text = mount_text.replace(escaped, literal)
+                mount_point = Path(mount_text)
+                if resolved == mount_point or mount_point in resolved.parents:
+                    filesystem = right.split()[0]
+                    matches.append((len(str(mount_point)), filesystem))
+    except OSError:
+        return None
+    return max(matches)[1] if matches else None
+
+
 def _peak_rss_bytes():
     value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(value if sys.platform == "darwin" else value * 1024)
@@ -66,6 +95,7 @@ def _run(
     lookups,
     batch_size,
     replica_target_is_nas,
+    replica_mount_type,
 ):
     root_key = secrets.token_bytes(32)
     binding = hashlib.sha256(
@@ -218,6 +248,7 @@ def _run(
             "restore_verified": True,
             "same_host_replica_readback": True,
             "replica_target_is_nas": replica_target_is_nas,
+            "replica_mount_type": replica_mount_type,
             "replica_retained": replica_target_is_nas,
             "external_witness_anchored": False,
             "production_retention_authorized": False,
@@ -255,11 +286,15 @@ def main():
         not args.replica_dir.is_absolute() or not args.replica_dir.is_dir()
     ):
         parser.error("--replica-dir must be an existing absolute mounted directory")
+    replica_mount_type = None
     if args.replica_dir is not None:
         replica_mount = _mount_root(args.replica_dir)
         scratch_mount = _mount_root(args.tmp_dir)
         if replica_mount is None or replica_mount == scratch_mount:
             parser.error("--replica-dir must reside on a mount separate from local scratch")
+        replica_mount_type = _mount_type(args.replica_dir)
+        if replica_mount_type not in {"cifs", "smb3"}:
+            parser.error("--replica-dir must reside on a CIFS/SMB NAS mount")
 
     local_required = max(512 * 1024**2, args.rows * 128)
     if _available_bytes(args.tmp_dir) < local_required:
@@ -285,6 +320,7 @@ def main():
             lookups=args.lookups,
             batch_size=args.batch_size,
             replica_target_is_nas=args.replica_dir is not None,
+            replica_mount_type=replica_mount_type,
         )
     print(json.dumps(report, sort_keys=True))
 
