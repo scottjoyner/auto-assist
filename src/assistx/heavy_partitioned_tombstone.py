@@ -371,6 +371,8 @@ class PartitionedExactTombstoneIndex:
             raise QueueUnavailable("tombstone index total cardinality mismatch")
         return {
             "status": "verified",
+            "namespace": self.namespace,
+            "binding": self._binding,
             "partition_count": _PARTITIONS,
             "active_partitions": len(counts),
             "rows": total,
