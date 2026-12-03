@@ -558,3 +558,136 @@ def test_witness_rejects_cold_manifest_generation_rollback(tmp_path):
         publish_successor(witness, stale_payload, pinned_key=key)
     first_connection.close()
     delta_connection.close()
+
+
+
+def partition_reader(items):
+    partitions = {}
+    for item in items:
+        partitions.setdefault(item[0], []).append(item)
+    return lambda partition: iter(sorted(partitions.get(partition, [])))
+
+
+def exact_evidence_setup(old, new):
+    from assistx.heavy_tombstone_continuity import verify_exact_set_successor
+
+    private, pinned, _, _, _ = setup()
+    previous = signed_receipt(
+        private, pinned.key_id, payload_from_audit(audit_for(old))
+    )
+    current = verify_signed_receipt(previous, pinned_key=pinned)
+    proposed = candidate(current, new)
+
+    def verify(before=None, after=None):
+        return verify_exact_set_successor(
+            previous,
+            proposed,
+            pinned_key=pinned,
+            previous_partition=partition_reader(old) if before is None else before,
+            candidate_partition=partition_reader(new) if after is None else after,
+        )
+
+    return proposed, verify
+
+
+def test_exact_continuity_proves_all_prior_keys_survive_growth():
+    old = [b"\x00" + b"b" * 31, b"\xff" + b"x" * 31]
+    new = old + [b"\x00" + b"a" * 31, b"\x00" + b"z" * 31]
+    proposed, verify = exact_evidence_setup(old, new)
+    proof = verify()
+    assert (proof.previous_rows, proof.candidate_rows, proof.added_rows) == (2, 4, 2)
+    assert proof.candidate_payload_json == _canonical(proposed)
+    assert proof.candidate_payload_sha256 == hashlib.sha256(
+        _canonical(proposed)
+    ).hexdigest()
+
+
+def test_exact_continuity_rejects_replacement_hidden_by_growth():
+    old = [b"\x01" + b"b" * 31]
+    new = [b"\x01" + b"a" * 31, b"\x01" + b"c" * 31]
+    _, verify = exact_evidence_setup(old, new)
+    with pytest.raises(QueueUnavailable, match="removed a prior tombstone"):
+        verify()
+
+
+def test_exact_continuity_rejects_forged_predecessor_evidence():
+    old = [b"\x02" + b"b" * 31]
+    new = old + [b"\x02" + b"c" * 31]
+    _, verify = exact_evidence_setup(old, new)
+    with pytest.raises(QueueUnavailable, match="count or root mismatch"):
+        verify(before=partition_reader([new[-1]]))
+
+
+def test_exact_continuity_rejects_forged_candidate_evidence():
+    old = [b"\x03" + b"b" * 31]
+    new = old + [b"\x03" + b"c" * 31]
+    _, verify = exact_evidence_setup(old, new)
+    with pytest.raises(QueueUnavailable, match="count or root mismatch"):
+        verify(after=partition_reader(old + [b"\x03" + b"d" * 31]))
+
+
+@pytest.mark.parametrize("kind", ["duplicate", "unsorted", "wrong_partition", "short"])
+def test_exact_continuity_rejects_malformed_partition_streams(kind):
+    old = []
+    new = [b"\x04" + b"a" * 31, b"\x04" + b"b" * 31]
+    _, verify = exact_evidence_setup(old, new)
+    malformed = {
+        "duplicate": [new[0], new[0]],
+        "unsorted": new[::-1],
+        "wrong_partition": [b"\x05" + b"a" * 31],
+        "short": [b"\x04"],
+    }[kind]
+    with pytest.raises(QueueUnavailable, match="ordering or shape invalid"):
+        verify(after=lambda p: iter(malformed if p == 4 else []))
+
+
+def test_exact_continuity_rejects_reader_failure_in_final_partition():
+    _, verify = exact_evidence_setup([], [])
+
+    def broken(partition):
+        if partition == 255:
+            raise OSError("synthetic lost evidence connection")
+        return iter(())
+
+    with pytest.raises(QueueUnavailable, match="reader unavailable"):
+        verify(after=broken)
+
+
+def test_exact_continuity_freezes_proposal_before_reading():
+    old = [b"\x06" + b"a" * 31]
+    new = old + [b"\x06" + b"b" * 31]
+    proposed, verify = exact_evidence_setup(old, new)
+    expected = _canonical(proposed)
+    reader = partition_reader(new)
+
+    def mutate(partition):
+        proposed["partition_counts"]["06"] = 999
+        return reader(partition)
+
+    proof = verify(after=mutate)
+    assert proof.candidate_payload_json == expected
+    assert proof.candidate_rows == 2
+
+
+def test_exact_continuity_reads_real_cold_snapshots(tmp_path):
+    from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
+
+    old = [b"\x07" + b"a" * 31]
+    new = old + [b"\x07" + b"b" * 31]
+    first_conn, first_index = make_cold_source(tmp_path / "first.db", old)
+    first_conn.execute("BEGIN")
+    first = compact_partitioned_index_to_cold(
+        tmp_path / "cold", first_index, first_conn, key_epoch=KEY_EPOCH
+    )
+    first_conn.commit()
+    second_conn, second_index = make_cold_source(tmp_path / "second.db", new)
+    second_conn.execute("BEGIN")
+    second = compact_partitioned_index_to_cold(
+        tmp_path / "cold", second_index, second_conn, key_epoch=KEY_EPOCH
+    )
+    second_conn.commit()
+    _, verify = exact_evidence_setup(old, new)
+    proof = verify(before=first.iter_partition, after=second.iter_partition)
+    assert proof.added_rows == 1
+    first_conn.close()
+    second_conn.close()
