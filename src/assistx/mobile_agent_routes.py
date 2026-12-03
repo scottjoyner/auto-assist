@@ -808,6 +808,9 @@ def register_mobile_agent_routes(
             raise HTTPException(422, detail={"error": "standard_location_invalid_request"}) from None
         if not body.is_fresh(int(time.time() * 1000)):
             raise HTTPException(422, detail={"error": "standard_location_stale"})
+        # The injected verifier authenticates the exact bounded wire bytes,
+        # not a reserialized or normalized representation of the evidence.
+        request.state.standard_location_wire = bytes(raw)
 
         def execute_location():
             if not standard_lock.acquire(blocking=False):
