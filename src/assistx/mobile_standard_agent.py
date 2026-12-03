@@ -182,3 +182,80 @@ class StandardLocationRequest(StrictWire):
         if isinstance(self.evidence, (LocationFix, LocationPlace)) and self.evidence.fixState == "available":
             return self.evidence.freshnessSeconds * 1000 + elapsed <= 120_000
         return True
+
+
+class SignedLocationDeviceVerifier:
+    """Optional installer-owned HMAC verifier; not registered in production.
+
+    Lookup must return an independently enrolled, owner-bound per-device key.
+    Nonce storage is process-local and bounded; restart/multi-worker replay
+    protection requires an external durable authority before deployment.
+    """
+    MAX_NONCES = 4096
+    WINDOW_MS = 30_000
+    PATHS = {
+        "GET": "/api/v1/agent/standard/location/capabilities",
+        "POST": "/api/v1/agent/standard/location/responses",
+    }
+
+    def __init__(self, key_lookup, *, clock_ms=None):
+        import threading
+        import time
+        self._lookup = key_lookup
+        self._clock = clock_ms or (lambda: int(time.time() * 1000))
+        self._lock = threading.Lock()
+        self._seen = {}
+
+    def __call__(self, request, owner: str, body: StandardLocationRequest | None) -> bool:
+        import hashlib
+        import hmac
+        import re
+        try:
+            method = "GET" if body is None else "POST"
+            path = self.PATHS[method]
+            if request.method != method or request.url.path != path or request.url.query:
+                return False
+            def one_header(name):
+                values = request.headers.getlist(name)
+                if len(values) != 1:
+                    raise ValueError("missing or repeated header")
+                return values[0]
+            handle = one_header("x-kipnerter-device-handle")
+            nonce = one_header("x-kipnerter-device-nonce")
+            timestamp = one_header("x-kipnerter-device-timestamp-ms")
+            signature = one_header("x-kipnerter-device-signature")
+            if (not re.fullmatch(r"device:v1:[0-9a-f]{32}", handle)
+                    or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+                    or not re.fullmatch(r"[0-9]{1,16}", timestamp)
+                    or not re.fullmatch(r"sha256=[0-9a-f]{64}", signature)):
+                return False
+            ts = int(timestamp)
+            now = self._clock()
+            if not 0 <= now - ts <= self.WINDOW_MS:
+                return False
+            if body is not None and (body.device_handle != handle or body.request_id != nonce
+                                      or body.observed_at_ms > ts or not body.is_fresh(now)):
+                return False
+            wire = b"" if body is None else request.state.standard_location_wire
+            if not isinstance(wire, bytes) or len(wire) > 4096:
+                return False
+            key = self._lookup(owner, handle)
+            if not isinstance(key, bytes) or len(key) < 32:
+                return False
+            message = ("kipnerter-standard-location-v1\n" + method + "\n" + path + "\n"
+                       + owner + "\n" + handle + "\n" + timestamp + "\n" + nonce + "\n").encode() + wire
+            expected = "sha256=" + hmac.new(key, message, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(signature, expected):
+                return False
+            with self._lock:
+                now = self._clock()
+                if not 0 <= now - ts <= self.WINDOW_MS:
+                    return False
+                self._seen = {k: v for k, v in self._seen.items() if v >= now}
+                identity = (owner, handle, nonce)
+                if identity in self._seen or len(self._seen) >= self.MAX_NONCES:
+                    return False
+                self._seen[identity] = ts + self.WINDOW_MS
+            return True
+        except Exception:
+            return False

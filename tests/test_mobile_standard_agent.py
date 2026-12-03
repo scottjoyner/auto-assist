@@ -120,8 +120,12 @@ def _canonical_schema(value):
         return value
     normalized={key:_canonical_schema(item) for key,item in value.items()}
     values=normalized.get("enum")
-    if "const" not in normalized and isinstance(values,list) and len(values)==1:
-        normalized["const"]=normalized.pop("enum")[0]
+    if isinstance(values,list) and len(values)==1:
+        if "const" not in normalized:
+            normalized["const"]=normalized.pop("enum")[0]
+        elif type(normalized["const"]) is type(values[0]) and normalized["const"] == values[0]:
+            # Some generators emit both equivalent assertions.
+            normalized.pop("enum")
     return normalized
 
 
@@ -130,6 +134,9 @@ def test_singleton_literal_normalization_does_not_hide_contract_drift():
     assert _canonical_schema({"type":"string","enum":["a","b"]}) != _canonical_schema({"type":"string","const":"a"})
     assert _canonical_schema({"type":"string","enum":["a"]}) != _canonical_schema({"type":"string","const":"b"})
     assert _canonical_schema({"type":"string","enum":["a"],"maxLength":4}) != _canonical_schema({"type":"string","const":"a","maxLength":5})
+    assert _canonical_schema({"enum":["a"],"const":"a"}) == _canonical_schema({"const":"a"})
+    assert _canonical_schema({"enum":["b"],"const":"a"}) != _canonical_schema({"const":"a"})
+    assert _canonical_schema({"enum":[1],"const":True}) != _canonical_schema({"const":True})
 
 
 def test_published_contract_matches_server_models():
@@ -259,3 +266,42 @@ def test_location_runner_cannot_claim_independent_verification(monkeypatch):
         return result
     c = TestClient(location_app(run, lambda *_: True, lambda: True))
     assert c.post(LOCATION_PATH, headers=HEADER, json=location_payload()).status_code == 502
+
+
+def test_signed_location_device_verifier_binds_exact_body_owner_device_and_nonce(monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    import time
+    from assistx.mobile_standard_agent import SignedLocationDeviceVerifier
+    monkeypatch.setenv("KIPNERTER_STANDARD_LOCATION_CANARY", "1")
+    key = b"fixture-key-not-production-" + b"x"*16
+    owner = "operator@example.test"
+    device = "device:v1:" + "a"*32
+    verifier = SignedLocationDeviceVerifier(lambda login, handle: key if (login, handle) == (owner, device) else None)
+    c = TestClient(location_app(lambda body: reply(body.query), verifier, lambda: True))
+
+    def signed(method, path, nonce, wire, *, timestamp=None):
+        ts = str(int(time.time()*1000) if timestamp is None else timestamp)
+        message = ("kipnerter-standard-location-v1\n" + method + "\n" + path + "\n"
+                   + owner + "\n" + device + "\n" + ts + "\n" + nonce + "\n").encode() + wire
+        return {**HEADER, "Content-Type":"application/json",
+                "X-Kipnerter-Device-Handle":device, "X-Kipnerter-Device-Nonce":nonce,
+                "X-Kipnerter-Device-Timestamp-Ms":ts,
+                "X-Kipnerter-Device-Signature":"sha256="+hmac.new(key,message,hashlib.sha256).hexdigest()}
+
+    cap = signed("GET", LOCATION_CAPS, "c"*32, b"")
+    assert c.get(LOCATION_CAPS, headers=cap).json()["available"] is True
+    assert c.get(LOCATION_CAPS, headers=cap).json()["available"] is False
+    body = location_payload()
+    wire = json.dumps(body).encode()
+    headers = signed("POST", LOCATION_PATH, body["request_id"], wire)
+    tampered = json.dumps({**body, "evidence":{**body["evidence"],"placeCategory":"home"}}).encode()
+    assert c.post(LOCATION_PATH, headers=headers, content=tampered).status_code == 403
+    assert c.post(LOCATION_PATH, headers={**headers,"X-Kipnerter-Device-Handle":"device:v1:"+"b"*32}, content=wire).status_code == 403
+    assert c.post(LOCATION_PATH, headers=headers, content=wire).status_code == 200
+    assert c.post(LOCATION_PATH, headers=headers, content=wire).status_code == 403
+    fresh = location_payload()
+    fresh_wire = json.dumps(fresh).encode()
+    stale = signed("POST", LOCATION_PATH, fresh["request_id"], fresh_wire, timestamp=0)
+    assert c.post(LOCATION_PATH, headers=stale, content=fresh_wire).status_code == 403
