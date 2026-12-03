@@ -5,6 +5,8 @@ key is distinct from the archive MAC and transport keys and is never written
 by this module. A signed readback receipt is evidence, never a deletion grant.
 """
 import base64
+import ctypes
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -84,14 +86,14 @@ def _locked_pending(fd,name):
     try:
         try:
             fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise QueueUnavailable('encrypted replica publication already in progress') from exc
         except OSError as exc:
+            if exc.errno in (errno.EACCES,errno.EAGAIN,errno.EWOULDBLOCK):
+                raise QueueUnavailable('encrypted replica publication already in progress') from exc
             raise QueueUnavailable('encrypted replica publication lock unavailable') from exc
         info=os.fstat(handle)
         if (
             not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
-            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1
+            or info.st_mode&0o022 or info.st_nlink!=1
             or info.st_size>MAX_ENCRYPTED_BYTES
         ):
             raise QueueUnavailable('encrypted replica pending publication custody invalid')
@@ -112,25 +114,38 @@ def _discard_pending_if_idle(fd,name):
     try:
         try:
             fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
         except OSError as exc:
+            if exc.errno in (errno.EACCES,errno.EAGAIN,errno.EWOULDBLOCK):
+                return
             raise QueueUnavailable('encrypted replica publication lock unavailable') from exc
         info=os.fstat(handle)
         if (
             not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
-            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink not in (1,2)
+            or info.st_mode&0o022 or info.st_nlink!=1
             or info.st_size>MAX_ENCRYPTED_BYTES
         ):
             raise QueueUnavailable('encrypted replica pending publication custody invalid')
-        if info.st_nlink==2:
-            final=os.stat(name,dir_fd=fd,follow_symlinks=False)
-            if (info.st_dev,info.st_ino)!=(final.st_dev,final.st_ino):
-                raise QueueUnavailable('encrypted replica pending link mismatch')
         os.unlink(pending,dir_fd=fd)
         os.fsync(fd)
     finally:
         os.close(handle)
+
+
+def _rename_noreplace(fd,source,target):
+    """Atomically publish within one directory without replacing an existing name."""
+    libc=ctypes.CDLL(None,use_errno=True)
+    renameat2=getattr(libc,'renameat2',None)
+    if renameat2 is None:
+        raise QueueUnavailable('atomic no-replace rename is unavailable')
+    renameat2.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+    renameat2.restype=ctypes.c_int
+    result=renameat2(fd,os.fsencode(source),fd,os.fsencode(target),1)
+    if result==0:
+        return
+    error=ctypes.get_errno()
+    if error==errno.EEXIST:
+        raise FileExistsError(error,os.strerror(error),target)
+    raise OSError(error,os.strerror(error),target)
 
 
 def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,encryption_key,after):
@@ -169,20 +184,14 @@ def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,e
         if (opened.st_dev,opened.st_ino)!=(named.st_dev,named.st_ino):
             raise QueueUnavailable('encrypted replica pending object changed')
         try:
-            os.link(pending,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+            _rename_noreplace(fd,pending,name)
             created=True
         except FileExistsError:
             existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
             if existing!=raw:
                 raise QueueUnavailable('concurrent encrypted replica plaintext differs')
-            os.fsync(fd)
             created=False
-        else:
-            final=os.stat(name,dir_fd=fd,follow_symlinks=False)
-            if (opened.st_dev,opened.st_ino)!=(final.st_dev,final.st_ino):
-                raise QueueUnavailable('encrypted replica atomic publication identity mismatch')
-            os.fsync(fd)
-        os.unlink(pending,dir_fd=fd)
+            os.unlink(pending,dir_fd=fd)
         os.fsync(fd)
         return created
     finally:
