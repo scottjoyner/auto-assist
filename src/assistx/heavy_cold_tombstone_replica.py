@@ -506,6 +506,7 @@ def replicate_cold_snapshot(
     replica_dir = replicas_dir / replica_id
     try:
         replica_dir.mkdir(mode=0o755)
+        _fsync_directory(replicas_dir)
     except OSError as exc:
         raise QueueUnavailable("replica attempt namespace already exists or is unavailable") from exc
     objects_dir = replica_dir / "objects"
