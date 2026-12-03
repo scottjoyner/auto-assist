@@ -46,12 +46,27 @@ def _available_bytes(path):
     return stats.f_bavail * stats.f_frsize
 
 
+def _mount_root(path):
+    for candidate in (path, *path.parents):
+        if os.path.ismount(candidate):
+            return candidate
+    return None
+
+
 def _peak_rss_bytes():
     value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(value if sys.platform == "darwin" else value * 1024)
 
 
-def _run(local_root, replica_root, *, rows, lookups, batch_size):
+def _run(
+    local_root,
+    replica_root,
+    *,
+    rows,
+    lookups,
+    batch_size,
+    replica_target_is_nas,
+):
     root_key = secrets.token_bytes(32)
     binding = hashlib.sha256(
         b"cold-replica-benchmark-binding.v1\0" + root_key
@@ -201,7 +216,8 @@ def _run(local_root, replica_root, *, rows, lookups, batch_size):
             "content_root_sha256": source_audit["content_root_sha256"],
             "replica_readback_verified": True,
             "restore_verified": True,
-            "same_host_nas_readback": True,
+            "same_host_replica_readback": True,
+            "replica_target_is_nas": replica_target_is_nas,
             "external_witness_anchored": False,
             "production_retention_authorized": False,
             "production_deletion_performed": False,
@@ -238,6 +254,11 @@ def main():
         not args.replica_dir.is_absolute() or not args.replica_dir.is_dir()
     ):
         parser.error("--replica-dir must be an existing absolute mounted directory")
+    if args.replica_dir is not None:
+        replica_mount = _mount_root(args.replica_dir)
+        scratch_mount = _mount_root(args.tmp_dir)
+        if replica_mount is None or replica_mount == scratch_mount:
+            parser.error("--replica-dir must reside on a mount separate from local scratch")
 
     local_required = max(512 * 1024**2, args.rows * 128)
     if _available_bytes(args.tmp_dir) < local_required:
@@ -262,6 +283,7 @@ def main():
             rows=args.rows,
             lookups=args.lookups,
             batch_size=args.batch_size,
+            replica_target_is_nas=args.replica_dir is not None,
         )
     print(json.dumps(report, sort_keys=True))
 
