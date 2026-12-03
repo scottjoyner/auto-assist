@@ -481,6 +481,8 @@ def test_witness_receipt_binds_cold_manifest_and_detects_local_manifest_rollback
     assert committed.payload["cold_manifest_generation"] == 0
     assert committed.payload["cold_manifest_sha256"] == cold.manifest_digest_sha256
     verify_index_audit_matches_receipt(audit, committed)
+    with pytest.raises(QueueUnavailable, match="cold manifest audit required"):
+        verify_local_checkpoint_is_latest(witness.latest, witness, pinned_key=key)
 
     stale_audit = dict(audit)
     stale_audit["manifest_sha256"] = "99" * 32
