@@ -94,7 +94,7 @@ billion-event architecture. A billion-event design still needs:
 
 ## Production gates
 
-The prototype now has seventeen focused tests covering exact membership,
+The partitioned index has seventeen focused tests covering exact membership,
 false-positive absence, duplicate rejection, partition balance, transaction
 rollback, missing-shard detection, wrong-shard detection, manifest/catalog
 schema tampering, binding mismatch, streaming iteration, transaction-required
@@ -128,11 +128,29 @@ one run, not a repeated benchmark. The earlier ten-million-key figures above
 are from the initial prototype before the additional per-lookup binding and
 catalog checks; they should not be compared as if they were the same build.
 
-The prototype remains separate from the qualified inbox/staging retention
-schemas and production retention. It still has no external monotonic rollback
-anchor; a coordinated restoration or deletion of both a partition and its
-catalog row must be detected by comparing against authenticated archive or
-checkpoint evidence.
+### Non-destructive synthetic shadow migration
+
+A separate helper, `shadow_copy_retired_tombstones`, now exercises the actual
+source table shapes used by `inbox_retired_event(event_key)` and
+`staging_retired_node(node_key)`. It requires an explicit synthetic-only flag
+and owner callback, runs under a caller-owned transaction plus a private
+savepoint, rechecks authority between bounded batches, copies keys into the
+partitioned index, and performs a streaming exact-set comparison. The source
+monolithic table is never deleted or rewritten. A partial destination, binding
+mismatch, source schema drift, trigger, or mid-copy authorization revocation
+fails closed and rolls back the entire shadow copy to the savepoint.
+
+The shadow-migration helper has eight focused cases covering both actual source
+table shapes, exact-copy preservation, idempotence, partial-destination holds,
+synthetic-only and owner-authorization gates, source-trigger rejection,
+binding mismatch, and mid-copy authorization revocation with savepoint rollback.
+It is a qualification path, not yet wired into either retention transaction. It
+does not change the authoritative lookup path or production schemas.
+
+The prototype remains separate from production retention. It still has no
+external monotonic rollback anchor; a coordinated restoration or deletion of
+both a partition and its catalog row must be detected by comparing against
+authenticated archive or checkpoint evidence.
 
 Production deletion and destructive recovery remain disabled. A passing
 microbenchmark, including the 10-million-key run, is not a production
