@@ -117,8 +117,13 @@ def _canonical_schema(value):
         return value
     normalized = {key: _canonical_schema(item) for key, item in value.items()}
     values = normalized.get("enum")
-    if "const" not in normalized and isinstance(values, list) and len(values) == 1:
-        normalized["const"] = normalized.pop("enum")[0]
+    if isinstance(values, list) and len(values) == 1:
+        if "const" not in normalized:
+            normalized["const"] = values[0]
+            normalized.pop("enum")
+        elif normalized["const"] == values[0]:
+            # Pydantic minor versions may emit both equivalent keywords.
+            normalized.pop("enum")
     return normalized
 
 
@@ -127,6 +132,11 @@ def test_singleton_literal_normalization_does_not_hide_contract_drift():
     assert _canonical_schema({"type":"string","enum":["a","b"]}) != _canonical_schema({"type":"string","const":"a"})
     assert _canonical_schema({"type":"string","enum":["a"]}) != _canonical_schema({"type":"string","const":"b"})
     assert _canonical_schema({"type":"string","enum":["a"],"maxLength":4}) != _canonical_schema({"type":"string","const":"a","maxLength":5})
+
+
+def test_singleton_literal_normalization_handles_redundant_const_and_enum():
+    assert _canonical_schema({"type":"string","const":"a","enum":["a"]}) == {"type":"string","const":"a"}
+    assert _canonical_schema({"type":"string","const":"a","enum":["b"]}) != {"type":"string","const":"a"}
 
 
 def test_published_contract_matches_server_models():
