@@ -5,6 +5,7 @@ selects one of 256 independent WITHOUT ROWID B-trees in the same SQLite file.
 A lookup probes exactly one B-tree: no Bloom-filter false positives and no
 cross-database transaction boundary.
 """
+
 import re
 import sqlite3
 
@@ -27,6 +28,9 @@ class PartitionedExactTombstoneIndex:
         self.namespace = namespace
         self._validated_partitions = set()
         self._bound = False
+        self._binding = None
+        self._validated_connection = None
+        self._validated_schema_version = None
 
     @staticmethod
     def _validate_key(key):
@@ -40,6 +44,15 @@ class PartitionedExactTombstoneIndex:
         return f"{self.namespace}_p{partition:02x}"
 
     @staticmethod
+    def _require_no_triggers(connection, table):
+        trigger = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=? LIMIT 1",
+            (table,),
+        ).fetchone()
+        if trigger is not None:
+            raise QueueUnavailable("tombstone schema contains an unexpected trigger")
+
+    @staticmethod
     def _validate_partition_schema(connection, table):
         columns = list(connection.execute(f"PRAGMA table_info({table})"))
         definition = connection.execute(
@@ -51,14 +64,61 @@ class PartitionedExactTombstoneIndex:
             len(columns) != 1
             or columns[0][1] != "key"
             or columns[0][2].upper() != "BLOB"
+            or columns[0][3] != 1
             or columns[0][5] != 1
             or "WITHOUTROWID" not in normalized
             or "CHECK(LENGTH(KEY)=32)" not in normalized
         ):
             raise QueueUnavailable("partitioned tombstone schema mismatch")
+        PartitionedExactTombstoneIndex._require_no_triggers(connection, table)
+
+    @staticmethod
+    def _validate_manifest_schema(connection):
+        info = list(connection.execute(f"PRAGMA table_info({_MANIFEST})"))
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (_MANIFEST,),
+        ).fetchone()
+        normalized = definition[0].upper().replace(" ", "") if definition else ""
+        if (
+            [(row[1], row[2].upper(), row[5]) for row in info]
+            != [
+                ("namespace", "TEXT", 1),
+                ("schema_version", "INTEGER", 0),
+                ("partition_count", "INTEGER", 0),
+                ("key_bytes", "INTEGER", 0),
+                ("binding", "TEXT", 0),
+            ]
+            or "WITHOUTROWID" not in normalized
+            or "CHECK(SCHEMA_VERSION=1)" not in normalized
+            or "CHECK(PARTITION_COUNT=256)" not in normalized
+            or "CHECK(KEY_BYTES=32)" not in normalized
+            or "CHECK(LENGTH(BINDING)=64)" not in normalized
+        ):
+            raise QueueUnavailable("tombstone manifest schema mismatch")
+        PartitionedExactTombstoneIndex._require_no_triggers(connection, _MANIFEST)
+
+    @staticmethod
+    def _validate_catalog_schema(connection):
+        info = list(connection.execute(f"PRAGMA table_info({_CATALOG})"))
+        definition = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (_CATALOG,),
+        ).fetchone()
+        normalized = definition[0].upper().replace(" ", "") if definition else ""
+        if (
+            [(row[1], row[2].upper(), row[5]) for row in info]
+            != [("namespace", "TEXT", 1), ("partition", "INTEGER", 2)]
+            or "WITHOUTROWID" not in normalized
+            or "CHECK(PARTITIONBETWEEN0AND255)" not in normalized
+        ):
+            raise QueueUnavailable("tombstone partition catalog schema mismatch")
+        PartitionedExactTombstoneIndex._require_no_triggers(connection, _CATALOG)
 
     def bind(self, connection, *, binding):
         """Create or validate the binding manifest and physical partition catalog."""
+        if not connection.in_transaction:
+            raise QueueUnavailable("tombstone binding requires an enclosing transaction")
         if not isinstance(binding, str) or not _BINDING.fullmatch(binding):
             raise ValueError("invalid tombstone index binding")
         connection.execute(
@@ -69,51 +129,17 @@ class PartitionedExactTombstoneIndex:
             "key_bytes INTEGER NOT NULL CHECK(key_bytes=32), "
             "binding TEXT NOT NULL CHECK(length(binding)=64)) WITHOUT ROWID"
         )
-        manifest_info = list(connection.execute(f"PRAGMA table_info({_MANIFEST})"))
-        manifest_definition = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-            (_MANIFEST,),
-        ).fetchone()
-        manifest_sql = manifest_definition[0].upper().replace(" ", "") if manifest_definition else ""
-        if (
-            [(row[1], row[2].upper(), row[5]) for row in manifest_info]
-            != [
-                ("namespace", "TEXT", 1),
-                ("schema_version", "INTEGER", 0),
-                ("partition_count", "INTEGER", 0),
-                ("key_bytes", "INTEGER", 0),
-                ("binding", "TEXT", 0),
-            ]
-            or "WITHOUTROWID" not in manifest_sql
-            or "CHECK(SCHEMA_VERSION=1)" not in manifest_sql
-            or "CHECK(PARTITION_COUNT=256)" not in manifest_sql
-            or "CHECK(KEY_BYTES=32)" not in manifest_sql
-            or "CHECK(LENGTH(BINDING)=64)" not in manifest_sql
-        ):
-            raise QueueUnavailable("tombstone manifest schema mismatch")
+        self._validate_manifest_schema(connection)
         connection.execute(
             f"CREATE TABLE IF NOT EXISTS {_CATALOG} ("
             "namespace TEXT NOT NULL, partition INTEGER NOT NULL "
             "CHECK(partition BETWEEN 0 AND 255), "
             "PRIMARY KEY(namespace,partition)) WITHOUT ROWID"
         )
-        catalog_info = list(connection.execute(f"PRAGMA table_info({_CATALOG})"))
-        catalog_definition = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-            (_CATALOG,),
-        ).fetchone()
-        catalog_sql = catalog_definition[0].upper().replace(" ", "") if catalog_definition else ""
-        if (
-            [(row[1], row[2].upper(), row[5]) for row in catalog_info]
-            != [("namespace", "TEXT", 1), ("partition", "INTEGER", 2)]
-            or "WITHOUTROWID" not in catalog_sql
-            or "CHECK(PARTITIONBETWEEN0AND255)" not in catalog_sql
-        ):
-            raise QueueUnavailable("tombstone partition catalog schema mismatch")
+        self._validate_catalog_schema(connection)
         expected = (1, _PARTITIONS, _KEY_BYTES, binding)
         row = connection.execute(
-            f"SELECT schema_version,partition_count,key_bytes,binding "
-            f"FROM {_MANIFEST} WHERE namespace=?",
+            f"SELECT schema_version,partition_count,key_bytes,binding FROM {_MANIFEST} WHERE namespace=?",
             (self.namespace,),
         ).fetchone()
         if row is None:
@@ -123,8 +149,11 @@ class PartitionedExactTombstoneIndex:
             )
         elif tuple(row) != expected:
             raise QueueUnavailable("tombstone index binding or partition mismatch")
-        self._discover_partitions(connection)
+        self._binding = binding
         self._bound = True
+        self._validated_connection = None
+        self._validated_schema_version = None
+        self._ensure_bound_connection(connection)
 
     def _discover_partitions(self, connection):
         prefix = self.namespace + "_p"
@@ -134,7 +163,7 @@ class PartitionedExactTombstoneIndex:
         ).fetchall()
         discovered = set()
         for (table,) in names:
-            suffix = table[len(prefix):]
+            suffix = table[len(prefix) :]
             if len(suffix) != 2 or not re.fullmatch(r"[0-9a-f]{2}", suffix):
                 raise QueueUnavailable("unexpected tombstone partition table")
             partition = int(suffix, 16)
@@ -153,16 +182,31 @@ class PartitionedExactTombstoneIndex:
         return discovered
 
     def _require_bound(self):
-        if not self._bound:
+        if not self._bound or self._binding is None:
             raise QueueUnavailable("tombstone index has not been bound")
+
+    def _ensure_bound_connection(self, connection, *, check_manifest=True):
+        """Revalidate binding and schemas when the connection or schema changes."""
+        self._require_bound()
+        schema_version = connection.execute("PRAGMA schema_version").fetchone()[0]
+        if connection is not self._validated_connection or schema_version != self._validated_schema_version:
+            self._validate_manifest_schema(connection)
+            self._validate_catalog_schema(connection)
+            self._discover_partitions(connection)
+            self._validated_connection = connection
+            self._validated_schema_version = schema_version
+        if check_manifest:
+            row = connection.execute(
+                f"SELECT schema_version,partition_count,key_bytes,binding FROM {_MANIFEST} WHERE namespace=?",
+                (self.namespace,),
+            ).fetchone()
+            if row is None or tuple(row) != (1, _PARTITIONS, _KEY_BYTES, self._binding):
+                raise QueueUnavailable("tombstone index binding or partition mismatch")
 
     def _ensure_partition(self, connection, partition, known_partitions):
         table = self._table(partition)
         if partition not in known_partitions:
-            connection.execute(
-                f"CREATE TABLE {table} ("
-                "key BLOB PRIMARY KEY CHECK(length(key)=32)) WITHOUT ROWID"
-            )
+            connection.execute(f"CREATE TABLE {table} (key BLOB PRIMARY KEY CHECK(length(key)=32)) WITHOUT ROWID")
             connection.execute(
                 f"INSERT INTO {_CATALOG}(namespace,partition) VALUES(?,?)",
                 (self.namespace, partition),
@@ -174,27 +218,37 @@ class PartitionedExactTombstoneIndex:
 
     def contains(self, connection, key):
         """Return exact membership; probe only the key's one partition."""
-        self._require_bound()
+        self._ensure_bound_connection(connection, check_manifest=False)
         partition = self._validate_key(key)
         table = self._table(partition)
+        metadata = connection.execute(
+            f"SELECT "
+            f"(SELECT schema_version FROM {_MANIFEST} WHERE namespace=?), "
+            f"(SELECT partition_count FROM {_MANIFEST} WHERE namespace=?), "
+            f"(SELECT key_bytes FROM {_MANIFEST} WHERE namespace=?), "
+            f"(SELECT binding FROM {_MANIFEST} WHERE namespace=?), "
+            f"EXISTS(SELECT 1 FROM {_CATALOG} WHERE namespace=? AND partition=?), "
+            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+            (self.namespace, self.namespace, self.namespace, self.namespace, self.namespace, partition, table),
+        ).fetchone()
+        if tuple(metadata[:4]) != (1, _PARTITIONS, _KEY_BYTES, self._binding):
+            raise QueueUnavailable("tombstone index binding or partition mismatch")
+        catalogued, exists = metadata[4:]
+        if bool(catalogued) != bool(exists):
+            raise QueueUnavailable("tombstone partition catalog disagreement")
+        if not exists:
+            return False
         if partition not in self._validated_partitions:
-            catalogued, exists = connection.execute(
-                f"SELECT EXISTS(SELECT 1 FROM {_CATALOG} "
-                "WHERE namespace=? AND partition=?), "
-                "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
-                (self.namespace, partition, table),
-            ).fetchone()
-            if bool(catalogued) != bool(exists):
-                raise QueueUnavailable("tombstone partition catalog disagreement")
-            if not exists:
-                return False
             self._validate_partition_schema(connection, table)
             self._validated_partitions.add(partition)
         try:
-            return connection.execute(
-                f"SELECT 1 FROM {table} WHERE key=?",
-                (key,),
-            ).fetchone() is not None
+            return (
+                connection.execute(
+                    f"SELECT 1 FROM {table} WHERE key=?",
+                    (key,),
+                ).fetchone()
+                is not None
+            )
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc).lower():
                 raise
@@ -215,7 +269,7 @@ class PartitionedExactTombstoneIndex:
 
     def insert_many(self, connection, keys, *, batch_size=4096):
         """Insert exact keys in bounded batches grouped by physical partition."""
-        self._require_bound()
+        self._ensure_bound_connection(connection)
         if type(batch_size) is not int or not 1 <= batch_size <= 65536:
             raise ValueError("invalid tombstone insert batch size")
         if not connection.in_transaction:
@@ -252,12 +306,10 @@ class PartitionedExactTombstoneIndex:
         return inserted
 
     def partition_counts(self, connection):
-        self._require_bound()
+        self._ensure_bound_connection(connection)
         partitions = self._discover_partitions(connection)
         return {
-            partition: connection.execute(
-                f"SELECT count(*) FROM {self._table(partition)}"
-            ).fetchone()[0]
+            partition: connection.execute(f"SELECT count(*) FROM {self._table(partition)}").fetchone()[0]
             for partition in sorted(partitions)
         }
 
@@ -266,7 +318,7 @@ class PartitionedExactTombstoneIndex:
 
     def iter_keys(self, connection):
         """Stream keys in deterministic partition order without loading the index."""
-        self._require_bound()
+        self._ensure_bound_connection(connection)
         partitions = self._discover_partitions(connection)
         for partition in sorted(partitions):
             table = self._table(partition)
@@ -276,7 +328,7 @@ class PartitionedExactTombstoneIndex:
 
     def audit(self, connection, *, expected_count=None):
         """Verify catalog, schema, partition placement and exact cardinality."""
-        self._require_bound()
+        self._ensure_bound_connection(connection)
         counts = self.partition_counts(connection)
         total = 0
         for partition, expected in counts.items():
@@ -289,9 +341,7 @@ class PartitionedExactTombstoneIndex:
             if seen != expected:
                 raise QueueUnavailable("tombstone partition cardinality mismatch")
             total += seen
-        if expected_count is not None and (
-            type(expected_count) is not int or expected_count != total
-        ):
+        if expected_count is not None and (type(expected_count) is not int or expected_count != total):
             raise QueueUnavailable("tombstone index total cardinality mismatch")
         return {
             "status": "verified",

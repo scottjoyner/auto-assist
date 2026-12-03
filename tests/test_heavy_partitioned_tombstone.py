@@ -6,7 +6,6 @@ import pytest
 from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
 from assistx.heavy_task_queue import QueueUnavailable
 
-
 BINDING = "a" * 64
 
 
@@ -17,7 +16,9 @@ def key_for(namespace, number):
 def open_index(path, namespace="retired_event", binding=BINDING):
     connection = sqlite3.connect(path, isolation_level=None)
     index = PartitionedExactTombstoneIndex(namespace)
+    connection.execute("BEGIN IMMEDIATE")
     index.bind(connection, binding=binding)
+    connection.commit()
     return connection, index
 
 
@@ -130,17 +131,19 @@ def test_partition_binding_and_schema_are_fail_closed(tmp_path):
     connection.commit()
 
     changed = PartitionedExactTombstoneIndex("retired_event")
+    connection.execute("BEGIN IMMEDIATE")
     with pytest.raises(QueueUnavailable, match="binding"):
         changed.bind(connection, binding="b" * 64)
+    connection.rollback()
 
     table = f"retired_event_p{key[0]:02x}"
     connection.execute(f"DROP TABLE {table}")
-    connection.execute(
-        f"CREATE TABLE {table} (key BLOB PRIMARY KEY) WITHOUT ROWID"
-    )
+    connection.execute(f"CREATE TABLE {table} (key BLOB PRIMARY KEY) WITHOUT ROWID")
     reopened = PartitionedExactTombstoneIndex("retired_event")
+    connection.execute("BEGIN IMMEDIATE")
     with pytest.raises(QueueUnavailable, match="schema mismatch"):
         reopened.bind(connection, binding=BINDING)
+    connection.rollback()
     connection.close()
 
 
@@ -158,7 +161,6 @@ def test_partitioned_index_streams_in_stable_order(tmp_path):
     connection.close()
 
 
-
 def test_partition_manifest_and_catalog_schema_tampering_fails_closed(tmp_path):
     connection, _ = open_index(tmp_path / "bad-manifest.db")
     connection.execute("DROP TABLE heavy_exact_tombstone_manifest")
@@ -167,10 +169,10 @@ def test_partition_manifest_and_catalog_schema_tampering_fails_closed(tmp_path):
         "namespace TEXT, schema_version INTEGER, partition_count INTEGER, "
         "key_bytes INTEGER, binding TEXT PRIMARY KEY) WITHOUT ROWID"
     )
+    connection.execute("BEGIN IMMEDIATE")
     with pytest.raises(QueueUnavailable, match="manifest schema"):
-        PartitionedExactTombstoneIndex("retired_event").bind(
-            connection, binding=BINDING
-        )
+        PartitionedExactTombstoneIndex("retired_event").bind(connection, binding=BINDING)
+    connection.rollback()
     connection.close()
 
     connection, _ = open_index(tmp_path / "bad-catalog.db")
@@ -180,8 +182,119 @@ def test_partition_manifest_and_catalog_schema_tampering_fails_closed(tmp_path):
         "namespace TEXT NOT NULL, partition INTEGER NOT NULL "
         "CHECK(partition BETWEEN 0 AND 255), PRIMARY KEY(partition)) WITHOUT ROWID"
     )
+    connection.execute("BEGIN IMMEDIATE")
     with pytest.raises(QueueUnavailable, match="catalog schema"):
-        PartitionedExactTombstoneIndex("retired_event").bind(
-            connection, binding=BINDING
-        )
+        PartitionedExactTombstoneIndex("retired_event").bind(connection, binding=BINDING)
+    connection.rollback()
+    connection.close()
+
+
+def test_bind_requires_an_enclosing_transaction(tmp_path):
+    connection = sqlite3.connect(tmp_path / "no-transaction.db", isolation_level=None)
+    with pytest.raises(QueueUnavailable, match="enclosing transaction"):
+        PartitionedExactTombstoneIndex("retired_event").bind(connection, binding=BINDING)
+    connection.close()
+
+
+def test_bound_index_cannot_be_reused_with_a_different_database_binding(tmp_path):
+    first, index = open_index(tmp_path / "first.db")
+    key = key_for("cross-database", 7)
+    first.execute("BEGIN")
+    index.insert(first, key)
+    first.commit()
+
+    second, other = open_index(tmp_path / "second.db", binding="b" * 64)
+    with pytest.raises(QueueUnavailable, match="binding"):
+        index.contains(second, key)
+    with pytest.raises(QueueUnavailable, match="binding"):
+        index.audit(second)
+    first.close()
+    second.close()
+
+
+def test_bound_index_revalidates_on_a_second_connection_to_same_database(tmp_path):
+    path = tmp_path / "second-connection.db"
+    first, index = open_index(path)
+    key = key_for("second-connection", 8)
+    first.execute("BEGIN")
+    index.insert(first, key)
+    first.commit()
+
+    second = sqlite3.connect(path, isolation_level=None)
+    assert index.contains(second, key) is True
+    assert index.audit(second, expected_count=1)["rows"] == 1
+    first.close()
+    second.close()
+
+
+def test_cached_partition_schema_drift_is_detected_on_same_connection(tmp_path):
+    connection, index = open_index(tmp_path / "cached-schema.db")
+    key = key_for("cached-schema", 9)
+    connection.execute("BEGIN")
+    index.insert(connection, key)
+    connection.commit()
+    table = f"retired_event_p{key[0]:02x}"
+    connection.execute(f"DROP TABLE {table}")
+    connection.execute(f"CREATE TABLE {table} (key BLOB PRIMARY KEY) WITHOUT ROWID")
+    with pytest.raises(QueueUnavailable, match="schema mismatch"):
+        index.contains(connection, key)
+    connection.close()
+
+
+def test_cached_lookup_detects_catalog_row_removal(tmp_path):
+    connection, index = open_index(tmp_path / "catalog-row.db")
+    key = key_for("catalog-row", 10)
+    connection.execute("BEGIN")
+    index.insert(connection, key)
+    connection.commit()
+    connection.execute(
+        "DELETE FROM heavy_exact_tombstone_partitions WHERE namespace=? AND partition=?",
+        ("retired_event", key[0]),
+    )
+    with pytest.raises(QueueUnavailable, match="catalog disagreement"):
+        index.contains(connection, key)
+    connection.close()
+
+
+def test_partition_triggers_are_rejected_after_schema_change(tmp_path):
+    connection, index = open_index(tmp_path / "trigger.db")
+    key = key_for("trigger", 11)
+    connection.execute("BEGIN")
+    index.insert(connection, key)
+    connection.commit()
+    table = f"retired_event_p{key[0]:02x}"
+    connection.execute(
+        f"CREATE TRIGGER unexpected_tombstone_trigger AFTER INSERT ON {table} "
+        f"BEGIN DELETE FROM {table} WHERE key=NEW.key; END"
+    )
+    with pytest.raises(QueueUnavailable, match="unexpected trigger"):
+        index.contains(connection, key)
+    connection.close()
+
+
+def test_manifest_binding_mutation_is_detected_on_every_operation(tmp_path):
+    connection, index = open_index(tmp_path / "manifest-drift.db")
+    connection.execute(
+        "UPDATE heavy_exact_tombstone_manifest SET binding=? WHERE namespace=?",
+        ("b" * 64, "retired_event"),
+    )
+    with pytest.raises(QueueUnavailable, match="binding"):
+        index.contains(connection, key_for("manifest-drift", 12))
+    connection.close()
+
+
+@pytest.mark.parametrize(
+    "table,trigger",
+    [
+        ("heavy_exact_tombstone_manifest", "manifest_trigger"),
+        ("heavy_exact_tombstone_partitions", "catalog_trigger"),
+    ],
+)
+def test_manifest_and_catalog_triggers_are_rejected(tmp_path, table, trigger):
+    connection, index = open_index(tmp_path / f"{trigger}.db")
+    connection.execute(
+        f"CREATE TRIGGER {trigger} AFTER INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'unexpected side effect'); END"
+    )
+    with pytest.raises(QueueUnavailable, match="unexpected trigger"):
+        index.contains(connection, key_for(trigger, 13))
     connection.close()

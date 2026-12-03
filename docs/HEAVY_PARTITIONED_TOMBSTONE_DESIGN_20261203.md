@@ -94,13 +94,45 @@ billion-event architecture. A billion-event design still needs:
 
 ## Production gates
 
-The prototype has eight focused tests covering exact membership, false
-positives, duplicate rejection, partition balance, transaction rollback,
-missing-shard detection, wrong-shard detection, manifest/catalog schema
-tampering, binding mismatch and streaming iteration. The complete local
-heavy-graph/storage suite passes 279 tests (1 skipped). The prototype remains
-separate from the qualified inbox/staging retention schemas and production
-retention.
+The prototype now has seventeen focused tests covering exact membership,
+false-positive absence, duplicate rejection, partition balance, transaction
+rollback, missing-shard detection, wrong-shard detection, manifest/catalog
+schema tampering, binding mismatch, streaming iteration, transaction-required
+binding, cross-database object reuse, second-connection reuse, cached schema
+drift, catalog-row removal, trigger injection on manifest, catalog and partition tables, and manifest binding
+mutation.
+
+### Binding and schema hardening
+
+The first review found that the index object could be rebound implicitly to a
+second SQLite connection without checking that connection's manifest. It also
+cached validated partition schemas without invalidating that cache after DDL.
+The prototype now:
+
+- Requires `bind()` to run inside the caller's transaction.
+- Binds the object to one exact database binding and rechecks that manifest on
+  every operation.
+- Revalidates manifest, catalog, and all partition schemas when the connection
+  changes or SQLite's schema version changes.
+- Checks catalog/table agreement on every exact lookup, including after the
+  partition was previously cached.
+- Rejects triggers on manifest, catalog, and partition tables so hidden SQL
+  side effects cannot silently rewrite the index during inserts.
+- Detects a catalog row removed while its physical partition still exists.
+
+The hardened one-million-key synthetic run is recorded in
+`reports/partitioned-exact-tombstone-1m-hardened-20261203.json`: 292,363 inserts/s,
+68,407 exact hit lookups/s, 72,560 exact miss lookups/s, 0.247 s full index
+audit, 0.107 s SQLite integrity check, and 42,221,568 database bytes. This is
+one run, not a repeated benchmark. The earlier ten-million-key figures above
+are from the initial prototype before the additional per-lookup binding and
+catalog checks; they should not be compared as if they were the same build.
+
+The prototype remains separate from the qualified inbox/staging retention
+schemas and production retention. It still has no external monotonic rollback
+anchor; a coordinated restoration or deletion of both a partition and its
+catalog row must be detected by comparing against authenticated archive or
+checkpoint evidence.
 
 Production deletion and destructive recovery remain disabled. A passing
 microbenchmark, including the 10-million-key run, is not a production

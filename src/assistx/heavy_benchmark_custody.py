@@ -4,6 +4,7 @@ The manifest is local-only and never belongs on the NAS. A passphrase-derived
 AES-256-GCM key protects all synthetic benchmark secrets. This is research
 custody, not production KMS, independent operator custody, or authorization.
 """
+
 import base64
 import fcntl
 import hashlib
@@ -40,14 +41,19 @@ def is_local_persistent_path(path):
     try:
         result = subprocess.run(
             ["findmnt", "-rn", "-o", "FSTYPE,SOURCE", "-T", str(path)],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
     fields = result.stdout.strip().split()
     return (
-        result.returncode == 0 and len(fields) == 2
-        and fields[0] in _LOCAL_FILESYSTEMS and fields[1].startswith("/dev/")
+        result.returncode == 0
+        and len(fields) == 2
+        and fields[0] in _LOCAL_FILESYSTEMS
+        and fields[1].startswith("/dev/")
     )
 
 
@@ -65,18 +71,11 @@ def _open_private_directory(path):
             if component in ("", ".", ".."):
                 raise QueueUnavailable("benchmark custody path is not canonical")
             final = index == len(components) - 1
-            flags = (
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-                if final else traversal_flags
-            )
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC if final else traversal_flags
             child = os.open(component, flags, dir_fd=fd)
             info = os.fstat(child)
-            safe_ancestor = (
-                not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)
-            )
-            safe_final = (
-                info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700
-            )
+            safe_ancestor = not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)
+            safe_final = info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700
             if not stat.S_ISDIR(info.st_mode) or not (safe_final if final else safe_ancestor):
                 os.close(child)
                 raise QueueUnavailable("benchmark custody directory ancestry is unsafe")
@@ -99,7 +98,9 @@ def _acquire_run_lock(directory_fd):
     try:
         try:
             fd = os.open(
-                name, flags | os.O_CREAT | os.O_EXCL, 0o600,
+                name,
+                flags | os.O_CREAT | os.O_EXCL,
+                0o600,
                 dir_fd=directory_fd,
             )
             created = True
@@ -110,8 +111,10 @@ def _acquire_run_lock(directory_fd):
     try:
         info = os.fstat(fd)
         if (
-            not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
         ):
             raise QueueUnavailable("benchmark custody lock permissions invalid")
         if created:
@@ -141,7 +144,8 @@ def _manifest_location(path, root):
 def _read_manifest(directory_fd):
     try:
         fd = os.open(
-            _MANIFEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            _MANIFEST,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
             dir_fd=directory_fd,
         )
     except OSError as exc:
@@ -149,8 +153,10 @@ def _read_manifest(directory_fd):
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
         if (
-            not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
-            or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.geteuid()
+            or stat.S_IMODE(before.st_mode) != 0o600
+            or before.st_nlink != 1
             or not 1 <= before.st_size <= _MAX_MANIFEST_BYTES
         ):
             raise QueueUnavailable("benchmark key manifest custody invalid")
@@ -193,8 +199,11 @@ def _atomic_write(directory_fd, raw, *, create):
         if create:
             try:
                 os.link(
-                    temporary, _MANIFEST, src_dir_fd=directory_fd,
-                    dst_dir_fd=directory_fd, follow_symlinks=False,
+                    temporary,
+                    _MANIFEST,
+                    src_dir_fd=directory_fd,
+                    dst_dir_fd=directory_fd,
+                    follow_symlinks=False,
                 )
             except FileExistsError as exc:
                 raise QueueUnavailable("benchmark key manifest already exists") from exc
@@ -205,13 +214,17 @@ def _atomic_write(directory_fd, raw, *, create):
             except OSError as exc:
                 raise QueueUnavailable("benchmark key manifest disappeared") from exc
             if (
-                not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid()
-                or stat.S_IMODE(current.st_mode) != 0o600 or current.st_nlink != 1
+                not stat.S_ISREG(current.st_mode)
+                or current.st_uid != os.geteuid()
+                or stat.S_IMODE(current.st_mode) != 0o600
+                or current.st_nlink != 1
             ):
                 raise QueueUnavailable("existing benchmark manifest custody invalid")
             os.rename(
-                temporary, _MANIFEST,
-                src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
+                temporary,
+                _MANIFEST,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
             )
         os.fsync(directory_fd)
     finally:
@@ -225,7 +238,15 @@ class BenchmarkKeyCustody:
     """Authenticated synthetic keys plus a local benchmark identity envelope."""
 
     def __init__(
-        self, path, root, replica, payload, salt, wrapping_key, directory_fd, lock_fd,
+        self,
+        path,
+        root,
+        replica,
+        payload,
+        salt,
+        wrapping_key,
+        directory_fd,
+        lock_fd,
     ):
         self.path = Path(path)
         self.root = Path(root)
@@ -241,15 +262,23 @@ class BenchmarkKeyCustody:
         if not isinstance(passphrase, str) or not 16 <= len(passphrase) <= 4096:
             raise ValueError("benchmark custody passphrase must be 16 to 4096 characters")
         return hashlib.pbkdf2_hmac(
-            "sha256", passphrase.encode("utf-8"), salt, _ITERATIONS, dklen=32,
+            "sha256",
+            passphrase.encode("utf-8"),
+            salt,
+            _ITERATIONS,
+            dklen=32,
         )
 
     @staticmethod
     def _aad(run_id, root, replica):
-        return _canonical({
-            "schema": _SCHEMA, "run_id": run_id,
-            "root": str(root), "replica": str(replica),
-        }).encode()
+        return _canonical(
+            {
+                "schema": _SCHEMA,
+                "run_id": run_id,
+                "root": str(root),
+                "replica": str(replica),
+            }
+        ).encode()
 
     @staticmethod
     def _paths(root, replica):
@@ -266,15 +295,24 @@ class BenchmarkKeyCustody:
     @staticmethod
     def _policy(cycles, tasks_per_cycle):
         if (
-            type(cycles) is not int or not 2 <= cycles <= 1200
-            or type(tasks_per_cycle) is not int or not 34 <= tasks_per_cycle <= 300
+            type(cycles) is not int
+            or not 2 <= cycles <= 1200
+            or type(tasks_per_cycle) is not int
+            or not 34 <= tasks_per_cycle <= 300
             or cycles * tasks_per_cycle > 360_000
         ):
             raise ValueError("bounded synthetic benchmark policy required")
 
     @classmethod
     def create(
-        cls, path, *, root, replica, cycles, tasks_per_cycle, passphrase,
+        cls,
+        path,
+        *,
+        root,
+        replica,
+        cycles,
+        tasks_per_cycle,
+        passphrase,
         local_storage_check=is_local_persistent_path,
     ):
         root, replica = cls._paths(root, replica)
@@ -294,24 +332,41 @@ class BenchmarkKeyCustody:
                 raise QueueUnavailable("benchmark key manifest already exists")
             now = time.time()
             payload = {
-                "schema": _SCHEMA, "run_id": secrets.token_hex(16),
-                "root": str(root), "replica": str(replica),
-                "cycles": cycles, "tasks_per_cycle": tasks_per_cycle,
+                "schema": _SCHEMA,
+                "run_id": secrets.token_hex(16),
+                "root": str(root),
+                "replica": str(replica),
+                "cycles": cycles,
+                "tasks_per_cycle": tasks_per_cycle,
                 "seed": secrets.token_hex(16),
                 "replica_id": "synthetic-" + secrets.token_hex(12),
                 "keys": {name: secrets.token_hex(32) for name in sorted(_KEY_NAMES)},
-                "phase": "running", "created_at": now, "final": None,
+                "phase": "running",
+                "created_at": now,
+                "final": None,
                 "progress": {
-                    "cycle_reports": [], "elapsed_seconds": 0.0,
-                    "active_started_at": now, "resume_count": 0,
-                    "cursor": 0, "archive_cursor": 0, "retention_cursor": 0,
-                    "copy_total": 0.0, "retention_total": 0.0,
+                    "cycle_reports": [],
+                    "elapsed_seconds": 0.0,
+                    "active_started_at": now,
+                    "resume_count": 0,
+                    "cursor": 0,
+                    "archive_cursor": 0,
+                    "retention_cursor": 0,
+                    "copy_total": 0.0,
+                    "retention_total": 0.0,
                 },
             }
             salt = secrets.token_bytes(16)
             wrapping_key = cls._derive(passphrase, salt)
             instance = cls(
-                path, root, replica, payload, salt, wrapping_key, directory_fd, lock_fd,
+                path,
+                root,
+                replica,
+                payload,
+                salt,
+                wrapping_key,
+                directory_fd,
+                lock_fd,
             )
             instance._validate_payload(cycles=cycles, tasks_per_cycle=tasks_per_cycle)
             instance.save(create=True)
@@ -324,7 +379,14 @@ class BenchmarkKeyCustody:
 
     @classmethod
     def load(
-        cls, path, *, root, replica, cycles, tasks_per_cycle, passphrase,
+        cls,
+        path,
+        *,
+        root,
+        replica,
+        cycles,
+        tasks_per_cycle,
+        passphrase,
         local_storage_check=is_local_persistent_path,
     ):
         root, replica = cls._paths(root, replica)
@@ -356,15 +418,24 @@ class BenchmarkKeyCustody:
                 raise ValueError("manifest bounds")
             wrapping_key = cls._derive(passphrase, salt)
             plaintext = AESGCM(wrapping_key).decrypt(
-                nonce, ciphertext,
+                nonce,
+                ciphertext,
                 cls._aad(envelope["run_id"], root, replica),
             )
             payload = json.loads(plaintext)
             instance = cls(
-                path, root, replica, payload, salt, wrapping_key, directory_fd, lock_fd,
+                path,
+                root,
+                replica,
+                payload,
+                salt,
+                wrapping_key,
+                directory_fd,
+                lock_fd,
             )
             instance._validate_payload(
-                cycles=cycles, tasks_per_cycle=tasks_per_cycle,
+                cycles=cycles,
+                tasks_per_cycle=tasks_per_cycle,
                 run_id=envelope["run_id"],
             )
             return instance
@@ -380,33 +451,50 @@ class BenchmarkKeyCustody:
     def _validate_payload(self, *, cycles, tasks_per_cycle, run_id=None):
         p = self.payload
         required = {
-            "schema", "run_id", "root", "replica", "cycles", "tasks_per_cycle",
-            "seed", "replica_id", "keys", "phase", "created_at", "progress", "final",
+            "schema",
+            "run_id",
+            "root",
+            "replica",
+            "cycles",
+            "tasks_per_cycle",
+            "seed",
+            "replica_id",
+            "keys",
+            "phase",
+            "created_at",
+            "progress",
+            "final",
         }
         if not isinstance(p, dict) or set(p) != required:
             raise QueueUnavailable("benchmark key payload schema mismatch")
         if (
-            p["schema"] != _SCHEMA or (run_id is not None and p["run_id"] != run_id)
-            or p["root"] != str(self.root) or p["replica"] != str(self.replica)
-            or p["cycles"] != cycles or p["tasks_per_cycle"] != tasks_per_cycle
+            p["schema"] != _SCHEMA
+            or (run_id is not None and p["run_id"] != run_id)
+            or p["root"] != str(self.root)
+            or p["replica"] != str(self.replica)
+            or p["cycles"] != cycles
+            or p["tasks_per_cycle"] != tasks_per_cycle
             or p["phase"] not in {"running", "paused", "finalizing", "complete"}
             or (p["phase"] in {"finalizing", "complete"} and not isinstance(p["final"], dict))
             or (p["phase"] in {"running", "paused"} and p["final"] is not None)
             or type(p["created_at"]) not in (int, float)
-            or not math.isfinite(p["created_at"]) or p["created_at"] < 0
+            or not math.isfinite(p["created_at"])
+            or p["created_at"] < 0
         ):
             raise QueueUnavailable("benchmark key custody scope mismatch")
         if (
-            not isinstance(p["run_id"], str) or len(p["run_id"]) != 32
+            not isinstance(p["run_id"], str)
+            or len(p["run_id"]) != 32
             or any(c not in "0123456789abcdef" for c in p["run_id"])
-            or not isinstance(p["seed"], str) or len(p["seed"]) != 32
+            or not isinstance(p["seed"], str)
+            or len(p["seed"]) != 32
             or any(c not in "0123456789abcdef" for c in p["seed"])
             or not isinstance(p["replica_id"], str)
             or not p["replica_id"].startswith("synthetic-")
-            or not isinstance(p["keys"], dict) or set(p["keys"]) != _KEY_NAMES
+            or not isinstance(p["keys"], dict)
+            or set(p["keys"]) != _KEY_NAMES
             or any(
-                not isinstance(v, str) or len(v) != 64
-                or any(c not in "0123456789abcdef" for c in v)
+                not isinstance(v, str) or len(v) != 64 or any(c not in "0123456789abcdef" for c in v)
                 for v in p["keys"].values()
             )
             or len(set(p["keys"].values())) != len(_KEY_NAMES)
@@ -414,8 +502,15 @@ class BenchmarkKeyCustody:
             raise QueueUnavailable("benchmark key material invalid")
         progress = p["progress"]
         fields = {
-            "cycle_reports", "elapsed_seconds", "active_started_at", "resume_count",
-            "cursor", "archive_cursor", "retention_cursor", "copy_total", "retention_total",
+            "cycle_reports",
+            "elapsed_seconds",
+            "active_started_at",
+            "resume_count",
+            "cursor",
+            "archive_cursor",
+            "retention_cursor",
+            "copy_total",
+            "retention_total",
         }
         if not isinstance(progress, dict) or set(progress) != fields:
             raise QueueUnavailable("benchmark resume checkpoint schema mismatch")
@@ -423,19 +518,23 @@ class BenchmarkKeyCustody:
         if (
             not isinstance(progress["cycle_reports"], list)
             or len(progress["cycle_reports"]) > cycles
-            or type(progress["resume_count"]) is not int or progress["resume_count"] < 0
-            or any(type(progress[k]) is not int or progress[k] < 0 for k in
-                   ("cursor", "archive_cursor", "retention_cursor"))
+            or type(progress["resume_count"]) is not int
+            or progress["resume_count"] < 0
             or any(
-                type(progress[k]) not in (int, float)
-                or not math.isfinite(progress[k]) or progress[k] < 0
+                type(progress[k]) is not int or progress[k] < 0
+                for k in ("cursor", "archive_cursor", "retention_cursor")
+            )
+            or any(
+                type(progress[k]) not in (int, float) or not math.isfinite(progress[k]) or progress[k] < 0
                 for k in numbers
             )
             or (
                 progress["active_started_at"] is not None
-                and (type(progress["active_started_at"]) not in (int, float)
-                     or not math.isfinite(progress["active_started_at"])
-                     or progress["active_started_at"] < 0)
+                and (
+                    type(progress["active_started_at"]) not in (int, float)
+                    or not math.isfinite(progress["active_started_at"])
+                    or progress["active_started_at"] < 0
+                )
             )
         ):
             raise QueueUnavailable("benchmark resume checkpoint invalid")
@@ -457,19 +556,23 @@ class BenchmarkKeyCustody:
         if self._directory_fd is None or self._lock_fd is None:
             raise QueueUnavailable("benchmark custody lease is closed")
         self._validate_payload(
-            cycles=self.payload["cycles"], tasks_per_cycle=self.payload["tasks_per_cycle"],
+            cycles=self.payload["cycles"],
+            tasks_per_cycle=self.payload["tasks_per_cycle"],
             run_id=self.payload["run_id"],
         )
         nonce = secrets.token_bytes(12)
         plaintext = _canonical(self.payload).encode()
         ciphertext = AESGCM(self._wrapping_key).encrypt(
-            nonce, plaintext,
+            nonce,
+            plaintext,
             self._aad(self.payload["run_id"], self.root, self.replica),
         )
         envelope = {
-            "schema": _SCHEMA, "run_id": self.payload["run_id"],
+            "schema": _SCHEMA,
+            "run_id": self.payload["run_id"],
             "kdf": {
-                "name": "pbkdf2-hmac-sha256", "iterations": _ITERATIONS,
+                "name": "pbkdf2-hmac-sha256",
+                "iterations": _ITERATIONS,
                 "salt": base64.b64encode(self._salt).decode("ascii"),
             },
             "aead": "AES-256-GCM",

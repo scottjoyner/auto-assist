@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic local-disk microbenchmark for partitioned exact tombstone indexes."""
+
 import argparse
 import hashlib
 import hmac
@@ -26,7 +27,10 @@ def _run(database, *, rows, lookups, batch_size):
     root_key = secrets.token_bytes(32)
     binding = hashlib.sha256(b"partitioned-tombstone-binding.v1\0" + root_key).hexdigest()
     connection = sqlite3.connect(
-        database, timeout=30, isolation_level=None, cached_statements=512,
+        database,
+        timeout=30,
+        isolation_level=None,
+        cached_statements=512,
     )
     try:
         connection.execute("PRAGMA journal_mode=WAL")
@@ -42,10 +46,7 @@ def _run(database, *, rows, lookups, batch_size):
         connection.execute("BEGIN IMMEDIATE")
         inserted = index.insert_many(
             connection,
-            (
-                _key(root_key, b"synthetic-event.v1\0", number)
-                for number in range(rows)
-            ),
+            (_key(root_key, b"synthetic-event.v1\0", number) for number in range(rows)),
             batch_size=batch_size,
         )
         connection.commit()
