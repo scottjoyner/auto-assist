@@ -94,9 +94,9 @@ def test_incremental_snapshot_merges_cold_history_and_hot_delta(tmp_path):
 def test_snapshot_never_deletes_source_index_rows(tmp_path):
     keys = [key(0x40, number) for number in range(100)]
     connection, index = make_index(tmp_path / "source.db", keys)
-    before = connection.execute("SELECT count(*) FROM tombstones").fetchone()[0]
+    before = index.audit(connection)["rows"]
     snapshot(tmp_path / "cold", connection, index)
-    after = connection.execute("SELECT count(*) FROM tombstones").fetchone()[0]
+    after = index.audit(connection)["rows"]
     assert before == after == len(keys)
     connection.close()
 
