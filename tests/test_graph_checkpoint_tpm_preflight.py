@@ -171,7 +171,8 @@ def test_preflight_accepts_symlink_when_link_and_target_are_trusted(tmp_path):
     real.chmod(0o700)
     alias = tmp_path / "tpm2_getcap"
     alias.symlink_to(real)
-    assert preflight.trusted_tool_path(str(alias)) == real
+    assert preflight.trusted_tool_path(str(alias)) == alias
+    assert preflight.trusted_tool_path(str(alias)).is_symlink()
 
 
 def test_preflight_rejects_caller_owned_symlink_when_running_as_root(

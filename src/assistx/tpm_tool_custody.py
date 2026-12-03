@@ -90,4 +90,8 @@ def resolve_tpm_tool(value: str | Path, *, label: str = "TPM tool") -> str:
     _check_parent_chain(
         target.parent, euid=euid, trusted_owners=trusted_owners, label=label
     )
-    return str(target)
+    # Preserve the caller-selected executable name. TPM utilities such as
+    # tpm2_nvread are symlinks to the shared `tpm2` binary; argv[0] selects
+    # the command. Returning the resolved target silently changes the CLI
+    # invocation into bare `tpm2` and causes every NV operation to fail.
+    return str(path)

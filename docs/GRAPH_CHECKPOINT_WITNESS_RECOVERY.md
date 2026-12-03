@@ -129,36 +129,67 @@ service is not deployed by this change.
 
 ## Current hardware evidence and remaining qualification
 
-The execution host exposes a TPM 2.0 kernel device and a readable SHA-256 PCR
-bank. At the last recorded audit, `tpm2-tools` was unavailable because the
-package-manager lock was held, so the physical TPM GetCapability inventory,
-NV Extend support, and free-index range were not verified. No NV index was
-modified.
+### X1-370 execution host
 
-A separate fleet node is the selected physical witness-host candidate. Its
-kernel exposes a TPM 2.0 resource-manager device, but the interactive account
-could not open it; a dedicated `graph-witness` service account and trusted
-TPM tools were not yet installed. No TPM command was sent and no NV index was
-provisioned. Do not infer physical readiness from the software-emulator tests.
+The host exposes `/sys/class/tpm/tpm0` as a TPM 2.0 device using the `tpm_crb`
+ACPI driver, and `/dev/tpm0` plus `/dev/tpmrm0` are present. A normal host SSH
+session reports `/dev/tpmrm0` as `tss:tss` mode `0660`; the `graph-witness`
+account is a member of `tss`. This is a correct static device-permission
+mapping, not proof that the witness service can execute a TPM command.
 
-Software qualification includes signed mTLS witness requests, CAS concurrency,
-rollback/truncation detection, broker refusal authentication, TPM NV counter
-and NV Extend adapters, and SIGKILL recovery at durable journal boundaries
-using an isolated software TPM. Those tests do not simulate physical power
-loss or prove the fleet TPM's NV behavior.
+The Fleet Commander process itself runs under the enforced
+`unprivileged_userns` security profile with `NoNewPrivs=1` and no effective
+capabilities. Within that process context the TPM nodes appear as
+`nobody:nogroup`, and opening either device returns `EACCES`. The normal interactive `scott` login
+is not a member of `tss`, so its direct read-only `tpm2_getcap` attempt also
+stopped at device open. `tpm2-tools` is not installed on X1-370; version
+5.7-1build1 was downloaded and extracted under `/tmp` for isolated testing
+only. No system package was installed.
+
+### Deathstar witness-host candidate
+
+Deathstar exposes `/dev/tpm0` and `/dev/tpmrm0`; the latter is `tss:tss`
+mode `0660`. The dedicated `graph-witness` account exists and is a member of
+`tss`, and `tpm2-tools` is installed. This is a better prepared device-access
+posture than the interactive account on X1-370. However, the interactive
+`scott` SSH account is not a member of `tss`, noninteractive sudo cannot switch
+to `graph-witness`, and `assistx-graph-checkpoint-witness.service` is not
+installed. The actual service-account device open and physical GetCapability
+queries therefore remain unverified. No TPM NV index was modified or
+provisioned on either machine.
+
+### Software TPM integration correction
+
+The first attempt to unskip the software TPM integration tests exposed a real
+TPM utility custody bug: `resolve_tpm_tool` validated a `tpm2-tools` command
+symlink and returned its resolved `tpm2` target. The shared binary dispatches
+commands by the original executable basename, so this silently converted
+`tpm2_nvread` into a bare `tpm2` invocation. The resolver now validates
+both the alias and its target but preserves the selected symlink path for
+execution. Regression tests cover alias dispatch and regular executables.
+
+The TPM utility and `swtpm` packages were downloaded and extracted under
+private `/tmp` directories, not installed system-wide. With those tools on a
+private test-only `PATH`, the NV Extend journal/replay and NV counter tests
+both passed against an isolated software TPM. The complete focused graph,
+checkpoint, broker, supervisor, TPM preflight, systemd and tool-custody suite
+now reports **275 passed, 0 skipped**. These are simulator/software results;
+they do not prove physical TPM capabilities or simulate physical power loss.
 
 Outstanding gates:
 
-1. Complete read-only physical TPM GetCapability preflight on the execution
-   host and dedicated witness host.
-2. Establish separate witness-host administration and service-account access.
+1. Run the read-only physical GetCapability preflight as `graph-witness` on
+   Deathstar and on X1-370. The preflight must verify the actual TPM family,
+   SHA-256 support, NV Define/Read/ReadPublic/Extend commands, digest-sized NV
+   limits, and whether the reserved application index range is clear.
+2. Install and qualify the witness service on the separately administered
+   Deathstar host, preserving its `graph-witness` plus `tss` access boundary.
 3. Review TPM owner-authorization custody and approve a free NV index before
-   provisioning.
-4. Deploy the mTLS witness service on the separate host and register the
-   exact checkpoint identity out of band.
-5. Verify the broker refusal signing key custody and witness public-key pin.
-6. Run actual power-loss and NAS interruption qualification.
-7. Verify model artifact provenance against the live runtime projection.
+   provisioning; do not clear or reset a TPM to resolve unknown authorization.
+4. Register the exact checkpoint identity and verify the broker refusal key
+   custody and witness public-key pin out of band.
+5. Run actual power-loss and NAS interruption qualification.
+6. Verify model artifact provenance against the live runtime projection.
 
 Until those gates pass, the code remains review-only. No production inference,
 Neo4j, retention, or service deployment is authorized by this implementation.
