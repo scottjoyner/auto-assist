@@ -80,9 +80,16 @@ verify_cold_replica() re-reads every object and verifies:
 
 A successful content verification is not authentication or freshness. A
 locally restored older but internally valid replica could still pass. Supplying
-expected_manifest_sha256 and expected_receipt_sha256 bind verification to
+expected_manifest_sha256 and expected_receipt_sha256 binds verification to
 both digests obtained from a separately trusted live witness. The receipt
 itself is unsigned and cannot authorize retention.
+
+The manifest predecessor chain proves digest linkage, not append-only key-set
+inclusion or source completeness. The external witness must run the exact-set
+continuity verifier from PR #676 against independently obtained predecessor
+and candidate partition streams, and separately validate archive/source-owner
+completeness before signing the replica receipt digest. This replica module
+does not replace either proof.
 
 ## Restore
 
