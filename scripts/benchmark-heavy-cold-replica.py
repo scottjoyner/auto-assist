@@ -218,13 +218,14 @@ def _run(
             "restore_verified": True,
             "same_host_replica_readback": True,
             "replica_target_is_nas": replica_target_is_nas,
+            "replica_retained": replica_target_is_nas,
             "external_witness_anchored": False,
             "production_retention_authorized": False,
             "production_deletion_performed": False,
             "sqlite_integrity": integrity,
             "wal_checkpoint": list(checkpoint),
             "peak_rss_bytes": _peak_rss_bytes(),
-            "replica_path": str(replica_attempt),
+            "replica_path": str(replica_attempt) if replica_target_is_nas else None,
         }
     finally:
         connection.close()
