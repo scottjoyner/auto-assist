@@ -1,10 +1,17 @@
+import hashlib
+import json
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-import hashlib,json
+from pathlib import Path
+
 import pytest
-from assistx.lfm3_exact_tools import ExactTools,FilterGrant,ExactToolHold
-from assistx.lfm3_exact_receipts import ReceiptStore,key
+
 from assistx.heavy_agent_exact_filter import ExactFilter
+from assistx.lfm3_exact_receipts import ReceiptStore, key
+from assistx.lfm3_exact_tools import ExactToolHold, ExactTools, FilterGrant
 
 RAW=b'[{"id":0,"batch":"T","units":42}]'
 G=FilterGrant("p","r","source",ExactFilter(hashlib.sha256(RAW).hexdigest(),1,"T"),1000,2000)
@@ -51,7 +58,9 @@ def test_history_rechecks_auth_and_never_falls_back(root):
     registry(root).filter("p",G)
     flags=iter((True,False))
     with pytest.raises(ExactToolHold):registry(root,auth=lambda *_:next(flags)).historical_filter("p",G)
-    with pytest.raises(ExactToolHold):registry(root,loader=lambda _:pytest.fail("read")).historical_filter("p",replace(G,request_id="missing"))
+    with pytest.raises(ExactToolHold):
+        registry(root,loader=lambda _:pytest.fail("read")).historical_filter(
+            "p",replace(G,request_id="missing"))
 
 def test_failed_source_does_not_publish(root):
     with pytest.raises(ExactToolHold):registry(root,loader=lambda _:b"[]").filter("p",G)
@@ -67,3 +76,27 @@ def test_symlink_receipt_is_rejected(root):
     path=root/key(G);path.rename(root/"actual")
     path.symlink_to(root/"actual")
     with pytest.raises(ExactToolHold):registry(root).historical_filter("p",G)
+
+
+def test_cross_process_idempotent_publication(root):
+    source = str(Path(__file__).resolve())
+    code = (
+        "import runpy,sys; from pathlib import Path; "
+        "ns=runpy.run_path(sys.argv[2]); "
+        "ns['registry'](Path(sys.argv[1])).filter('p',ns['G'])"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+
+    def publish(_):
+        return subprocess.run(
+            [sys.executable, "-c", code, str(root), source],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(publish, range(8)))
+    assert all(result.returncode == 0 for result in results), [
+        result.stderr for result in results if result.returncode
+    ]
+    assert len(list(root.iterdir())) == 1

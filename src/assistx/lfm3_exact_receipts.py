@@ -4,16 +4,16 @@ The owner provisions a private local directory. The store does not authorize
 requests, authenticate database provenance, or protect against rollback by
 the same OS principal. Historical retrieval is deliberately not a fresh read.
 """
-from contextlib import contextmanager
-import hashlib
+import fcntl
 import json
 import os
-from pathlib import Path
 import stat
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
 from uuid import uuid4
 
-from .lfm3_exact_tools import FilterGrant, ExactToolHold, _digest
-from dataclasses import asdict
+from .lfm3_exact_tools import ExactToolHold, FilterGrant, _digest
 
 MAX_RECEIPT=300*1024
 
@@ -79,6 +79,29 @@ class ReceiptStore:
             yield fd
         finally:os.close(fd)
 
+    @contextmanager
+    def _locked_directory(self):
+        """Serialize publication and reads across threads and processes.
+
+        The temporary hard-link used for create-only publication changes the
+        inode ctime when its staging link is removed. Without a directory
+        lock, a concurrent reader can mistake that legitimate link-count
+        transition for in-place receipt mutation.
+        """
+        with self._directory() as fd:
+            locked=False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked=True
+                current=os.stat(self.root,follow_symlinks=False)
+                if (not stat.S_ISDIR(current.st_mode)
+                        or (current.st_dev,current.st_ino)!=self.identity):
+                    raise ExactToolHold("receipt directory path changed")
+                yield fd
+            finally:
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
     def _read(self,fd,grant):
         f=os.open(key(grant),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
         with os.fdopen(f,"rb") as h:
@@ -87,7 +110,9 @@ class ReceiptStore:
                 raise ExactToolHold("invalid receipt object custody")
             raw=h.read(MAX_RECEIPT+1)
             end=os.fstat(h.fileno())
-            if len(raw)!=s.st_size or (s.st_size,s.st_mtime_ns,s.st_ctime_ns)!=(end.st_size,end.st_mtime_ns,end.st_ctime_ns):
+            before=(s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+            after=(end.st_size,end.st_mtime_ns,end.st_ctime_ns)
+            if len(raw)!=s.st_size or before!=after:
                 raise ExactToolHold("receipt object changed")
         record=json.loads(raw)
         if encode(record)!=raw:raise ExactToolHold("noncanonical receipt")
@@ -95,7 +120,7 @@ class ReceiptStore:
 
     def get(self,grant):
         try:
-            with self._directory() as fd:
+            with self._locked_directory() as fd:
                 try:return self._read(fd,grant)
                 except FileNotFoundError:return None
         except ExactToolHold:raise
@@ -107,7 +132,7 @@ class ReceiptStore:
         raw=encode(record)
         if len(raw)>MAX_RECEIPT:raise ExactToolHold("receipt exceeds bound")
         try:
-            with self._directory() as fd:
+            with self._locked_directory() as fd:
                 tmp=".receipt-"+uuid4().hex
                 f=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
                 try:

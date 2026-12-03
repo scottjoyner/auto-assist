@@ -10,6 +10,20 @@
   },
   "execution_method": "root SSH launched runuser as graph-witness against a root-owned temporary copy of the read-only preflight script and its TPM tool-custody module; no system package or service was installed",
   "host": "deathstar-XPS-8920",
+  "host_custody_audit": {
+    "assistx_witness_config_directory_present": false,
+    "authorization_material_created": false,
+    "graph_witness_state_directory_mode": "0750",
+    "graph_witness_state_directory_owner": "graph-witness:graph-witness",
+    "graph_witness_state_directory_present": true,
+    "index_authorization_file_staged": false,
+    "owner_authorization_file_staged": false,
+    "persistent_preflight_service_unit_installed": false,
+    "production_witness_service_unit_installed": false,
+    "secret_contents_inspected": false,
+    "state_directory_contents": "default account dotfiles and empty default state subdirectories only",
+    "witness_authority_database_present": false
+  },
   "kernel": "6.17.0-40-generic",
   "physical_tpm_nv_state_modified": false,
   "preflight": {

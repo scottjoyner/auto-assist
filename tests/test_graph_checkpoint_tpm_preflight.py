@@ -271,6 +271,7 @@ def test_deathstar_physical_preflight_evidence_is_read_only_and_complete():
     report = evidence["preflight"]
     tpm = report["tpm"]
     sandbox = evidence["systemd_sandbox_validation"]
+    custody = evidence["host_custody_audit"]
 
     assert evidence["host"] == "deathstar-XPS-8920"
     assert evidence["execution_identity"]["user"] == "graph-witness"
@@ -295,3 +296,10 @@ def test_deathstar_physical_preflight_evidence_is_read_only_and_complete():
     assert sandbox["same_security_properties_as_committed_preflight_unit"] is True
     assert sandbox["persistent_unit_installed"] is False
     assert sandbox["temporary_files_removed"] is True
+    assert custody["assistx_witness_config_directory_present"] is False
+    assert custody["owner_authorization_file_staged"] is False
+    assert custody["index_authorization_file_staged"] is False
+    assert custody["production_witness_service_unit_installed"] is False
+    assert custody["witness_authority_database_present"] is False
+    assert custody["secret_contents_inspected"] is False
+    assert custody["authorization_material_created"] is False

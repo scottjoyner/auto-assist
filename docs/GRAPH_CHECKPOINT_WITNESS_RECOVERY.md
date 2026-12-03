@@ -235,6 +235,37 @@ checkpoint, broker, supervisor, TPM preflight, systemd and tool-custody suite
 now reports **275 passed, 0 skipped**. These are simulator/software results;
 they do not prove physical TPM capabilities or simulate physical power loss.
 
+## Owner and index authorization custody
+
+The physical preflight is a capability check, not permission to provision. On
+Deathstar, `/etc/assistx-witness` is currently absent; neither the TPM owner
+authorization file nor the NV-index authorization file has been staged. The
+existing `/var/lib/graph-witness` directory contains only default account
+files and no witness-authority database. No secret contents were inspected.
+
+Before provisioning, maintain distinct custody boundaries:
+
+| Material | Required owner / permissions | Consumer |
+| --- | --- | --- |
+| TPM owner-hierarchy authorization | `root:root`, file `0600`, parent `0700` | Root-only provisioning command; never the runtime service |
+| TPM NV-index authorization | `graph-witness:graph-witness`, file `0600`, parent `0700` | Witness service for NV Read/Extend |
+| Witness Ed25519 private key and state DB | Private `graph-witness` state directory | Witness authority only |
+| TLS server private key | Root-managed, readable only by witness service | mTLS listener |
+| Broker refusal signing key | Separate executor-side private directory | Owner-mediated inference broker only |
+
+Do not reuse values between these credentials, place them in source control,
+put them on command lines, or print them into logs. The owner authorization
+must never be mounted into the long-running witness service.
+
+`scripts/provision_graph_checkpoint_tpm_extend.py` requires root, a root-owned
+private owner-auth file, a service-owned private index-auth file, an index in
+the dedicated range, and an exact `--confirm-index` match. It uses
+`NV_DefineSpace` followed by a single genesis `NV_Extend` and verifies the
+readback. It has no clear/undefine/reuse path. If definition succeeds but the
+genesis extension or readback is interrupted, treat the index as occupied and
+HOLD; do not clear it or retry against an assumed-empty index. Provisioning
+still requires explicit operator approval after the custody review.
+
 Outstanding gates:
 
 1. Complete the read-only physical GetCapability preflight on X1-370; Deathstar
