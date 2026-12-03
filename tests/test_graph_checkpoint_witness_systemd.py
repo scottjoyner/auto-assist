@@ -8,6 +8,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import graph_checkpoint_witness_service as witness_service
 
 UNIT = ROOT / "deploy/systemd/assistx-graph-checkpoint-witness.service"
+PREFLIGHT_UNIT = ROOT / "deploy/systemd/assistx-graph-checkpoint-tpm-preflight.service"
 
 
 def test_witness_systemd_unit_is_tpm_scoped_and_fail_closed():
@@ -56,3 +57,25 @@ def test_witness_bind_accepts_explicit_private_and_tailscale_interfaces(host):
 def test_witness_bind_rejects_wildcard_public_and_out_of_range_addresses(host):
     with pytest.raises(ValueError):
         witness_service.validate_bind_address(host)
+
+
+def test_tpm_preflight_unit_is_read_only_and_service_account_scoped():
+    text = PREFLIGHT_UNIT.read_text(encoding="utf-8")
+    assert "Type=oneshot" in text
+    assert "User=graph-witness" in text
+    assert "Group=graph-witness" in text
+    assert "SupplementaryGroups=tss" in text
+    assert (
+        "ExecStart=/usr/bin/python3 /opt/assistx/scripts/"
+        "preflight_graph_checkpoint_tpm_extend.py --device /dev/tpmrm0"
+    ) in text
+    assert "DevicePolicy=closed" in text
+    assert "DeviceAllow=/dev/tpmrm0 rw" in text
+    assert "PrivateDevices=no" in text
+    assert "NoNewPrivileges=true" in text
+    assert "CapabilityBoundingSet=" in text
+    assert "RestrictAddressFamilies=AF_UNIX" in text
+    assert "IPAddressDeny=any" in text
+    assert "tpm2_nvdefine" not in text
+    assert "tpm2_nvextend" not in text
+    assert "provision_graph_checkpoint" not in text

@@ -127,6 +127,32 @@ real deployment, replace that single rule with the independently verified
 executor Tailscale address; do not widen it to the whole tailnet. The witness
 service is not deployed by this change.
 
+### Read-only physical preflight service
+
+A separate one-shot unit, `assistx-graph-checkpoint-tpm-preflight.service`,
+executes only `preflight_graph_checkpoint_tpm_extend.py`. It runs as
+`graph-witness` with supplementary group `tss`, exposes only `/dev/tpmrm0`,
+uses no network address families, and has no Linux capabilities. It does not
+start the witness listener and contains no NV define, extend, increment, clear,
+or provisioning command. The script only opens the resource-manager device
+and issues TPM GetCapability queries.
+
+After the repository and trusted `tpm2-tools` package are installed on a
+candidate host, an operator can install and run this one-shot preflight with:
+
+```sh
+sudo install -o root -g root -m 0644 \
+  deploy/systemd/assistx-graph-checkpoint-tpm-preflight.service \
+  /etc/systemd/system/assistx-graph-checkpoint-tpm-preflight.service
+sudo systemctl daemon-reload
+sudo systemctl start assistx-graph-checkpoint-tpm-preflight.service
+sudo journalctl -u assistx-graph-checkpoint-tpm-preflight.service -n 60 --no-pager
+```
+
+A successful unit exit is necessary but not sufficient for provisioning; the
+JSON report must be reviewed, the reserved range must be clear, and TPM
+authorization custody must be established separately.
+
 ## Current hardware evidence and remaining qualification
 
 ### X1-370 execution host
@@ -140,9 +166,9 @@ mapping, not proof that the witness service can execute a TPM command.
 The Fleet Commander process itself runs under the enforced
 `unprivileged_userns` security profile with `NoNewPrivs=1` and no effective
 capabilities. Within that process context the TPM nodes appear as
-`nobody:nogroup`, and opening either device returns `EACCES`. The normal interactive `scott` login
-is not a member of `tss`, so its direct read-only `tpm2_getcap` attempt also
-stopped at device open. `tpm2-tools` is not installed on X1-370; version
+`nobody:nogroup`, and opening either device returns `EACCES`. The normal
+interactive `scott` login is not a member of `tss`, so its direct read-only
+`tpm2_getcap` attempt also stopped at device open. `tpm2-tools` is not installed on X1-370; version
 5.7-1build1 was downloaded and extracted under `/tmp` for isolated testing
 only. No system package was installed.
 
