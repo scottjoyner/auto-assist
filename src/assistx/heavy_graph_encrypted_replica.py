@@ -145,6 +145,7 @@ def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,e
         existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
         if existing!=raw:
             raise QueueUnavailable('existing encrypted replica plaintext differs')
+        os.fsync(fd)
         _discard_pending_if_idle(fd,name)
         return False
 
@@ -174,6 +175,7 @@ def _publish_encrypted(fd,name,raw,*,source_binding,archive_binding,replica_id,e
             existing=_read_encrypted(fd,name,source_binding=source_binding,archive_binding=archive_binding,replica_id=replica_id,encryption_key=encryption_key,expected_after=after)
             if existing!=raw:
                 raise QueueUnavailable('concurrent encrypted replica plaintext differs')
+            os.fsync(fd)
             created=False
         else:
             final=os.stat(name,dir_fd=fd,follow_symlinks=False)
