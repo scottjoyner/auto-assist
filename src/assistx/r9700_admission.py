@@ -157,7 +157,10 @@ def inspect_gpu_memory(
         gtt_total_bytes,
         gtt_used_bytes,
     )
-    if not all(type(value) is int and value >= 0 for value in counters):
+    if not all(
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        for value in counters
+    ):
         return {"status": "HOLD", "reasons": ["GPU_MEMORY_METRICS_INVALID"]}
     vram_total, vram_used, gtt_total, gtt_used = (
         int(value) for value in counters
