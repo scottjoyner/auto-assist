@@ -255,6 +255,9 @@ def test_shadow_migration_against_real_inbox_retention_output(tmp_path):
         connection.commit()
         assert result["source_rows"] == 3
         assert result["exact_set_match"] is True
+        assert len(result["content_root_sha256"]) == 64
+        assert result["root_authentic"] is False
+        assert result["external_monotonic_anchor"] is False
         assert connection.execute("SELECT count(*) FROM inbox_retired_event").fetchone()[0] == 3
     assert index.audit(connection, expected_count=3)["rows"] == 3
 

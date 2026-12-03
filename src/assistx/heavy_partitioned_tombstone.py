@@ -6,6 +6,7 @@ A lookup probes exactly one B-tree: no Bloom-filter false positives and no
 cross-database transaction boundary.
 """
 
+import hashlib
 import re
 import sqlite3
 
@@ -327,20 +328,45 @@ class PartitionedExactTombstoneIndex:
                 yield key
 
     def audit(self, connection, *, expected_count=None):
-        """Verify catalog, schema, partition placement and exact cardinality."""
+        """Verify placement and return a deterministic, non-authenticating content root.
+
+        The root is suitable for inclusion in a separately authenticated,
+        monotonic receipt. It does not itself prevent rollback or prove that an
+        external receipt is the latest authorized one.
+        """
         self._ensure_bound_connection(connection)
         counts = self.partition_counts(connection)
         total = 0
-        for partition, expected in counts.items():
-            table = self._table(partition)
+        partition_roots = {}
+        root = hashlib.sha256()
+        root.update(b"heavy-exact-tombstone-index-root.v1\0")
+        root.update(self.namespace.encode("ascii"))
+        root.update(bytes.fromhex(self._binding))
+        root.update(_PARTITIONS.to_bytes(2, "big"))
+
+        for partition in range(_PARTITIONS):
+            partition_hash = hashlib.sha256()
+            partition_hash.update(b"heavy-exact-tombstone-partition.v1\0")
+            partition_hash.update(self.namespace.encode("ascii"))
+            partition_hash.update(bytes.fromhex(self._binding))
+            partition_hash.update(bytes((partition,)))
+            expected = counts.get(partition, 0)
             seen = 0
-            for (key,) in connection.execute(f"SELECT key FROM {table}"):
-                if type(key) is not bytes or len(key) != _KEY_BYTES or key[0] != partition:
-                    raise QueueUnavailable("tombstone key stored in wrong partition")
-                seen += 1
+            if expected:
+                table = self._table(partition)
+                for (key,) in connection.execute(f"SELECT key FROM {table} ORDER BY key"):
+                    if type(key) is not bytes or len(key) != _KEY_BYTES or key[0] != partition:
+                        raise QueueUnavailable("tombstone key stored in wrong partition")
+                    partition_hash.update(key)
+                    seen += 1
             if seen != expected:
                 raise QueueUnavailable("tombstone partition cardinality mismatch")
+            digest = partition_hash.digest()
+            partition_roots[f"{partition:02x}"] = digest.hex()
+            root.update(bytes((partition,)))
+            root.update(digest)
             total += seen
+
         if expected_count is not None and (type(expected_count) is not int or expected_count != total):
             raise QueueUnavailable("tombstone index total cardinality mismatch")
         return {
@@ -350,6 +376,10 @@ class PartitionedExactTombstoneIndex:
             "rows": total,
             "key_payload_bytes": total * _KEY_BYTES,
             "partition_rows": counts,
+            "content_root_sha256": root.hexdigest(),
+            "partition_roots_sha256": partition_roots,
+            "root_authentic": False,
+            "external_monotonic_anchor": False,
             "exact": True,
             "false_positive_possible": False,
         }

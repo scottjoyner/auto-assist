@@ -28,13 +28,16 @@ cross-database transaction boundary?
 - A lookup probes exactly one partition and uses its primary-key B-tree.
   There is no Bloom filter in the authoritative path.
 - Streaming audits validate every key's width and partition placement, table
-  schema, catalog agreement and exact cardinality.
+  schema, catalog agreement and exact cardinality. They also produce a stable
+  SHA-256 content root plus 256 partition roots, including empty partitions.
+  These are deterministic fingerprints, not authenticated receipts.
 
 The catalog detects a missing table when its catalog row remains. It is not a
 monotonic external anchor: restoration of an older database image that omits
 both a partition and its catalog row still requires comparison with the
 authenticated archive/checkpoint evidence. The prototype does not claim
-rollback resistance.
+rollback resistance. An older valid database can carry its older content root
+with it; a separate trusted monotonic receipt is still required.
 
 ## Synthetic microbenchmark
 
@@ -94,13 +97,14 @@ billion-event architecture. A billion-event design still needs:
 
 ## Production gates
 
-The partitioned index has seventeen focused tests covering exact membership,
+The partitioned index has nineteen focused tests covering exact membership,
 false-positive absence, duplicate rejection, partition balance, transaction
 rollback, missing-shard detection, wrong-shard detection, manifest/catalog
 schema tampering, binding mismatch, streaming iteration, transaction-required
 binding, cross-database object reuse, second-connection reuse, cached schema
-drift, catalog-row removal, trigger injection on manifest, catalog and partition tables, and manifest binding
-mutation.
+drift, catalog-row removal, trigger injection on manifest, catalog and partition
+tables, manifest binding mutation, deterministic content roots across insertion
+orders, and content-root change after exact-set mutation.
 
 ### Binding and schema hardening
 
@@ -121,12 +125,15 @@ The prototype now:
 - Detects a catalog row removed while its physical partition still exists.
 
 The hardened one-million-key synthetic run is recorded in
-`reports/partitioned-exact-tombstone-1m-hardened-20261203.json`: 292,363 inserts/s,
-68,407 exact hit lookups/s, 72,560 exact miss lookups/s, 0.247 s full index
-audit, 0.107 s SQLite integrity check, and 42,221,568 database bytes. This is
-one run, not a repeated benchmark. The earlier ten-million-key figures above
-are from the initial prototype before the additional per-lookup binding and
-catalog checks; they should not be compared as if they were the same build.
+`reports/partitioned-exact-tombstone-1m-hardened-20261203.json`: 280,976 inserts/s,
+68,540 exact hit lookups/s, 57,220 exact miss lookups/s, 0.516 s full index
+audit including the deterministic content-root calculation, 0.145 s SQLite
+integrity check, and 42,131,456 database bytes. The content root is
+`bb8939200c78f05c7f6ec0fd3003cb0d03dbebf83160b7dc4300a60b7fccd08b`.
+This is one run, not a repeated benchmark. The earlier ten-million-key figures
+above are from the initial prototype before the additional per-lookup binding
+and catalog checks and before the deterministic content-root audit was added;
+they should not be compared as if they were the same build.
 
 ### Non-destructive synthetic shadow migration
 
@@ -148,10 +155,12 @@ and end-to-end copies from actual synthetic inbox and staging retention output.
 It is a qualification path, not yet wired into either retention transaction. It
 does not change the authoritative lookup path or production schemas.
 
-The prototype remains separate from production retention. It still has no
-external monotonic rollback anchor; a coordinated restoration or deletion of
-both a partition and its catalog row must be detected by comparing against
-authenticated archive or checkpoint evidence.
+The content root and partition roots are useful for a future authenticated
+receipt, but they are not authenticated by this module and are not monotonic.
+The prototype remains separate from production retention and still has no
+external rollback anchor; a coordinated restoration of an older index and its
+matching old root must be detected by comparing against separately protected
+archive/checkpoint evidence.
 
 Production deletion and destructive recovery remain disabled. A passing
 microbenchmark, including the 10-million-key run, is not a production

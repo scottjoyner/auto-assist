@@ -298,3 +298,40 @@ def test_manifest_and_catalog_triggers_are_rejected(tmp_path, table, trigger):
     with pytest.raises(QueueUnavailable, match="unexpected trigger"):
         index.contains(connection, key_for(trigger, 13))
     connection.close()
+
+
+def test_content_root_is_deterministic_across_insertion_order(tmp_path):
+    keys = [key_for("root-order", i) for i in range(500)]
+    first, index_a = open_index(tmp_path / "root-a.db")
+    second, index_b = open_index(tmp_path / "root-b.db")
+    first.execute("BEGIN")
+    index_a.insert_many(first, keys)
+    first.commit()
+    second.execute("BEGIN")
+    index_b.insert_many(second, reversed(keys))
+    second.commit()
+    report_a = index_a.audit(first, expected_count=500)
+    report_b = index_b.audit(second, expected_count=500)
+    assert report_a["content_root_sha256"] == report_b["content_root_sha256"]
+    assert report_a["partition_roots_sha256"] == report_b["partition_roots_sha256"]
+    assert report_a["root_authentic"] is False
+    assert report_a["external_monotonic_anchor"] is False
+    assert len(report_a["partition_roots_sha256"]) == 256
+    first.close()
+    second.close()
+
+
+def test_content_root_changes_when_exact_key_set_changes(tmp_path):
+    connection, index = open_index(tmp_path / "root-change.db")
+    original = key_for("root-change", 1)
+    replacement = bytes([original[0]]) + bytes([value ^ 0x5A for value in original[1:]])
+    connection.execute("BEGIN")
+    index.insert(connection, original)
+    connection.commit()
+    before = index.audit(connection, expected_count=1)["content_root_sha256"]
+    table = f"retired_event_p{original[0]:02x}"
+    connection.execute(f"DELETE FROM {table} WHERE key=?", (original,))
+    connection.execute(f"INSERT INTO {table}(key) VALUES(?)", (replacement,))
+    after = index.audit(connection, expected_count=1)["content_root_sha256"]
+    assert before != after
+    connection.close()
