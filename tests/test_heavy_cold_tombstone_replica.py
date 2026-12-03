@@ -346,3 +346,84 @@ def test_segment_verifier_returns_and_binds_partition_root(tmp_path):
             descriptor=descriptor,
             manifest=altered,
         )
+
+
+def test_interruption_before_receipt_publication_leaves_unselectable_orphan(
+    tmp_path, monkeypatch
+):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x01, 1), key(0x02, 2)]
+    )
+    snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+
+    def interrupt_receipt(*_args, **_kwargs):
+        raise QueueUnavailable("simulated interruption before receipt publication")
+
+    monkeypatch.setattr(replica_module, "_write_atomic", interrupt_receipt)
+    with pytest.raises(QueueUnavailable, match="before receipt publication"):
+        replicate_cold_snapshot(
+            tmp_path / "cold",
+            replica_root,
+            namespace=NAMESPACE,
+            binding=BINDING,
+            key_epoch=KEY_EPOCH,
+            replica_id="2" * 32,
+        )
+
+    replica_dir = replica_root / "replicas" / ("2" * 32)
+    assert len(list((replica_dir / "objects").glob("*.blob"))) == 3
+    assert not (replica_dir / "RECEIPT.json").exists()
+    with pytest.raises(QueueUnavailable):
+        verify_cold_replica(replica_root, "2" * 32)
+
+
+def test_interrupted_restore_removes_staging_and_preserves_replica(
+    tmp_path, monkeypatch
+):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x01, 1), key(0x02, 2)]
+    )
+    cold = snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    verified = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="3" * 32,
+    )
+
+    original_copy = replica_module._copy_atomic
+    calls = 0
+
+    def interrupt_restore(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise QueueUnavailable("simulated restore interruption")
+        return original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(replica_module, "_copy_atomic", interrupt_restore)
+    destination = tmp_path / "interrupted-restore"
+    with pytest.raises(QueueUnavailable, match="restore interruption"):
+        restore_cold_replica(
+            replica_root,
+            verified.replica_id,
+            destination,
+            expected_manifest_sha256=cold.manifest_digest_sha256,
+            expected_receipt_sha256=verified.receipt_sha256,
+        )
+
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".cold-restore-*"))
+    assert verify_cold_replica(
+        replica_root,
+        verified.replica_id,
+        expected_receipt_sha256=verified.receipt_sha256,
+    ) == verified
