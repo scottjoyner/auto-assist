@@ -1,15 +1,19 @@
+import hashlib
+import json
+import threading
+import time
 from dataclasses import replace
-import hashlib,json,threading,time
+
 import pytest
-from assistx.heavy_agent_graph_partition import plan_partitions
-from assistx.heavy_agent_graph_partition_execution import (
-    run_partition_workflow,FragmentReview,AggregateReview)
-from assistx.heavy_agent_context import Assignment
+from test_heavy_agent_graph_capture_context import bind, fixture
+
 from assistx.heavy_agent_capacity import Profile
-from assistx.heavy_agent_supervisor import Completion,PlanRejected
+from assistx.heavy_agent_context import Assignment
 from assistx.heavy_agent_delivery import DeliveryStore
+from assistx.heavy_agent_graph_partition import plan_partitions
+from assistx.heavy_agent_graph_partition_execution import AggregateReview, FragmentReview, run_partition_workflow
+from assistx.heavy_agent_supervisor import Completion, PlanRejected
 from assistx.lfm3_sensorgraph_evidence import canonical
-from test_heavy_agent_graph_capture_context import fixture,bind
 
 LIMITS=["historical_projection_only","fragment_scope_only","live_freshness_unverified",
         "global_completeness_unverified","causation_unverified"]
@@ -214,9 +218,12 @@ def test_certified_pre_dispatch_refusal_is_safe_to_retry_but_not_retried(tmp_pat
     args,flags,metrics=setup(tmp_path)
     original=args["broker"];first=args["plan"].fragments[0].work.task_id
     def broker(profile,planned,deadline):
-        if planned.work.task_id==first:raise PreDispatchRefusal(task_id=planned.work.task_id,
-            plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
-            model_artifact_fingerprint=args["model_artifact_fingerprint"],receipt_id="refusal-"+planned.work.task_id,reason="slot busy before request")
+        if planned.work.task_id==first:
+            raise PreDispatchRefusal(task_id=planned.work.task_id,
+                plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
+                model_artifact_fingerprint=args["model_artifact_fingerprint"],
+                receipt_id="refusal-"+planned.work.task_id,
+                reason="slot busy before request")
         return original(profile,planned,deadline)
     args["broker"]=broker
     result=run_partition_workflow(**args)
@@ -296,6 +303,7 @@ def test_checkpoint_in_flight_survives_abrupt_process_exit_and_blocks_retry(tmp_
     import subprocess
     import sys
     from pathlib import Path
+
     from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint
     from assistx.heavy_agent_supervisor import PlanRejected
     args,flags,metrics=setup(tmp_path)
@@ -425,7 +433,8 @@ def test_checkpoint_retries_aggregate_review_without_repeating_fragments(tmp_pat
 
 def test_checkpoint_plan_identity_and_hash_chain_are_enforced(tmp_path):
     import sqlite3
-    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint,PartitionCheckpointHold
+
+    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint, PartitionCheckpointHold
     args,flags,metrics=setup(tmp_path)
     checkpoint=_checkpoint(tmp_path,args)
     with pytest.raises(PartitionCheckpointHold):
@@ -520,7 +529,8 @@ def test_pre_dispatch_receipt_cannot_be_replayed_after_checkpoint_resume(tmp_pat
         if planned.work.task_id==first:
             raise PreDispatchRefusal(task_id=planned.work.task_id,
                 plan_sha256=args["plan"].plan_sha256,profile_id=profile.profile_id,
-                model_artifact_fingerprint=args["model_artifact_fingerprint"],receipt_id=receipt,reason="replayed refusal")
+                model_artifact_fingerprint=args["model_artifact_fingerprint"],
+                receipt_id=receipt,reason="replayed refusal")
         return setup_original(profile,planned,deadline)
     args["broker"]=replay
     second_result=run_partition_workflow(**args)
@@ -564,13 +574,17 @@ def test_checkpoint_refuses_receiptless_in_flight_to_not_dispatched(tmp_path):
 
 def test_checkpoint_history_rejects_receiptless_in_flight_recovery_event(tmp_path):
     import sqlite3
-    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpointHold,_canonical,_sha
+
+    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpointHold, _canonical, _sha
     args,flags,metrics=setup(tmp_path)
     checkpoint=_checkpoint(tmp_path,args)
     task=args["plan"].fragments[0].work.task_id
     checkpoint.mark_in_flight(task)
     with sqlite3.connect(checkpoint.path) as db:
-        rows=db.execute("SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum FROM events ORDER BY sequence").fetchall()
+        rows=db.execute(
+            "SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum "
+            "FROM events ORDER BY sequence"
+        ).fetchall()
         payload={"reason":"unverified refusal"}
         unsigned={"sequence":len(rows)+1,"task_id":task,"state":"not_dispatched",
             "payload":payload,"created_at_ms":1500,"previous_hash":rows[-1][6]}
@@ -582,7 +596,8 @@ def test_checkpoint_history_rejects_receiptless_in_flight_recovery_event(tmp_pat
 
 def test_checkpoint_rejects_duplicate_refusal_receipts_in_event_history(tmp_path):
     import sqlite3
-    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpointHold,_canonical,_sha
+
+    from assistx.heavy_agent_graph_checkpoint import PartitionCheckpointHold, _canonical, _sha
     args,flags,metrics=setup(tmp_path)
     checkpoint=_checkpoint(tmp_path,args)
     task=args["plan"].fragments[0].work.task_id
@@ -593,7 +608,10 @@ def test_checkpoint_rejects_duplicate_refusal_receipts_in_event_history(tmp_path
     checkpoint.mark_in_flight(other)
     with sqlite3.connect(checkpoint.path) as db:
         db.execute("DROP TRIGGER events_no_update")
-        rows=db.execute("SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum FROM events ORDER BY sequence").fetchall()
+        rows=db.execute(
+            "SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum "
+            "FROM events ORDER BY sequence"
+        ).fetchall()
         payload={"reason":"reused","receipt_id":"same-refusal-receipt"}
         unsigned={"sequence":len(rows)+1,"task_id":other,"state":"not_dispatched",
             "payload":payload,"created_at_ms":1500,"previous_hash":rows[-1][6]}
@@ -631,7 +649,8 @@ def test_duplicate_physical_slot_receipt_cannot_verify_two_fragments(tmp_path):
     assert {states[first]["state"],states[second]["state"]}=={"verified","rejected"}
 
 def test_checkpoint_custody_is_private_and_does_not_store_principal(tmp_path):
-    import stat,sqlite3
+    import sqlite3
+    import stat
     args,flags,metrics=setup(tmp_path)
     args["principal"]="private-owner-identifier"
     checkpoint=_checkpoint(tmp_path,args)

@@ -6,21 +6,23 @@ Only NOT_STARTED and broker-certified NOT_DISPATCHED fragments may resume.
 Terminal answers are private, local checkpoint data and are re-reviewed
 without repeating inference. This journal grants no execution authority.
 """
-from dataclasses import asdict
+import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import stat
 import time
 from contextlib import contextmanager
-from urllib.parse import quote
+from dataclasses import asdict
+from pathlib import Path
 from threading import RLock
+from urllib.parse import quote
 
-from .heavy_agent_supervisor import Completion
 from .heavy_agent_graph_partition import PartitionPlan
+from .heavy_agent_graph_witness import BrokerRefusalVerifier, WitnessBinding
+from .heavy_agent_supervisor import Completion
 
 _SHA=re.compile(r"[0-9a-f]{64}")
 _ARTIFACT=re.compile(r"sha256:[0-9a-f]{64}")
@@ -37,17 +39,66 @@ def _canonical(value):
 def _sha(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
+
+def build_checkpoint_identity(*,contract_sha256,grant_sha256,principal,plan,
+                              model_identifier,model_artifact_fingerprint,
+                              witness=None,broker_refusal_verifier=None):
+    """Build the exact immutable identity before witness-scope registration."""
+    if (not isinstance(plan,PartitionPlan)
+        or not isinstance(contract_sha256,str) or not _SHA.fullmatch(contract_sha256)
+        or not isinstance(grant_sha256,str) or not _SHA.fullmatch(grant_sha256)
+        or not isinstance(principal,str) or not principal
+        or not isinstance(model_identifier,str) or not model_identifier.strip()
+        or model_identifier!=model_identifier.strip() or len(model_identifier)>512
+        or not isinstance(model_artifact_fingerprint,str)
+        or not _ARTIFACT.fullmatch(model_artifact_fingerprint)):
+        raise ValueError("invalid private checkpoint identity")
+    identity={
+        "schema":"graph-partition-checkpoint.v4",
+        "contract_sha256":contract_sha256,
+        "grant_sha256":grant_sha256,
+        "principal_sha256":_sha(principal),
+        "plan_sha256":plan.plan_sha256,
+        "profile_id":plan.profile_id,
+        "model_identifier_sha256":_sha(model_identifier),
+        "model_artifact_fingerprint":model_artifact_fingerprint,
+        "tokenizer_identity":plan.tokenizer_identity,
+        "context_limit":plan.context_limit,
+        "reserve":plan.reserve,
+        "task_ids":[f.work.task_id for f in plan.fragments],
+        "fragments":[{"task_id":f.work.task_id,"prompt_sha256":f.prompt_sha256,
+            "token_sequence_sha256":f.token_sequence_sha256,
+            "fragment_sha256":f.fragment_sha256,"page_index":f.page_index,
+            "start":f.start,"end":f.end,"output_tokens":f.work.output_tokens}
+            for f in plan.fragments],
+    }
+    if len(identity["task_ids"])!=len(set(identity["task_ids"])):
+        raise ValueError("duplicate checkpoint task identity")
+    if witness is not None:
+        if not isinstance(witness,WitnessBinding):
+            raise ValueError("invalid witness authority")
+        try:identity["witness"]=witness.identity()
+        except ValueError as exc:raise ValueError("invalid witness binding") from exc
+    if broker_refusal_verifier is not None:
+        if not isinstance(broker_refusal_verifier,BrokerRefusalVerifier):
+            raise ValueError("invalid broker refusal verifier")
+        try:identity["broker_refusal_verifier"]=broker_refusal_verifier.identity()
+        except ValueError as exc:raise ValueError("invalid broker refusal verifier") from exc
+    if witness is not None and broker_refusal_verifier is None:
+        raise ValueError("witnessed checkpoint requires pinned broker refusal verifier")
+    return identity
+
+
 class PartitionCheckpoint:
     """Owner-provisioned, append-only hash-chained checkpoint.
 
     The checkpoint identity binds contract, grant, principal, complete plan,
-    profile, exact model identifier, owner-attested artifact fingerprint and
-    tokenizer. The caller supplies a pre-created private directory (0700).
-    The SQLite file is created with mode 0600.
+    model identifier, owner-attested artifact fingerprint and tokenizer. The caller supplies a pre-created private
+    directory (0700). The SQLite file is created with mode 0600.
     """
     def __init__(self,directory,*,contract_sha256,grant_sha256,principal,
                  plan,model_identifier,model_artifact_fingerprint,
-                 initialize=False,clock_ms=None):
+                 initialize=False,clock_ms=None,witness=None,broker_refusal_verifier=None):
         root=Path(directory)
         if (not root.is_absolute() or root.is_symlink()
             or not isinstance(plan,PartitionPlan)
@@ -61,41 +112,36 @@ class PartitionCheckpoint:
             raise PartitionCheckpointHold("invalid private checkpoint identity")
         try:st=root.stat()
         except OSError as exc:raise PartitionCheckpointHold("checkpoint directory unavailable") from exc
-        if not root.is_dir() or st.st_uid!=os.geteuid() or st.st_mode&0o077:
+        if (not root.is_dir() or root.resolve(strict=True)!=root
+            or st.st_uid!=os.geteuid() or st.st_mode&0o077):
             raise PartitionCheckpointHold("checkpoint directory must be private and owner-controlled")
         self.root=root
         self.path=root/"graph-partition-checkpoint.sqlite3"
+        self.lock_path=root/"graph-partition-checkpoint.lock"
         self._thread_lock=RLock()
         self.clock_ms=clock_ms or (lambda:int(time.time()*1000))
-        self.identity={
-            "schema":"graph-partition-checkpoint.v3",
-            "contract_sha256":contract_sha256,
-            "grant_sha256":grant_sha256,
-            "principal_sha256":_sha(principal),
-            "plan_sha256":plan.plan_sha256,
-            "profile_id":plan.profile_id,
-            "model_identifier_sha256":_sha(model_identifier),
-            "model_artifact_fingerprint":model_artifact_fingerprint,
-            "tokenizer_identity":plan.tokenizer_identity,
-            "context_limit":plan.context_limit,
-            "reserve":plan.reserve,
-            "task_ids":[f.work.task_id for f in plan.fragments],
-            "fragments":[{"task_id":f.work.task_id,"prompt_sha256":f.prompt_sha256,
-                "token_sequence_sha256":f.token_sequence_sha256,
-                "fragment_sha256":f.fragment_sha256,"page_index":f.page_index,
-                "start":f.start,"end":f.end,"output_tokens":f.work.output_tokens}
-                for f in plan.fragments],
-        }
-        if len(self.identity["task_ids"])!=len(set(self.identity["task_ids"])):
-            raise PartitionCheckpointHold("duplicate checkpoint task identity")
+        self.witness=witness
+        self.broker_refusal_verifier=broker_refusal_verifier
+        try:
+            self.identity=build_checkpoint_identity(
+                contract_sha256=contract_sha256,grant_sha256=grant_sha256,
+                principal=principal,plan=plan,model_identifier=model_identifier,
+                model_artifact_fingerprint=model_artifact_fingerprint,
+                witness=witness,broker_refusal_verifier=broker_refusal_verifier)
+        except ValueError as exc:
+            raise PartitionCheckpointHold(str(exc)) from exc
+        self._identity_sha256=_sha(_canonical(self.identity))
         if initialize:
             try:
+                lock_fd=os.open(self.lock_path,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                try:os.fsync(lock_fd)
+                finally:os.close(lock_fd)
                 fd=os.open(self.path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
                 os.close(fd)
             except OSError as exc:
                 raise PartitionCheckpointHold("checkpoint already exists or cannot be created") from exc
             try:
-                with self._db() as db:
+                with self._db(write=True,bootstrap=True) as db:
                     db.execute("CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)")
                     db.execute("""CREATE TABLE events (
                         sequence INTEGER PRIMARY KEY,
@@ -106,10 +152,14 @@ class PartitionCheckpoint:
                         previous_hash TEXT NOT NULL,
                         checksum TEXT NOT NULL UNIQUE
                     )""")
-                    db.execute("CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append-only'); END")
-                    db.execute("CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'append-only'); END")
-                    db.execute("CREATE TRIGGER identity_no_update BEFORE UPDATE ON identity BEGIN SELECT RAISE(ABORT,'immutable identity'); END")
-                    db.execute("CREATE TRIGGER identity_no_delete BEFORE DELETE ON identity BEGIN SELECT RAISE(ABORT,'immutable identity'); END")
+                    db.execute("""CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+                        BEGIN SELECT RAISE(ABORT,'append-only'); END""")
+                    db.execute("""CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+                        BEGIN SELECT RAISE(ABORT,'append-only'); END""")
+                    db.execute("""CREATE TRIGGER identity_no_update BEFORE UPDATE ON identity
+                        BEGIN SELECT RAISE(ABORT,'immutable identity'); END""")
+                    db.execute("""CREATE TRIGGER identity_no_delete BEFORE DELETE ON identity
+                        BEGIN SELECT RAISE(ABORT,'immutable identity'); END""")
                     db.execute("INSERT INTO identity VALUES(1,?)",(_canonical(self.identity),))
                     self._append(db,_INVOCATION,"running",{"plan_sha256":plan.plan_sha256},expected=None)
                     for f in plan.fragments:
@@ -128,26 +178,81 @@ class PartitionCheckpoint:
             self._verify(db)
 
     @contextmanager
-    def _db(self):
+    def _db(self,*,write=False,bootstrap=False):
         with self._thread_lock:
+            db=None;lock_fd=None
             try:
+                root_st=self.root.lstat()
+                if (not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid!=os.geteuid()
+                    or root_st.st_mode&0o077 or self.root.resolve(strict=True)!=self.root):
+                    raise PartitionCheckpointHold("unsafe checkpoint directory")
+                lock_fd=os.open(self.lock_path,os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+                lock_st=os.fstat(lock_fd)
+                if (not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid!=os.geteuid()
+                    or lock_st.st_mode&0o077 or lock_st.st_nlink!=1):
+                    raise PartitionCheckpointHold("unsafe checkpoint lock")
+                fcntl.flock(lock_fd,fcntl.LOCK_EX if write else fcntl.LOCK_SH)
                 st=self.path.lstat()
                 if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid()
                     or st.st_mode&0o077 or st.st_nlink!=1):
                     raise PartitionCheckpointHold("unsafe checkpoint database")
+                # A hot rollback journal can be required for crash recovery.
+                # Reject unsafe existing sidecars instead of deleting them.
+                for suffix in ("-journal","-wal","-shm"):
+                    try:side=Path(str(self.path)+suffix).lstat()
+                    except FileNotFoundError:continue
+                    if (not stat.S_ISREG(side.st_mode) or side.st_uid!=os.geteuid()
+                        or side.st_mode&0o077 or side.st_nlink!=1):
+                        raise PartitionCheckpointHold("unsafe checkpoint sidecar")
                 db=sqlite3.connect("file:"+quote(str(self.path),safe="/")+"?mode=rw",
                     uri=True,timeout=10)
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("PRAGMA busy_timeout=10000")
-            except (OSError,sqlite3.Error) as exc:
-                raise PartitionCheckpointHold("checkpoint database unavailable") from exc
-            try:
+                if (db.execute("PRAGMA synchronous").fetchone()!=(2,)
+                    or db.execute("PRAGMA journal_mode").fetchone()!=("delete",)):
+                    raise PartitionCheckpointHold("unsupported checkpoint durability mode")
+                # SQLite serializes transactions; the advisory lock additionally
+                # spans the local commit and external witness CAS across processes.
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                before=None
                 with db:
+                    if self.witness is not None:
+                        before=None if bootstrap else self._witness_head(db)
+                        observed=self._witness_read()
+                        if bootstrap:
+                            if observed is not None:
+                                raise PartitionCheckpointHold("checkpoint witness scope already advanced")
+                        elif observed!=before:
+                            raise PartitionCheckpointHold("checkpoint witness mismatch: rollback or interrupted commit")
                     yield db
-            except sqlite3.Error as exc:
-                raise PartitionCheckpointHold("checkpoint transaction rejected") from exc
+                # Local SQLite commit has completed. Advance the independent
+                # witness while retaining the cross-process lock. A crash here
+                # leaves the DB ahead and recovery must HOLD; a lost response
+                # after successful CAS is recoverable by a fresh signed read.
+                if self.witness is not None and write:
+                    after=self._witness_head(db)
+                    if after!=before:
+                        try:
+                            self.witness.advance(self._identity_sha256,before,after)
+                            if self._witness_read()!=after:
+                                raise PartitionCheckpointHold("checkpoint witness readback mismatch")
+                        except Exception as exc:
+                            raise PartitionCheckpointHold("checkpoint witness advance unavailable") from exc
+            except (OSError,sqlite3.Error) as exc:
+                raise PartitionCheckpointHold("checkpoint transaction rejected or unavailable") from exc
             finally:
-                db.close()
+                if db is not None:db.close()
+                if lock_fd is not None:os.close(lock_fd)
+
+    def _witness_read(self):
+        try:return self.witness.read(self._identity_sha256)
+        except Exception as exc:
+            raise PartitionCheckpointHold("checkpoint witness unavailable or unauthenticated") from exc
+
+    def _witness_head(self,db):
+        row=db.execute("SELECT sequence,checksum FROM events ORDER BY sequence DESC LIMIT 1").fetchone()
+        if row is None:raise PartitionCheckpointHold("checkpoint witness head missing")
+        return {"sequence":row[0],"checksum":row[1]}
 
     @staticmethod
     def _transition_allowed(task_id,old,new):
@@ -163,15 +268,18 @@ class PartitionCheckpoint:
         return new in allowed.get(old,set())
 
     def _events(self,db,*,require_inventory=True):
-        rows=db.execute("SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum FROM events ORDER BY sequence").fetchall()
-        previous="0"*64;last_time=0;states={};refusal_receipts=set()
+        rows=db.execute(
+            "SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum "
+            "FROM events ORDER BY sequence"
+        ).fetchall()
+        previous="0"*64;last_time=0;states={};refusal_receipts=set();refusal_certificate_ids=set()
         for expected_seq,row in enumerate(rows,1):
             seq,task_id,state,payload_raw,created,prev,checksum=row
             try:payload=json.loads(payload_raw)
             except Exception as exc:raise PartitionCheckpointHold("checkpoint event JSON corruption") from exc
             if (_canonical(payload)!=payload_raw or type(seq) is not int or seq!=expected_seq
                 or not isinstance(task_id,str) or task_id not in self.identity["task_ids"]+[_INVOCATION]
-                or not isinstance(state,str) or type(created) is not int or created<last_time
+                or not isinstance(state,str) or type(created) is not int or created<=0 or created<last_time
                 or prev!=previous or not isinstance(checksum,str) or not _SHA.fullmatch(checksum)):
                 raise PartitionCheckpointHold("checkpoint event envelope corruption")
             unsigned={"sequence":seq,"task_id":task_id,"state":state,"payload":payload,
@@ -179,17 +287,21 @@ class PartitionCheckpoint:
             calculated=_sha(_canonical(unsigned))
             if calculated!=checksum:raise PartitionCheckpointHold("checkpoint hash-chain corruption")
             old=states.get(task_id,{}).get("state")
-            if (task_id!=_INVOCATION and state=="not_dispatched"
-                and old=="in_flight" and "receipt_id" not in payload):
-                raise PartitionCheckpointHold("in-flight recovery requires broker refusal receipt")
             if not self._transition_allowed(task_id,old,state):
                 raise PartitionCheckpointHold("checkpoint transition corruption")
             if not self._valid_payload(task_id,state,payload):
                 raise PartitionCheckpointHold("checkpoint event payload corruption")
-            if state=="not_dispatched" and "receipt_id" in payload:
-                if payload["receipt_id"] in refusal_receipts:
-                    raise PartitionCheckpointHold("duplicate pre-dispatch receipt in checkpoint")
-                refusal_receipts.add(payload["receipt_id"])
+            self._validate_history_link(states,task_id,state,payload)
+            if state=="not_dispatched":
+                if "receipt_id" in payload:
+                    if payload["receipt_id"] in refusal_receipts:
+                        raise PartitionCheckpointHold("duplicate pre-dispatch receipt in checkpoint")
+                    refusal_receipts.add(payload["receipt_id"])
+                if "refusal_certificate" in payload:
+                    cert_id=payload["refusal_certificate"]["body"].get("certificate_id")
+                    if cert_id in refusal_certificate_ids:
+                        raise PartitionCheckpointHold("duplicate broker refusal certificate in checkpoint")
+                    refusal_certificate_ids.add(cert_id)
             if task_id!=_INVOCATION and states.get(_INVOCATION,{}).get("state")!="running":
                 raise PartitionCheckpointHold("fragment event after invocation finalization")
             states[task_id]={"state":state,"payload":payload,"sequence":seq,"checksum":checksum}
@@ -211,6 +323,49 @@ class PartitionCheckpoint:
                 raise PartitionCheckpointHold("checkpoint fragment identity changed")
         return states,None
 
+    def _validate_history_link(self,states,task_id,state,payload):
+        """Enforce cross-event semantics on both replay and new writes."""
+        prior=states.get(task_id,{})
+        if state=="not_dispatched":
+            if self.witness is not None:
+                in_flight=prior.get("state")=="in_flight"
+                if ("refusal_certificate" in payload)!=in_flight:
+                    raise PartitionCheckpointHold("witnessed intent requires authenticated attempt-bound refusal; hold")
+                if in_flight:
+                    attempt=prior.get("payload",{})
+                    expected={"attempt_id":attempt.get("attempt_id"),
+                        "request_sha256":attempt.get("request_sha256"),
+                        "plan_sha256":self.identity["plan_sha256"],
+                        "task_id":task_id,"profile_id":self.identity["profile_id"]}
+                    try:
+                        self.broker_refusal_verifier.verify(
+                            payload["refusal_certificate"],expected=expected)
+                    except Exception as exc:
+                        raise PartitionCheckpointHold("broker refusal certificate authentication failed") from exc
+            else:
+                # A local preflight refusal can only precede dispatch. Once an
+                # intent is durable, a receipt is mandatory to clear the fence.
+                if ("receipt_id" in payload)!=(prior.get("state")=="in_flight"):
+                    raise PartitionCheckpointHold("broker refusal receipt required after intent")
+        if task_id==_INVOCATION and state in ("verified","hold"):
+            fragment_states=[states.get(t,{}).get("state") for t in self.identity["task_ids"]]
+            if (any(v not in ("verified","rejected") for v in fragment_states)
+                or state=="verified" and any(v!="verified" for v in fragment_states)):
+                raise PartitionCheckpointHold("checkpoint aggregate history corruption")
+        if task_id!=_INVOCATION and state=="verified":
+            terminal=prior.get("payload",{})
+            if (prior.get("state")!="terminal_received"
+                or payload["answer_sha256"]!=_sha(terminal["answer"])
+                or any(payload[k]!=terminal[k] for k in
+                    ("slot_receipt","completion_tokens","prompt_tokens"))):
+                raise PartitionCheckpointHold("checkpoint verified terminal binding corruption")
+            for other,record in states.items():
+                if other==task_id or record["state"]!="verified":continue
+                existing=record["payload"]
+                if (existing["slot_receipt"]==payload["slot_receipt"]
+                    or existing["review"]["receipt_id"]==payload["review"]["receipt_id"]):
+                    raise PartitionCheckpointHold("checkpoint verified receipt uniqueness corruption")
+
     def _valid_payload(self,task_id,state,payload):
         if not isinstance(payload,dict):return False
         if task_id==_INVOCATION:
@@ -222,9 +377,25 @@ class PartitionCheckpoint:
             spec=next((x for x in self.identity["fragments"] if x["task_id"]==task_id),None)
             return spec is not None and payload=={"prompt_sha256":spec["prompt_sha256"],
                 "token_sequence_sha256":spec["token_sequence_sha256"],"fragment_sha256":spec["fragment_sha256"]}
-        if state=="in_flight":return payload=={"plan_sha256":self.identity["plan_sha256"]}
+        if state=="in_flight":
+            if self.witness is not None:
+                return (set(payload)=={"plan_sha256","attempt_id","request_sha256"}
+                    and payload.get("plan_sha256")==self.identity["plan_sha256"]
+                    and isinstance(payload.get("attempt_id"),str)
+                    and re.fullmatch(r"[0-9a-f]{32}",payload["attempt_id"])
+                    and isinstance(payload.get("request_sha256"),str)
+                    and _SHA.fullmatch(payload["request_sha256"]))
+            return payload=={"plan_sha256":self.identity["plan_sha256"]}
         if state in ("not_dispatched","ambiguous","rejected"):
             keys=set(payload)
+            if self.witness is not None and state=="not_dispatched":
+                if keys not in ({"reason"},{"reason","refusal_certificate"}):return False
+                if "refusal_certificate" in payload:
+                    cert=payload["refusal_certificate"]
+                    if (not isinstance(cert,dict) or set(cert)!={"body","signature"}
+                        or not isinstance(cert.get("body"),dict)
+                        or not isinstance(cert.get("signature"),str)):return False
+                return isinstance(payload.get("reason"),str) and 0<len(payload["reason"])<=128
             return (keys in ({"reason"},{"reason","receipt_id"})
                 and isinstance(payload.get("reason"),str) and 0<len(payload["reason"])<=128
                 and ("receipt_id" not in payload or
@@ -286,7 +457,10 @@ class PartitionCheckpoint:
         self._events(db)
 
     def _append(self,db,task_id,state,payload,*,expected):
-        rows=db.execute("SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum FROM events ORDER BY sequence").fetchall()
+        rows=db.execute(
+            "SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum "
+            "FROM events ORDER BY sequence"
+        ).fetchall()
         states,_=self._events(db,require_inventory=False) if rows else ({},[])
         old=states.get(task_id,{}).get("state")
         if task_id!=_INVOCATION and states.get(_INVOCATION,{}).get("state")!="running":
@@ -294,15 +468,19 @@ class PartitionCheckpoint:
         if (old!=expected or not self._transition_allowed(task_id,old,state)
             or not self._valid_payload(task_id,state,payload)):
             raise PartitionCheckpointHold("checkpoint state transition refused")
-        if (task_id!=_INVOCATION and state=="not_dispatched"
-            and old=="in_flight" and "receipt_id" not in payload):
-            raise PartitionCheckpointHold("in-flight recovery requires broker refusal receipt")
-        if state=="not_dispatched" and "receipt_id" in payload:
+        self._validate_history_link(states,task_id,state,payload)
+        if state=="not_dispatched":
             prior=db.execute("SELECT payload FROM events WHERE state='not_dispatched'").fetchall()
-            if any(json.loads(raw).get("receipt_id")==payload["receipt_id"] for (raw,) in prior):
+            if "receipt_id" in payload and any(
+                    json.loads(raw).get("receipt_id")==payload["receipt_id"] for (raw,) in prior):
                 raise PartitionCheckpointHold("pre-dispatch receipt already used")
+            if "refusal_certificate" in payload:
+                cert_id=payload["refusal_certificate"]["body"].get("certificate_id")
+                if any(json.loads(raw).get("refusal_certificate",{}).get("body",{}).get(
+                        "certificate_id")==cert_id for (raw,) in prior):
+                    raise PartitionCheckpointHold("broker refusal certificate already used")
         created=self.clock_ms()
-        if type(created) is not int or created<=0:
+        if type(created) is not int or created<=0 or (rows and created<rows[-1][4]):
             raise PartitionCheckpointHold("checkpoint clock unavailable")
         previous=rows[-1][6] if rows else "0"*64
         seq=len(rows)+1
@@ -327,18 +505,24 @@ class PartitionCheckpoint:
     def transition(self,task_id,state,payload,*,expected):
         if task_id not in self.identity["task_ids"] or not isinstance(payload,dict):
             raise PartitionCheckpointHold("unknown checkpoint fragment")
-        with self._db() as db:
+        with self._db(write=True) as db:
             self._verify(db)
             return self._append(db,task_id,state,payload,expected=expected)
 
-    def mark_in_flight(self,task_id):
+    def mark_in_flight(self,task_id,*,attempt_id=None,request_sha256=None):
+        payload={"plan_sha256":self.identity["plan_sha256"]}
+        if self.witness is not None:
+            payload.update({"attempt_id":attempt_id,"request_sha256":request_sha256})
         states=self.snapshot();old=states[task_id]["state"]
-        return self.transition(task_id,"in_flight",{"plan_sha256":self.identity["plan_sha256"]},expected=old)
+        return self.transition(task_id,"in_flight",payload,expected=old)
 
-    def mark_not_dispatched(self,task_id,reason,*,receipt_id=None):
+    def mark_not_dispatched(self,task_id,reason,*,receipt_id=None,refusal_certificate=None):
         if not isinstance(reason,str) or not reason or len(reason)>128:reason="pre_dispatch_refusal"
         payload={"reason":reason}
-        if receipt_id is not None:payload["receipt_id"]=receipt_id
+        if self.witness is not None:
+            if refusal_certificate is not None:payload["refusal_certificate"]=refusal_certificate
+        elif receipt_id is not None:
+            payload["receipt_id"]=receipt_id
         states=self.snapshot();old=states[task_id]["state"]
         return self.transition(task_id,"not_dispatched",payload,expected=old)
 
@@ -386,7 +570,7 @@ class PartitionCheckpoint:
             or not _SHA.fullmatch(aggregate_sha256) or not isinstance(delivery_sha256,str)
             or not _SHA.fullmatch(delivery_sha256)):
             raise PartitionCheckpointHold("invalid aggregate checkpoint")
-        with self._db() as db:
+        with self._db(write=True) as db:
             self._verify(db)
             states,_=self._events(db)
             current=states[_INVOCATION]["state"]
@@ -408,12 +592,16 @@ class PartitionCheckpoint:
         return {"status":row["state"],**row["payload"]}
 
     def load_completion(self,task_id):
-        states=self.snapshot()
-        current=states[task_id]
-        if current["state"] not in ("terminal_received","verified","rejected"):
-            return None
         with self._db() as db:
-            rows=db.execute("SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum FROM events WHERE task_id=? ORDER BY sequence",(task_id,)).fetchall()
+            self._verify(db)
+            states,_=self._events(db)
+            current=states[task_id]
+            if current["state"] not in ("terminal_received","verified","rejected"):
+                return None
+            rows=db.execute(
+                "SELECT sequence,task_id,state,payload,created_at_ms,previous_hash,checksum "
+                "FROM events WHERE task_id=? ORDER BY sequence",(task_id,)
+            ).fetchall()
         for row in reversed(rows):
             if row[2]=="terminal_received":
                 try:return Completion(**json.loads(row[3]))

@@ -5,23 +5,25 @@ module never turns local findings into live graph truth, causal proof, or
 global completion without exact coverage and a separate aggregate review.
 No retry occurs after an ambiguous broker outcome.
 """
-from dataclasses import dataclass,asdict
 import hashlib
 import json
+import os
 import re
+import secrets
 import threading
 import time
+from dataclasses import asdict, dataclass
 
-from .heavy_agent_graph_context import BoundProjection,ProjectionBinding
-from .heavy_agent_context import Assignment,Evidence
-from .heavy_agent_task_contract import Contract
-from .heavy_agent_graph_codec import decode_page
-from .heavy_agent_supervisor import PlanRejected,execute,Work,Completion,BrokerPreDispatchReceipt
 from .heavy_agent_capacity import Profile
-from .heavy_agent_graph_partition import PartitionPlan,Fragment,render_fragment_prompt
-from .heavy_agent_graph_checkpoint import PartitionCheckpoint,PartitionCheckpointHold
-from .lfm3_sensorgraph_evidence import TraceGrant,canonical,digest,verify_page
-from .lfm3_sensorgraph_neighbors import NeighborGrant,verify_edge_page
+from .heavy_agent_context import Assignment, Evidence
+from .heavy_agent_graph_checkpoint import PartitionCheckpoint, PartitionCheckpointHold
+from .heavy_agent_graph_codec import decode_page
+from .heavy_agent_graph_context import BoundProjection, ProjectionBinding
+from .heavy_agent_graph_partition import Fragment, PartitionPlan, render_fragment_prompt
+from .heavy_agent_supervisor import BrokerAttempt, BrokerPreDispatchReceipt, Completion, PlanRejected, Work, execute
+from .heavy_agent_task_contract import Contract
+from .lfm3_sensorgraph_evidence import TraceGrant, canonical, digest, verify_page
+from .lfm3_sensorgraph_neighbors import NeighborGrant, verify_edge_page
 
 _LIMITATIONS=("historical_projection_only","fragment_scope_only",
               "live_freshness_unverified","global_completeness_unverified",
@@ -30,7 +32,7 @@ _SHA=re.compile(r"[0-9a-f]{64}")
 
 class PreDispatchRefusal(Exception):
     """Typed broker refusal receipt proving no inference request was sent."""
-    def __init__(self,*,task_id,plan_sha256,profile_id,model_artifact_fingerprint,receipt_id,reason):
+    def __init__(self,*,task_id,plan_sha256,profile_id,model_artifact_fingerprint,receipt_id,reason,certificate=None):
         if (not isinstance(task_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",task_id)
             or not isinstance(plan_sha256,str) or not _SHA.fullmatch(plan_sha256)
             or not isinstance(profile_id,str) or not profile_id
@@ -46,6 +48,12 @@ class PreDispatchRefusal(Exception):
         self.receipt_id=receipt_id
         self.reason=reason
         self.request_sent=False
+        self.certificate=certificate
+        if certificate is not None and (not isinstance(certificate,dict)
+            or set(certificate)!={"body","signature"}
+            or not isinstance(certificate.get("body"),dict)
+            or not isinstance(certificate.get("signature"),str)):
+            raise ValueError("invalid signed refusal certificate envelope")
         super().__init__(reason)
 
 @dataclass(frozen=True)
@@ -283,7 +291,8 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
                            token_sequence_sha256,count_tokens,
                            broker,review_fragment,review_aggregate,store,parallel,
                            vram_bytes,reserve_bytes,seconds=300,context_reserve=1024,
-                           checkpoint=None,model_artifact_fingerprint=None,clock=None):
+                           checkpoint=None,model_artifact_fingerprint=None,clock=None,
+                           require_witness=False):
     """Execute exact, bounded fan-out; independently verify every fragment and aggregate.
 
     profiles must contain exactly the qualified profile whose token counts
@@ -293,6 +302,26 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
     a hard hold, not a retokenize-and-guess.
     """
     clock=clock if clock is not None else lambda:int(time.time()*1000)
+    if type(require_witness) is not bool:
+        raise PlanRejected("invalid witness admission policy")
+    witness_setting=os.environ.get("ASSISTX_GRAPH_REQUIRE_WITNESS","0").strip()
+    tpm_setting=os.environ.get("ASSISTX_GRAPH_REQUIRE_TPM_WITNESS","0").strip()
+    if witness_setting not in ("0","1"):
+        raise PlanRejected("invalid ASSISTX_GRAPH_REQUIRE_WITNESS setting")
+    if tpm_setting not in ("0","1"):
+        raise PlanRejected("invalid ASSISTX_GRAPH_REQUIRE_TPM_WITNESS setting")
+    require_witness=require_witness or witness_setting=="1"
+    require_tpm_witness=tpm_setting=="1"
+    if checkpoint is not None and getattr(checkpoint,"witness",None) is not None:
+        require_witness=True
+    if require_tpm_witness and (checkpoint is None
+            or getattr(checkpoint,"witness",None) is None
+            or getattr(checkpoint.witness,"require_tpm_anchor",False) is not True):
+        raise PlanRejected("production graph execution requires a TPM hardware-anchor witness")
+    if require_witness and (checkpoint is None
+            or getattr(checkpoint,"witness",None) is None
+            or getattr(checkpoint,"broker_refusal_verifier",None) is None):
+        raise PlanRejected("qualified graph execution requires external witness and pinned broker refusal verifier")
     if (not isinstance(contract,Contract) or not isinstance(plan,PartitionPlan)
         or type(parallel) is not int or not 1<=parallel<=4 or type(seconds) is not int
         or not 10<=seconds<=1800 or not isinstance(profiles,(tuple,list)) or len(profiles)!=1
@@ -326,6 +355,9 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
             or identity["model_identifier_sha256"]!=_sha(profiles[0].model)
             or identity["model_artifact_fingerprint"]!=model_artifact_fingerprint
             or identity["tokenizer_identity"]!=plan.tokenizer_identity
+            or (checkpoint.witness is not None and identity.get("witness")!=checkpoint.witness.identity())
+            or (checkpoint.broker_refusal_verifier is not None
+                and identity.get("broker_refusal_verifier")!=checkpoint.broker_refusal_verifier.identity())
             or identity["task_ids"]!=[f.work.task_id for f in plan.fragments]):
             raise PlanRejected("partition checkpoint identity mismatch")
         try:checkpoint_states=checkpoint.snapshot()
@@ -394,7 +426,7 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
         if (not current() or n!=f.prompt_tokens or sequence!=f.token_sequence_sha256):
             raise PlanRejected("partition tokenizer identity drift")
         return n
-    def record_pre_dispatch_refusal(task_id,refusal):
+    def record_pre_dispatch_refusal(task_id,refusal,*,attempt_id=None,request_sha256=None):
         certified=(refusal.task_id==task_id
             and refusal.plan_sha256==plan.plan_sha256
             and refusal.profile_id==plan.profile_id
@@ -403,16 +435,35 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
             and isinstance(refusal.receipt_id,str)
             and re.fullmatch(r"[A-Za-z0-9_.:-]{16,256}",refusal.receipt_id)
             and isinstance(refusal.reason,str) and 0<len(refusal.reason)<=128)
+        refusal_body=None
+        if checkpoint is not None and checkpoint.witness is not None:
+            expected={"task_id":task_id,"plan_sha256":plan.plan_sha256,
+                "profile_id":plan.profile_id,"attempt_id":attempt_id,
+                "request_sha256":request_sha256}
+            try:
+                refusal_body=checkpoint.broker_refusal_verifier.verify(
+                    refusal.certificate,expected=expected,now_ms=clock())
+                certified=(certified
+                    and refusal_body["certificate_id"]==refusal.receipt_id
+                    and refusal_body["reason"]==refusal.reason)
+            except Exception:
+                certified=False
+        elif refusal.certificate is not None:
+            certified=False
         with pre_dispatch_receipt_lock:
             if refusal.receipt_id in pre_dispatch_receipts:certified=False
             elif certified:pre_dispatch_receipts.add(refusal.receipt_id)
         if not certified:
             dispatch_states[task_id]="ambiguous"
             if checkpoint is not None:checkpoint.mark_ambiguous(task_id,"uncertified_pre_dispatch_refusal")
-            raise PlanRejected("pre-dispatch refusal receipt failed identity or uniqueness checks")
+            raise PlanRejected("pre-dispatch refusal receipt failed authentication, identity or uniqueness checks")
         dispatch_states[task_id]="not_dispatched"
         if checkpoint is not None:
-            checkpoint.mark_not_dispatched(task_id,refusal.reason,receipt_id=refusal.receipt_id)
+            if checkpoint.witness is not None:
+                checkpoint.mark_not_dispatched(task_id,refusal.reason,
+                    refusal_certificate=refusal.certificate)
+            else:
+                checkpoint.mark_not_dispatched(task_id,refusal.reason,receipt_id=refusal.receipt_id)
 
     def guarded_broker(profile,planned,deadline):
         nonlocal active,max_active
@@ -428,16 +479,38 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
                 checkpoint.mark_not_dispatched(task_id,"dispatch_budget_unavailable")
             dispatch_states[task_id]="not_dispatched"
             raise PlanRejected("partition dispatch budget unavailable")
+        fragment=by_task[task_id]
+        target=getattr(broker,"target",None)
+        pin=getattr(target,"pin",None)
+        request_identity={"task_id":task_id,"plan_sha256":plan.plan_sha256,
+            "profile_id":profile.profile_id,"model":profile.model,
+            "model_artifact_fingerprint":model_artifact_fingerprint,
+            "runtime_instance_id":getattr(pin,"runtime_instance_id",None),
+            "runtime_generation":getattr(target,"generation",None),
+            "prompt_sha256":fragment.prompt_sha256,
+            "token_sequence_sha256":fragment.token_sequence_sha256,
+            "prompt_tokens":fragment.prompt_tokens,
+            "output_tokens":fragment.work.output_tokens}
+        request_sha256=hashlib.sha256(canonical(request_identity)).hexdigest()
+        attempt_id=secrets.token_hex(16)
+        broker_planned=(BrokerAttempt(planned.work,planned.prompt_tokens,attempt_id,
+            request_sha256,plan.plan_sha256,fragment.prompt_sha256,
+            fragment.token_sequence_sha256)
+            if checkpoint is not None and checkpoint.witness is not None else planned)
         if checkpoint is not None:
-            # FULL-synchronous write-ahead fence before any network request.
-            checkpoint.mark_in_flight(task_id)
+            # FULL-synchronous local commit plus external CAS before any network request.
+            if checkpoint.witness is not None:
+                checkpoint.mark_in_flight(task_id,attempt_id=attempt_id,request_sha256=request_sha256)
+            else:
+                checkpoint.mark_in_flight(task_id)
         with parallel_lock:
             active+=1;max_active=max(max_active,active)
         dispatch_states[task_id]="in_flight"
         try:
-            try:r=broker(profile,planned,deadline)
+            try:r=broker(profile,broker_planned,deadline)
             except PreDispatchRefusal as refusal:
-                record_pre_dispatch_refusal(task_id,refusal)
+                record_pre_dispatch_refusal(task_id,refusal,
+                    attempt_id=attempt_id,request_sha256=request_sha256)
                 raise
             except Exception as exc:
                 receipt=getattr(exc,"pre_dispatch_receipt",None)
@@ -449,13 +522,26 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
                         or receipt.generation!=getattr(target,"generation",None)
                         or receipt.model_artifact_fingerprint!=pin.artifact_fingerprint):
                         dispatch_states[task_id]="ambiguous"
-                        if checkpoint is not None:checkpoint.mark_ambiguous(task_id,"broker_pre_dispatch_runtime_mismatch")
+                        if checkpoint is not None:
+                            checkpoint.mark_ambiguous(task_id,"broker_pre_dispatch_runtime_mismatch")
                         raise PlanRejected("broker pre-dispatch receipt runtime identity mismatch") from exc
+                    if checkpoint is not None and checkpoint.witness is not None:
+                        if (receipt.attempt_id!=attempt_id
+                            or receipt.request_sha256!=request_sha256
+                            or receipt.plan_sha256!=plan.plan_sha256
+                            or receipt.refusal_certificate is None):
+                            dispatch_states[task_id]="ambiguous"
+                            checkpoint.mark_ambiguous(task_id,"unsigned_or_unbound_broker_refusal")
+                            raise PlanRejected(
+                                "witnessed execution requires an attempt-bound signed broker refusal"
+                            ) from exc
                     refusal=PreDispatchRefusal(task_id=receipt.task_id,
                         plan_sha256=plan.plan_sha256,profile_id=receipt.profile_id,
                         model_artifact_fingerprint=receipt.model_artifact_fingerprint,
-                        receipt_id=receipt.receipt_id,reason=receipt.reason)
-                    record_pre_dispatch_refusal(task_id,refusal)
+                        receipt_id=receipt.receipt_id,reason=receipt.reason,
+                        certificate=receipt.refusal_certificate)
+                    record_pre_dispatch_refusal(task_id,refusal,
+                        attempt_id=attempt_id,request_sha256=request_sha256)
                     raise refusal from exc
                 dispatch_states[task_id]="ambiguous"
                 if checkpoint is not None:checkpoint.mark_ambiguous(task_id,type(exc).__name__)
@@ -614,7 +700,8 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
                 "reviewer_id":item[2].reviewer_id if item and item[2] else None,
                 "slot_receipt":result.get("slot_receipt"),
                 "dispatch_state":dispatch_states[f.work.task_id],
-                "safe_to_retry_without_duplicate_inference":dispatch_states[f.work.task_id] in ("not_started","not_dispatched"),
+                "safe_to_retry_without_duplicate_inference":(
+                    dispatch_states[f.work.task_id] in ("not_started","not_dispatched")),
                 "prompt_tokens":result.get("prompt_tokens"),
                 "completion_tokens":result.get("completion_tokens")})
             continue
@@ -626,7 +713,8 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
             "result":parsed,"review_receipt_id":review.receipt_id,"reviewer_id":review.reviewer_id,
             "slot_receipt":result.get("slot_receipt"),
             "dispatch_state":dispatch_states[f.work.task_id],
-            "safe_to_retry_without_duplicate_inference":dispatch_states[f.work.task_id] in ("not_started","not_dispatched"),
+            "safe_to_retry_without_duplicate_inference":(
+                dispatch_states[f.work.task_id] in ("not_started","not_dispatched")),
             "prompt_tokens":result.get("prompt_tokens"),
             "completion_tokens":result.get("completion_tokens")})
     aggregate_review_retryable=False

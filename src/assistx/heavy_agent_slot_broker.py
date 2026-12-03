@@ -5,24 +5,26 @@ mediate every upstream request through this broker. Do not mix with the
 legacy runtime-wide broker. Upstream must route to the exact physical slot,
 enforce the absolute deadline and independently attest terminal identity.
 """
-from contextlib import contextmanager
-from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import stat
-from threading import Event, Thread
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event, Thread
 from uuid import uuid4
 
-from .heavy_agent_supervisor import Completion,BrokerPreDispatchReceipt
-from .lfm3_admitted_runner import AdmissionUnavailable
+from .fleet_resource_slot_ledger import SlotLeaseDenied
 from .heavy_agent_capacity import select_profiles
 from .heavy_agent_drain import check_drain
-from .fleet_resource_slot_ledger import SlotLeaseDenied
+from .heavy_agent_graph_witness import issue_broker_refusal_certificate
+from .heavy_agent_supervisor import BrokerAttempt, BrokerPreDispatchReceipt, Completion
+from .lfm3_admitted_runner import AdmissionUnavailable
+from .lfm3_sensorgraph_evidence import canonical
 
 _HEARTBEAT = 5.0
 _LEASE_MS = 25000
@@ -45,7 +47,9 @@ class Terminal:
     reasoning_tokens: int = 0
 
 class HeavySlotBroker:
-    def __init__(self,ledger,directory,profile,target,authorize,upstream,*,resource_guard=None):
+    def __init__(self,ledger,directory,profile,target,authorize,upstream,*,resource_guard=None,
+                 refusal_signer=None,refusal_broker_id=None,refusal_epoch=None,
+                 refusal_validity_ms=30_000,clock_ms=None):
         self.ledger=ledger
         self.root=Path(directory)
         self.profile=profile
@@ -53,6 +57,20 @@ class HeavySlotBroker:
         self.authorize=authorize
         self.upstream=upstream
         self.resource_guard=resource_guard
+        self.refusal_signer=refusal_signer
+        self.refusal_broker_id=refusal_broker_id
+        self.refusal_epoch=refusal_epoch
+        self.refusal_validity_ms=refusal_validity_ms
+        self.clock_ms=clock_ms or (lambda:int(time.time()*1000))
+        if refusal_signer is not None and (
+                not callable(getattr(refusal_signer,"sign",None))
+                or not isinstance(refusal_broker_id,str) or not refusal_broker_id
+                or type(refusal_epoch) is not int or refusal_epoch<1
+                or type(refusal_validity_ms) is not int
+                or not 1_000<=refusal_validity_ms<=900_000):
+            raise AdmissionUnavailable("invalid broker refusal signing configuration")
+        if refusal_signer is None and (refusal_broker_id is not None or refusal_epoch is not None):
+            raise AdmissionUnavailable("incomplete broker refusal signing configuration")
         self.prefix=hashlib.sha256(ledger.runtime_id.encode()).hexdigest()
         if (not callable(resource_guard) or not self.root.is_absolute() or profile.model!=target.provider_model
             or profile.measured_slots!=ledger.capacity
@@ -123,6 +141,30 @@ class HeavySlotBroker:
                 os.close(lock)
                 raise AdmissionUnavailable("unresolved physical slot")
 
+    def _signed_pre_dispatch_receipt(self,profile,planned,error):
+        if self.refusal_signer is None or not isinstance(planned,BrokerAttempt):
+            return None
+        try:
+            certificate=issue_broker_refusal_certificate(
+                self.refusal_signer,broker_id=self.refusal_broker_id,
+                broker_epoch=self.refusal_epoch,attempt_id=planned.attempt_id,
+                request_sha256=planned.request_sha256,plan_sha256=planned.plan_sha256,
+                task_id=planned.work.task_id,profile_id=profile.profile_id,
+                reason=type(error).__name__,issued_at_ms=self.clock_ms(),
+                validity_ms=self.refusal_validity_ms)
+            body=certificate["body"]
+            return BrokerPreDispatchReceipt(
+                task_id=planned.work.task_id,profile_id=profile.profile_id,
+                model_artifact_fingerprint=self.target.pin.artifact_fingerprint,
+                runtime_instance_id=self.target.pin.runtime_instance_id,
+                generation=self.target.generation,receipt_id=body["certificate_id"],
+                reason=body["reason"],attempt_id=planned.attempt_id,
+                request_sha256=planned.request_sha256,plan_sha256=planned.plan_sha256,
+                refusal_certificate=certificate)
+        except Exception:
+            # A signing failure is not proof of refusal; callers must HOLD.
+            return None
+
     def __call__(self,profile,planned,deadline):
         w=planned.work
         if (profile!=self.profile or type(planned.prompt_tokens) is not int
@@ -131,9 +173,32 @@ class HeavySlotBroker:
             or planned.prompt_tokens+w.output_tokens+1024>profile.measured_context_per_slot
             or not isinstance(w.prompt,str) or not w.prompt.strip()
             or len(w.prompt.encode())>8*1024*1024
-            or time.monotonic()>=deadline):
+            or time.monotonic()>=deadline
+            or isinstance(planned,BrokerAttempt) and (
+                not re.fullmatch(r"[0-9a-f]{32}",planned.attempt_id)
+                or not re.fullmatch(r"[0-9a-f]{64}",planned.request_sha256)
+                or not re.fullmatch(r"[0-9a-f]{64}",planned.plan_sha256)
+                or not re.fullmatch(r"[0-9a-f]{64}",planned.prompt_sha256)
+                or not re.fullmatch(r"[0-9a-f]{64}",planned.token_sequence_sha256)
+                or hashlib.sha256(w.prompt.encode()).hexdigest()!=planned.prompt_sha256
+                or hashlib.sha256(canonical({
+                    "task_id":w.task_id,"plan_sha256":planned.plan_sha256,
+                    "profile_id":profile.profile_id,"model":profile.model,
+                    "model_artifact_fingerprint":self.target.pin.artifact_fingerprint,
+                    "runtime_instance_id":self.target.pin.runtime_instance_id,
+                    "runtime_generation":self.target.generation,
+                    "prompt_sha256":planned.prompt_sha256,
+                    "token_sequence_sha256":planned.token_sequence_sha256,
+                    "prompt_tokens":planned.prompt_tokens,
+                    "output_tokens":w.output_tokens})).hexdigest()!=planned.request_sha256)):
             raise AdmissionUnavailable("invalid specialist work")
-        self._current()
+        try:
+            self._current()
+        except Exception as exc:
+            receipt=self._signed_pre_dispatch_receipt(profile,planned,exc)
+            if receipt is not None:
+                exc.pre_dispatch_receipt=receipt
+            raise
         call=uuid4().hex
         with self._directory() as fd:
             lock=None
@@ -236,16 +301,21 @@ class HeavySlotBroker:
                 # The flag changes immediately before the upstream call.
                 # Only failures before that boundary receive a typed receipt.
                 if not dispatched:
-                    try:
-                        exc.pre_dispatch_receipt=BrokerPreDispatchReceipt(
-                            task_id=w.task_id,profile_id=profile.profile_id,
-                            model_artifact_fingerprint=self.target.pin.artifact_fingerprint,
-                            runtime_instance_id=self.target.pin.runtime_instance_id,
-                            generation=self.target.generation,
-                            receipt_id="broker-pre-dispatch-"+call,
-                            reason=type(exc).__name__)
-                    except Exception:
-                        pass
+                    receipt=self._signed_pre_dispatch_receipt(profile,planned,exc)
+                    if receipt is None and self.refusal_signer is None:
+                        try:
+                            receipt=BrokerPreDispatchReceipt(
+                                task_id=w.task_id,profile_id=profile.profile_id,
+                                model_artifact_fingerprint=self.target.pin.artifact_fingerprint,
+                                runtime_instance_id=self.target.pin.runtime_instance_id,
+                                generation=self.target.generation,
+                                receipt_id="broker-pre-dispatch-"+call,
+                                reason=type(exc).__name__)
+                        except Exception:
+                            receipt=None
+                    if receipt is not None:
+                        try:exc.pre_dispatch_receipt=receipt
+                        except Exception:pass
                 raise
             finally:
                 stop.set()

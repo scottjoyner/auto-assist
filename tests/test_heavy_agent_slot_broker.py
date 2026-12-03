@@ -1,30 +1,41 @@
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-import sqlite3
-from threading import Barrier,Event
-import time
+from threading import Barrier, Event
+
 import pytest
+
 from assistx.fleet_resource_slot_ledger import FencedSlotLedger
 from assistx.heavy_agent_capacity import Profile
-from assistx.heavy_agent_supervisor import Work,Planned
-from assistx.heavy_agent_slot_broker import HeavySlotBroker,Terminal
-from assistx.lfm3_admitted_runner import RuntimePin,AdmittedTarget,AdmissionUnavailable
+from assistx.heavy_agent_slot_broker import HeavySlotBroker, Terminal
+from assistx.heavy_agent_supervisor import Planned, Work
+from assistx.lfm3_admitted_runner import AdmissionUnavailable, AdmittedTarget, RuntimePin
 
 P=Profile("profile","model",65536,32768,2,20*2**30,99,100,5.,10.,True,True,True)
 W=Planned(Work("job","engineering","synthetic prompt",4096),2000)
-@pytest.fixture
-def setup(tmp_path):
-    d=tmp_path/"private";d.mkdir(mode=0o700)
+def _make_slot_setup(root):
+    d=root/"private";d.mkdir(mode=0o700,exist_ok=True)
     db=d/"slots.db";now=int(time.time()*1000)
     with sqlite3.connect(db) as c:
-        c.execute("CREATE TABLE resource_grant (id INTEGER PRIMARY KEY,runtime_id TEXT,generation INTEGER,capacity INTEGER,owner_receipt_sha256 TEXT,expires_at_ms INTEGER,status TEXT,clock_highwater_ms INTEGER)")
-        c.execute("CREATE TABLE resource_slot (slot INTEGER PRIMARY KEY,fence_epoch INTEGER,token_sha256 TEXT,task_id TEXT,claim_id TEXT,lease_expires_at_ms INTEGER)")
+        c.execute("""CREATE TABLE resource_grant (
+            id INTEGER PRIMARY KEY,runtime_id TEXT,generation INTEGER,capacity INTEGER,
+            owner_receipt_sha256 TEXT,expires_at_ms INTEGER,status TEXT,clock_highwater_ms INTEGER
+        )""")
+        c.execute("""CREATE TABLE resource_slot (
+            slot INTEGER PRIMARY KEY,fence_epoch INTEGER,token_sha256 TEXT,
+            task_id TEXT,claim_id TEXT,lease_expires_at_ms INTEGER
+        )""")
         c.execute("INSERT INTO resource_grant VALUES (1,'r1',7,2,?,?,'active',?)",("a"*64,now+120000,now))
         c.executemany("INSERT INTO resource_slot VALUES (?,0,NULL,NULL,NULL,0)",[(0,),(1,)])
     db.chmod(0o600)
     l=FencedSlotLedger(db,runtime_id="r1",generation=7,capacity=2,owner_receipt_sha256="a"*64)
     t=AdmittedTarget(RuntimePin("node","r1","m1","sha256:"+"b"*64),"model",7,now+60000)
     return l,d,t
+
+@pytest.fixture
+def setup(tmp_path):
+    return _make_slot_setup(tmp_path)
 def reply(t,call,slot,epoch,planned,deadline):
     return Terminal(call,t.pin.runtime_instance_id,t.generation,slot,epoch,t.provider_model,
                     "specialist answer",planned.prompt_tokens,50,"stop",True,False)
@@ -65,7 +76,9 @@ def test_renewal_during_inference(setup,monkeypatch):
     before=[]
     def up(*args):
         with sqlite3.connect(setup[0].path) as c:
-            before.append(c.execute("SELECT lease_expires_at_ms FROM resource_slot WHERE slot=?",(args[2],)).fetchone()[0])
+            before.append(c.execute(
+                "SELECT lease_expires_at_ms FROM resource_slot WHERE slot=?",(args[2],)
+            ).fetchone()[0])
         time.sleep(.10)
         with sqlite3.connect(setup[0].path) as c:
             after=c.execute("SELECT lease_expires_at_ms FROM resource_slot WHERE slot=?",(args[2],)).fetchone()[0]
@@ -122,7 +135,8 @@ def test_strict_terminal_output_contract(setup,changes):
     {"reasoning_present":True,"reasoning_isolated":False,"reasoning_tokens":20},
     {"reasoning_present":True,"reasoning_isolated":True,"reasoning_tokens":0},
     {"reasoning_present":True,"reasoning_isolated":True,"reasoning_tokens":50},
-    {"reasoning_present":True,"reasoning_isolated":True,"reasoning_tokens":20,"content":"<analysis>hidden</analysis> answer"},
+    {"reasoning_present":True,"reasoning_isolated":True,"reasoning_tokens":20,
+     "content":"<analysis>hidden</analysis> answer"},
 ])
 def test_isolated_profile_never_accepts_unattested_or_inline_reasoning(setup,changes):
     l,d,t=setup
@@ -133,11 +147,12 @@ def test_isolated_profile_never_accepts_unattested_or_inline_reasoning(setup,cha
     assert not list(d.glob("*.inflight"))
 
 def test_workflow_uses_real_ledger_with_parallel_isolated_workers(setup):
-    from assistx.heavy_agent_workflow import run_workflow
-    from assistx.heavy_agent_context import Assignment,Evidence
-    from assistx.heavy_agent_delivery import DeliveryStore,Review
-    from assistx.heavy_agent_task_contract import Contract,Requirement,Observation,EffectAudit
     import hashlib
+
+    from assistx.heavy_agent_context import Assignment, Evidence
+    from assistx.heavy_agent_delivery import DeliveryStore, Review
+    from assistx.heavy_agent_task_contract import Contract, EffectAudit, Observation, Requirement
+    from assistx.heavy_agent_workflow import run_workflow
     l,d,t=setup
     p=replace(P,profile_id="isolated",reasoning_mode="isolated")
     c=Contract("Review two evidence records without deployment",(
@@ -234,6 +249,7 @@ def test_resource_guard_revocation_during_inference_quarantines_slot(setup,monke
 
 def test_shared_maintenance_drain_waits_for_inflight_and_blocks_both_brokers(setup):
     from threading import Event
+
     from assistx.heavy_agent_drain import Drain
     from assistx.lfm3_fenced_broker import FencedBroker
     l,d,t=setup

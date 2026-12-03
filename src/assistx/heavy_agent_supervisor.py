@@ -4,12 +4,14 @@ Trusted callers supply tasks and a qualified profile; an owner-mediated broker
 must enforce leases, deadlines, exact runtime identity and physical slot custody.
 This module never opens endpoints or grants execution authority.
 """
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Callable
-from .heavy_agent_capacity import Profile, select_profiles
+
+from .heavy_agent_capacity import select_profiles
+
 
 class PlanRejected(ValueError):
     pass
@@ -45,6 +47,10 @@ class BrokerPreDispatchReceipt:
     receipt_id: str
     reason: str
     request_sent: bool = False
+    attempt_id: str | None = None
+    request_sha256: str | None = None
+    plan_sha256: str | None = None
+    refusal_certificate: dict | None = None
 
     def __post_init__(self):
         if (not isinstance(self.task_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}",self.task_id)
@@ -56,13 +62,39 @@ class BrokerPreDispatchReceipt:
             or not isinstance(self.receipt_id,str)
             or not re.fullmatch(r"[A-Za-z0-9_.:-]{16,256}",self.receipt_id)
             or not isinstance(self.reason,str) or not self.reason or len(self.reason)>128
-            or self.request_sent is not False):
+            or self.request_sent is not False
+            or self.attempt_id is not None and not re.fullmatch(r"[0-9a-f]{32}",self.attempt_id)
+            or self.request_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}",self.request_sha256)
+            or self.plan_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}",self.plan_sha256)
+            or self.refusal_certificate is not None and (
+                not isinstance(self.refusal_certificate,dict)
+                or set(self.refusal_certificate)!={"body","signature"}
+                or not isinstance(self.refusal_certificate.get("body"),dict)
+                or not isinstance(self.refusal_certificate.get("signature"),str)
+                or self.attempt_id is None or self.request_sha256 is None or self.plan_sha256 is None)):
             raise ValueError("invalid broker pre-dispatch receipt")
 
 @dataclass(frozen=True)
 class Planned:
     work: Work
     prompt_tokens: int
+
+@dataclass(frozen=True)
+class BrokerAttempt(Planned):
+    """Attempt identity propagated unchanged to the owner-mediated broker."""
+    attempt_id: str
+    request_sha256: str
+    plan_sha256: str
+    prompt_sha256: str
+    token_sequence_sha256: str
+
+    def __post_init__(self):
+        if (not re.fullmatch(r"[0-9a-f]{32}",self.attempt_id)
+            or not re.fullmatch(r"[0-9a-f]{64}",self.request_sha256)
+            or not re.fullmatch(r"[0-9a-f]{64}",self.plan_sha256)
+            or not re.fullmatch(r"[0-9a-f]{64}",self.prompt_sha256)
+            or not re.fullmatch(r"[0-9a-f]{64}",self.token_sequence_sha256)):
+            raise ValueError("invalid broker attempt identity")
 
 def prepare(work, profiles, count_tokens: Callable, *, parallel, vram_bytes,
             reserve_bytes, context_reserve=1024):

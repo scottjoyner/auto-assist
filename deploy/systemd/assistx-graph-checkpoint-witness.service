@@ -1,0 +1,52 @@
+[Unit]
+Description=AssistX TPM-anchored graph checkpoint witness
+Documentation=file:/opt/assistx/docs/GRAPH_CHECKPOINT_WITNESS_DEPLOYMENT.md
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+RequiresMountsFor=/opt/assistx /var/lib/graph-witness
+
+[Service]
+Type=simple
+User=graph-witness
+Group=graph-witness
+SupplementaryGroups=tss
+WorkingDirectory=/opt/assistx
+EnvironmentFile=/etc/assistx-witness/witness.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+StateDirectory=graph-witness
+StateDirectoryMode=0700
+UMask=0077
+
+ExecStart=/usr/bin/python3 /opt/assistx/scripts/graph_checkpoint_witness_service.py --directory /var/lib/graph-witness --host ${WITNESS_BIND_IP} --port ${WITNESS_PORT} --tls-cert /etc/assistx-witness/tls/server.crt --tls-key /etc/assistx-witness/tls/server.key --client-ca /etc/assistx-witness/tls/client-ca.crt --allowed-client-sha256 ${EXECUTOR_CLIENT_CERT_SHA256} --tpm-extend-index ${TPM_EXTEND_INDEX} --tpm-extend-auth-file /etc/assistx-witness/index-auth/tpm-extend-index.auth --tpm-extend-device /dev/tpmrm0
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+# Fail closed to loopback until the operator substitutes the single executor
+# Tailscale address after verifying it independently.
+IPAddressAllow=127.0.0.1/32
+SystemCallArchitectures=native
