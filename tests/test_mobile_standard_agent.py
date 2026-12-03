@@ -162,3 +162,100 @@ def test_admission_revocation_is_503_not_provider_error():
     assert r.status_code==503
     assert r.json()["detail"]["error"]=="standard_agent_admission_unavailable"
     assert "internal" not in r.text
+
+
+LOCATION_CAPS = "/api/v1/agent/standard/location/capabilities"
+LOCATION_PATH = "/api/v1/agent/standard/location/responses"
+
+
+def location_app(runner=None, authorize=None, ready=None):
+    a = FastAPI()
+    router = APIRouter()
+    def auth(request, credentials):
+        raise HTTPException(401)
+    register_mobile_agent_routes(router, auth, location_runner=runner,
+                                 location_authorize=authorize, location_ready=ready)
+    a.include_router(router)
+    return a
+
+
+def location_payload(**changes):
+    import time
+    import uuid
+    return dict({
+        "schema_version": "agent-location-request.v1", "request_id": uuid.uuid4().hex,
+        "device_handle": "device:v1:" + "a" * 32, "observed_at_ms": int(time.time() * 1000),
+        "query": "Am I at work?", "evidence": {"tool": "location.resolve", "fixState": "available",
+            "freshnessSeconds": 5, "placeState": "provisionalMatch", "placeCategory": "work"},
+    }, **changes)
+
+
+def test_location_default_disabled_and_v1_unchanged(monkeypatch):
+    monkeypatch.setenv("KIPNERTER_STANDARD_LOCATION_CANARY", "1")
+    c = TestClient(location_app())
+    assert c.get(LOCATION_CAPS, headers=HEADER).json()["available"] is False
+    assert c.post(LOCATION_PATH, headers=HEADER, json=location_payload()).status_code == 503
+    assert c.post(PATH, headers=HEADER, json={"query":"Hi", "evidence":{}}).status_code == 422
+
+
+def test_location_explicit_authorization_and_replay_hook(monkeypatch):
+    monkeypatch.setenv("KIPNERTER_STANDARD_LOCATION_CANARY", "1")
+    seen, calls = set(), []
+    def authorize(request, owner, body):
+        if owner != "operator@example.test" or request.headers.get("x-fixture-proof") != "valid":
+            return False
+        if body is None:
+            return True
+        if body.device_handle != "device:v1:" + "a"*32 or body.request_id in seen:
+            return False
+        seen.add(body.request_id)
+        return True
+    def run(body):
+        calls.append(body)
+        return reply(body.query)
+    c = TestClient(location_app(run, authorize, lambda: True))
+    headers = {**HEADER, "x-fixture-proof": "valid"}
+    assert c.get(LOCATION_CAPS, headers=HEADER).json()["available"] is False
+    assert c.get(LOCATION_CAPS, headers=headers).json()["available"] is True
+    body = location_payload()
+    assert c.post(LOCATION_PATH, headers=HEADER, json=body).status_code == 403
+    assert c.post(LOCATION_PATH, headers=headers, json=location_payload(device_handle="device:v1:"+"b"*32)).status_code == 403
+    response = c.post(LOCATION_PATH, headers=headers, json=body)
+    assert response.status_code == 200
+    assert response.json()["request_id"] == body["request_id"]
+    assert response.json()["evidence_source"] == "client_unverified"
+    assert response.headers["cache-control"] == "no-store"
+    assert c.post(LOCATION_PATH, headers=headers, json=body).status_code == 403
+    assert len(calls) == 1
+
+
+def test_location_rejects_scope_privacy_stale_and_duplicate_fields(monkeypatch):
+    import json
+    monkeypatch.setenv("KIPNERTER_STANDARD_LOCATION_CANARY", "1")
+    c = TestClient(location_app(lambda _: pytest.fail("must not execute"), lambda *_: True, lambda: True))
+    initial = location_payload()
+    bad = [
+        location_payload(query="Repeat am I at work?"),
+        location_payload(observed_at_ms=0),
+        location_payload(evidence={**initial["evidence"], "latitude": 1}),
+        location_payload(evidence={**initial["evidence"], "freshnessSeconds": 121}),
+        location_payload(evidence={**initial["evidence"], "fixState": "unauthorized"}),
+        location_payload(evidence={**initial["evidence"], "placeState": "ambiguous"}),
+        location_payload(evidence={"tool":"location.sync_health", "serverPersistenceVerified":True}),
+    ]
+    for body in bad:
+        response = c.post(LOCATION_PATH, headers=HEADER, json=body)
+        assert response.status_code == 422
+        assert "latitude" not in response.text
+    raw = json.dumps(initial).replace('"query":', '"query":"wrong","query":', 1)
+    assert c.post(LOCATION_PATH, headers={**HEADER,"Content-Type":"application/json"}, content=raw).status_code == 422
+
+
+def test_location_runner_cannot_claim_independent_verification(monkeypatch):
+    monkeypatch.setenv("KIPNERTER_STANDARD_LOCATION_CANARY", "1")
+    def run(body):
+        result = reply(body.query)
+        result["verification"] = {"status":"verified","scope":"inclusive_integer_sum","reason":None}
+        return result
+    c = TestClient(location_app(run, lambda *_: True, lambda: True))
+    assert c.post(LOCATION_PATH, headers=HEADER, json=location_payload()).status_code == 502

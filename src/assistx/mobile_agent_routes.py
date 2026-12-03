@@ -18,7 +18,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 import httpx
 
-from .mobile_standard_agent import StandardAgentRequest, StandardAgentResponse
+from .mobile_standard_agent import StandardAgentRequest, StandardAgentResponse, StandardLocationRequest
 from .lfm3_admitted_runner import AdmissionUnavailable
 from .heavy_task_queue import QueueConflict, QueueUnavailable
 
@@ -669,6 +669,9 @@ def register_mobile_agent_routes(
     standard_runner: Callable[[str], dict] | None = None,
     standard_ready: Callable[[], bool] | None = None,
     heavy_queue=None, heavy_ready: Callable[[], bool] | None = None,
+    location_runner: Callable[[StandardLocationRequest], dict] | None = None,
+    location_authorize: Callable[[Request, str, StandardLocationRequest | None], bool] | None = None,
+    location_ready: Callable[[], bool] | None = None,
 ) -> None:
     # Process-local single-flight gate. Held by the worker thread until it
     # actually finishes, even if the HTTP client disconnects.
@@ -742,6 +745,102 @@ def register_mobile_agent_routes(
         result = await asyncio.to_thread(execute)
         return JSONResponse(content=result.model_dump(mode="json"),
                             headers={"Cache-Control": "no-store"})
+
+    # Independent opt-in contract. A trusted installer must provide BOTH a
+    # device authorization/replay verifier and an admission-aware runner.
+    # The verifier must bind the authenticated login, enrolled device, exact
+    # request/evidence and single-use nonce; never trust device_handle alone.
+    def location_enabled() -> bool:
+        if (location_runner is None or location_authorize is None or location_ready is None
+                or os.getenv("KIPNERTER_STANDARD_LOCATION_CANARY", "").strip() != "1"):
+            return False
+        try:
+            return location_ready() is True
+        except Exception:
+            return False
+
+    def location_owner(request: Request) -> str:
+        standard_identity(request)
+        identity = _tailnet_identity(request)
+        assert identity is not None
+        return identity[0].lower()
+
+    def location_allowed(request: Request, owner: str, body: StandardLocationRequest | None) -> bool:
+        try:
+            return location_authorize is not None and location_authorize(request, owner, body) is True
+        except Exception:
+            return False
+
+    @router.get("/api/v1/agent/standard/location/capabilities", tags=["kipnerter-mobile"])
+    def standard_location_capabilities(request: Request, user: str = Depends(mobile_auth)):
+        owner = location_owner(request)
+        available = location_enabled() and location_allowed(request, owner, None)
+        return JSONResponse(content={
+            "schema_version": "agent-location-request.v1", "available": available,
+            "response_path": "/api/v1/agent/standard/location/responses",
+            "evidence_source": "client_unverified", "max_age_ms": 30000,
+            "read_only": True, "streaming": False,
+        }, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/v1/agent/standard/location/responses", tags=["kipnerter-mobile"])
+    async def standard_location_response(request: Request, user: str = Depends(mobile_auth)):
+        owner = location_owner(request)
+        if not location_enabled():
+            raise HTTPException(503, detail={"error": "standard_location_disabled"})
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise HTTPException(415, detail={"error": "standard_location_content_type"})
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 4096:
+                raise HTTPException(413, detail={"error": "standard_location_too_large"})
+            raw.extend(chunk)
+        try:
+            # Reject duplicate keys rather than relying on a last-wins parser.
+            def unique_object(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate field")
+                    result[key] = value
+                return result
+            body = StandardLocationRequest.model_validate(json.loads(raw, object_pairs_hook=unique_object))
+        except (ValueError, TypeError, RecursionError):
+            raise HTTPException(422, detail={"error": "standard_location_invalid_request"}) from None
+        if not body.is_fresh(int(time.time() * 1000)):
+            raise HTTPException(422, detail={"error": "standard_location_stale"})
+
+        def execute_location():
+            if not standard_lock.acquire(blocking=False):
+                raise HTTPException(429, detail={"error": "standard_agent_busy"})
+            try:
+                current_owner = location_owner(request)
+                if current_owner != owner or not location_enabled():
+                    raise HTTPException(503, detail={"error": "standard_location_disabled"})
+                if not body.is_fresh(int(time.time() * 1000)):
+                    raise HTTPException(422, detail={"error": "standard_location_stale"})
+                if not location_allowed(request, owner, body):
+                    raise HTTPException(403, detail={"error": "standard_location_not_authorized"})
+                try:
+                    assert location_runner is not None
+                    result = StandardAgentResponse.model_validate(location_runner(body))
+                    # A location answer cannot gain an independent verification
+                    # label or claim execution of unrelated fleet tools.
+                    if result.verification.status != "not_checked" or result.activity:
+                        raise ValueError("location receipt must remain unverified")
+                    return result
+                except AdmissionUnavailable:
+                    raise HTTPException(503, detail={"error": "standard_location_admission_unavailable"}) from None
+                except Exception:
+                    raise HTTPException(502, detail={"error": "standard_location_invalid_response"}) from None
+            finally:
+                standard_lock.release()
+
+        result = await asyncio.to_thread(execute_location)
+        return JSONResponse(content={
+            "schema_version": "agent-location-response.v1",
+            "request_id": body.request_id, "evidence_source": "client_unverified",
+            "tool": body.evidence.tool, "response": result.model_dump(mode="json"),
+        }, headers={"Cache-Control": "no-store"})
 
     def heavy_owner(request: Request) -> str:
         standard_identity(request)

@@ -87,3 +87,98 @@ class StandardAgentResponse(StrictWire):
             raise ValueError("verification scope required")
         final_answer(json.dumps({"answer": self.answer}))
         return self
+
+
+# Separate location-aware protocol. v1 query-only request/response are unchanged.
+# Client observations are unverified claims, not server-side tool receipts.
+class LocationFix(StrictWire):
+    tool: Literal["location.current"]
+    fixState: Literal["available", "unauthorized", "stale", "invalid", "missing"]
+    freshnessSeconds: int | None = Field(default=None, ge=0, le=2_147_483_647)
+
+    @model_validator(mode="after")
+    def valid_fix(self):
+        if self.fixState == "available" and (self.freshnessSeconds is None or self.freshnessSeconds > 120):
+            raise ValueError("invalid fix freshness")
+        return self
+
+
+class LocationPlace(StrictWire):
+    tool: Literal["location.resolve"]
+    fixState: Literal["available", "unauthorized", "stale", "invalid", "missing"]
+    freshnessSeconds: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    placeState: Literal["provisionalMatch", "unknown", "ambiguous", "unavailable"]
+    placeCategory: Literal["home", "work", "gym", "dining", "shopping", "healthcare",
+                           "entertainment", "outdoors", "frequent", "other"] | None = None
+
+    @model_validator(mode="after")
+    def consistent_place(self):
+        if self.fixState == "available":
+            if self.freshnessSeconds is None or self.freshnessSeconds > 120:
+                raise ValueError("invalid fix freshness")
+        elif self.placeState != "unavailable":
+            raise ValueError("place requires current fix")
+        if (self.placeState == "provisionalMatch") != (self.placeCategory is not None):
+            raise ValueError("inconsistent place category")
+        return self
+
+
+class LocationTrip(StrictWire):
+    tool: Literal["location.trip_status"]
+    activity: Literal["moving", "stationary", "unknown"]
+    trip: Literal["active", "inactive", "unknown"]
+    motionMode: Literal["automotive", "walking", "running", "cycling", "stationary", "unknown"]
+    motionConfidence: Literal["high"] | None = None
+    travelModeVerified: Literal[False]
+
+    @model_validator(mode="after")
+    def consistent_motion(self):
+        if (self.motionMode == "unknown") != (self.motionConfidence is None):
+            raise ValueError("inconsistent motion confidence")
+        return self
+
+
+class LocationSync(StrictWire):
+    tool: Literal["location.sync_health"]
+    localQueueCount: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    historicalAcknowledgementAgeSeconds: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    serverPersistenceVerified: Literal[False]
+
+
+_LOCATION_QUESTIONS = {
+    "location.resolve": {"where am i", "where am i right now", "what is my current location",
+        "what's my current location", "am i at home", "am i at work", "am i at home or at work",
+        "am i at home or work", "am i home", "am i at the office", "am i home or at work"},
+    "location.current": {"is my location available", "do you have my location", "how fresh is my location"},
+    "location.trip_status": {"am i driving", "am i driving right now", "am i walking", "am i stationary",
+        "am i on a trip", "am i in transit", "what is my trip status", "what is my travel mode", "am i moving"},
+    "location.sync_health": {"is location data syncing", "is my location syncing", "are location uploads working",
+        "is location sync working", "what is my location backlog", "how many location events are queued",
+        "what is my location sync status"},
+}
+
+
+class StandardLocationRequest(StrictWire):
+    schema_version: Literal["agent-location-request.v1"]
+    request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    # Opaque enrolled-device handle, not a caller-selected owner identity.
+    device_handle: str = Field(pattern=r"^device:v1:[0-9a-f]{32}$")
+    observed_at_ms: int = Field(ge=0, le=9_007_199_254_740_991)
+    query: str = Field(min_length=1, max_length=300)
+    evidence: LocationFix | LocationPlace | LocationTrip | LocationSync = Field(discriminator="tool")
+
+    @model_validator(mode="after")
+    def question_scope(self):
+        normalized = " ".join(self.query.lower().strip().strip("?! .").split())
+        if normalized not in _LOCATION_QUESTIONS[self.evidence.tool]:
+            raise ValueError("question outside location scope")
+        return self
+
+    def is_fresh(self, now_ms: int) -> bool:
+        # Envelope lifetime is distinct from the age of the underlying fix.
+        elapsed = now_ms - self.observed_at_ms
+        if not 0 <= elapsed <= 30_000:
+            return False
+        if isinstance(self.evidence, (LocationFix, LocationPlace)) and self.evidence.fixState == "available":
+            return self.evidence.freshnessSeconds * 1000 + elapsed <= 120_000
+        return True
