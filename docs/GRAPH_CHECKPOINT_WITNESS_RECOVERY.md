@@ -461,6 +461,25 @@ removable backup media. A lost CAS response is resolved only by a fresh signed
 witness read; uncertain outcomes remain HOLD. A multi-generation gap or any
 non-matching predecessor requires manual review rather than automatic catch-up.
 
+The client-side crash boundary is also explicit. If the process exits after the
+local generation record is durable but before the remote CAS, the signed remote
+head remains at the exact predecessor; the operator's explicit anchor
+reconciliation can advance that one generation after repeating media, current
+credential, and TPM proof checks. If the remote CAS commits and the client exits
+before receiving or recording the acknowledgement, a fresh signed read returns
+the proposed generation and the retry reports already_anchored without a
+second CAS. If the read is unavailable, the operation remains HOLD until a
+fresh signed read can resolve it.
+
+The authority-side TPM guard has its own durable intent protocol: the signed
+pending intent is committed before the NV increment. On restart, an unchanged
+counter means the exact pending increment can be performed once; a counter
+already advanced by one means the exact pending SQLite head update can be
+completed without another increment. A counter advanced by any other amount,
+or a missing/invalid pending intent, remains a hard HOLD. Regression tests
+terminate real subprocesses immediately before and immediately after the
+simulated NV increment to exercise both recovery branches.
+
 No physical TPM NV write was performed while developing or validating this
 software. The witness service was not provisioned or installed, and no TPM
 hierarchy authorization was changed. The TPM-backed anti-rollback property is

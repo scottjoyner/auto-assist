@@ -1,6 +1,9 @@
 """Tests for TPM-anchored owner-auth backup-generation witness behavior."""
 
+import json
+import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -177,6 +180,139 @@ def test_generation_advance_is_idempotent_after_lost_response():
     assert witness.advance_generation(record) == "anchored_after_ambiguous_response"
     assert witness.advance_generation(record) == "already_anchored"
 
+
+
+
+@pytest.mark.parametrize(
+    ("crash_point", "exit_code", "expected_status"),
+    [
+        ("before", 71, "anchored"),
+        ("after", 72, "already_anchored"),
+    ],
+)
+def test_generation_advance_recovers_after_real_process_exit_around_remote_cas(
+    tmp_path, crash_point, exit_code, expected_status,
+):
+    head_path = tmp_path / "remote-witness-head.json"
+    record = generation(1, ZERO_DIGEST, "c" * 64)
+    source_root = Path(__file__).resolve().parents[1] / "src"
+    child = r'''
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[4])
+from assistx.owner_auth_backup_witness import OwnerAuthBackupWitness
+
+head_path = Path(sys.argv[1])
+crash_point = sys.argv[2]
+record = json.loads(sys.argv[3])
+
+class PersistentBinding:
+    require_tpm_anchor = True
+
+    def identity(self):
+        return {
+            "checkpoint_id": "owner-auth-backup-deathstar",
+            "epoch": 1,
+            "key_sha256": "b" * 64,
+            "tpm_anchor": True,
+        }
+
+    def read(self, identity_sha256):
+        assert identity_sha256 == "a" * 64
+        if not head_path.exists():
+            return None
+        return json.loads(head_path.read_text(encoding="ascii"))
+
+    def advance(self, identity_sha256, expected, proposed):
+        if self.read(identity_sha256) != expected:
+            raise ValueError("persistent witness CAS conflict")
+        if crash_point == "before":
+            os._exit(71)
+        temporary = head_path.with_name(head_path.name + ".next")
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            payload = json.dumps(
+                proposed, sort_keys=True, separators=(",", ":")
+            ).encode("ascii")
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, head_path)
+        directory_fd = os.open(
+            head_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        )
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        if crash_point == "after":
+            os._exit(72)
+
+binding = PersistentBinding()
+witness = OwnerAuthBackupWitness(
+    binding=binding,
+    identity_sha256="a" * 64,
+    scope_id="owner-auth-backup-deathstar",
+    epoch=1,
+)
+witness.advance_generation(record)
+'''
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child,
+            str(head_path),
+            crash_point,
+            json.dumps(record, sort_keys=True),
+            str(source_root),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == exit_code, completed.stderr
+
+    class RestartBinding:
+        require_tpm_anchor = True
+
+        def identity(self):
+            return {
+                "checkpoint_id": "owner-auth-backup-deathstar",
+                "epoch": 1,
+                "key_sha256": "b" * 64,
+                "tpm_anchor": True,
+            }
+
+        def read(self, identity_sha256):
+            assert identity_sha256 == "a" * 64
+            if not head_path.exists():
+                return None
+            return json.loads(head_path.read_text(encoding="ascii"))
+
+        def advance(self, identity_sha256, expected, proposed):
+            if self.read(identity_sha256) != expected:
+                raise ValueError("persistent witness CAS conflict")
+            head_path.write_text(
+                json.dumps(proposed, sort_keys=True, separators=(",", ":")),
+                encoding="ascii",
+            )
+
+    binding = RestartBinding()
+    witness = make_witness(binding)
+    assert witness.advance_generation(record) == expected_status
+    assert binding.read(IDENTITY) == {
+        "sequence": 1,
+        "checksum": "c" * 64,
+    }
 
 def test_generation_advance_holds_when_cas_did_not_commit():
     binding = FakeBinding()

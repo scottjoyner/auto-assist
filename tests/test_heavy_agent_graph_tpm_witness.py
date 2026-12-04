@@ -2,6 +2,9 @@
 import base64
 import shutil
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -111,6 +114,157 @@ def test_tpm_anchored_authority_rejects_tampered_pending_intent(tmp_path):
     with pytest.raises(ValueError,match="pending intent signature invalid"):
         TPMAnchoredSQLiteWitnessAuthority(reopened,counter)
 
+
+
+
+@pytest.mark.parametrize(
+    ("crash_point", "exit_code"),
+    [("before", 71), ("after", 72)],
+)
+def test_tpm_witness_recovers_real_process_exit_around_nv_increment(
+    tmp_path, crash_point, exit_code,
+):
+    root, _, counter, _, _, identity = make(tmp_path)
+    counter_state = tmp_path / "simulated-tpm-counter"
+    counter_state.write_text(str(counter.value), encoding="ascii")
+    proposed = {"sequence": 1, "checksum": "9" * 64}
+    source_root = Path(__file__).resolve().parents[1] / "src"
+    child = r'''
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[4])
+from assistx.heavy_agent_graph_witness import (
+    SQLiteWitnessAuthority,
+    TPMAnchoredSQLiteWitnessAuthority,
+    WitnessBinding,
+)
+
+root = Path(sys.argv[1])
+counter_path = Path(sys.argv[2])
+crash_point = sys.argv[3]
+identity = sys.argv[5]
+
+def persist_counter(value):
+    temporary = counter_path.with_name(counter_path.name + ".next")
+    fd = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+        0o600,
+    )
+    try:
+        payload = str(value).encode("ascii")
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, counter_path)
+    directory_fd = os.open(
+        counter_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    )
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+class ProcessExitCounter:
+    def read(self):
+        return int(counter_path.read_text(encoding="ascii"))
+
+    def increment_if(self, expected):
+        current = self.read()
+        if current != expected:
+            raise ValueError("counter compare mismatch")
+        if crash_point == "before":
+            os._exit(71)
+        persist_counter(current + 1)
+        if crash_point == "after":
+            os._exit(72)
+        return current + 1
+
+base = SQLiteWitnessAuthority(root, allow_tpm_guard=True)
+authority = TPMAnchoredSQLiteWitnessAuthority(base, ProcessExitCounter())
+binding = WitnessBinding(
+    "tpm-anchored-test",
+    1,
+    authority.public_key,
+    authority,
+    require_tpm_anchor=True,
+)
+binding.advance(identity, None, {"sequence": 1, "checksum": "9" * 64})
+'''
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child,
+            str(root),
+            str(counter_state),
+            crash_point,
+            str(source_root),
+            identity,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == exit_code, completed.stderr
+
+    class RestartCounter:
+        def read(self):
+            return int(counter_state.read_text(encoding="ascii"))
+
+        def increment_if(self, expected):
+            current = self.read()
+            if current != expected:
+                raise ValueError("counter compare mismatch")
+            temporary = counter_state.with_name(counter_state.name + ".next")
+            fd = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                0o600,
+            )
+            try:
+                os.write(fd, str(current + 1).encode("ascii"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temporary, counter_state)
+            directory_fd = os.open(
+                counter_state.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            return current + 1
+
+    reopened = SQLiteWitnessAuthority(root, allow_tpm_guard=True)
+    recovered = TPMAnchoredSQLiteWitnessAuthority(reopened, RestartCounter())
+    binding = WitnessBinding(
+        "tpm-anchored-test",
+        1,
+        recovered.public_key,
+        recovered,
+        require_tpm_anchor=True,
+    )
+    assert binding.read(identity) == proposed
+    assert RestartCounter().read() == 2
+
+    db = sqlite3.connect(reopened.db_path)
+    try:
+        pending = db.execute(
+            "SELECT COUNT(*) FROM witness_tpm_counter_pending"
+        ).fetchone()[0]
+        counter_value = db.execute(
+            "SELECT counter_value FROM witness_tpm_counter_state WHERE singleton=1"
+        ).fetchone()[0]
+    finally:
+        db.close()
+    assert pending == 0
+    assert counter_value == 2
 
 def test_tpm_counter_ahead_without_pending_intent_is_rollback_hold(tmp_path):
     _,_,counter,authority,binding,identity=make(tmp_path)
