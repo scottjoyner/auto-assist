@@ -228,6 +228,8 @@ class SQLiteInboxCheckpointWitness:
         self.max_keys = max_keys
         self.max_replica_bytes = max_replica_bytes
         self.authorize_genesis = authorize_genesis
+        if not self.archive_root.is_absolute() or not self.replica_root.is_absolute():
+            raise ValueError("archive and replica roots must be absolute")
         roots = [
             self.state_root.resolve(),
             self.signing_key_root.resolve(),
@@ -560,7 +562,8 @@ class SQLiteInboxCheckpointWitness:
                 return None
             row = connection.execute(
                 """
-                SELECT h.sequence, h.receipt_sha256, r.receipt
+                SELECT h.sequence, h.receipt_sha256,
+                       r.receipt_sha256 AS stored_receipt_sha256, r.receipt
                 FROM witness_head AS h
                 JOIN witness_receipt AS r ON r.sequence = h.sequence
                 WHERE h.singleton = 1
@@ -587,6 +590,7 @@ class SQLiteInboxCheckpointWitness:
         if (
             verified.payload["sequence"] != row["sequence"]
             or verified.digest_sha256 != row["receipt_sha256"]
+            or row["stored_receipt_sha256"] != row["receipt_sha256"]
         ):
             raise QueueUnavailable("witness durable head and signed receipt diverged")
         self._check_candidate_identity(verified.payload)
