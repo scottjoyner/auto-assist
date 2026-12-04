@@ -1,3 +1,7 @@
+import hashlib
+import inspect
+import io
+import json
 import os
 import stat
 import sys
@@ -106,6 +110,50 @@ def test_witness_tls_custody_and_handshake_are_validated_before_tpm_authority_op
     tls_handshake = source.index("context.load_cert_chain")
     authority_open = source.index("authority = SQLiteWitnessAuthority")
     assert tls_custody < tls_handshake < authority_open
+
+
+
+def test_witness_handler_returns_generic_conflict_on_tpm_counter_failure():
+    from assistx.heavy_agent_graph_witness import WitnessCounterError
+
+    certificate = b"authorized-executor-certificate"
+    payload = json.dumps({
+        "scope": {
+            "checkpoint_id": "test", "epoch": 1,
+            "key_sha256": "a" * 64, "tpm_anchor": True,
+        },
+        "identity_sha256": "b" * 64,
+        "challenge": "c" * 64,
+    }).encode("utf-8")
+
+    class Connection:
+        def getpeercert(self, binary_form=False):
+            assert binary_form is True
+            return certificate
+
+    class FailingAuthority:
+        def read(self, scope, identity_sha256, challenge):
+            raise WitnessCounterError("private TPM failure detail must not be returned")
+
+    handler = object.__new__(witness_service.Handler)
+    handler.connection = Connection()
+    handler.path = "/v1/read"
+    handler.headers = {
+        "Content-Length": str(len(payload)),
+        "Content-Type": "application/json",
+    }
+    handler.rfile = io.BytesIO(payload)
+    handler.server = SimpleNamespace(
+        allowed_clients={hashlib.sha256(certificate).hexdigest()},
+        authority=FailingAuthority(),
+    )
+    replies = []
+    handler._reply = lambda status, body: replies.append((status, body))
+
+    handler.do_POST()
+
+    assert replies == [(409, {"error": "witness operation rejected"})]
+
 
 
 def test_witness_systemd_unit_is_tpm_scoped_and_fail_closed():

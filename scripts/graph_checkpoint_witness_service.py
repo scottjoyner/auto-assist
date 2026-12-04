@@ -24,6 +24,7 @@ from assistx.heavy_agent_graph_witness import (
     SQLiteWitnessAuthority,
     TPM2ToolsNvCounter,
     TPMAnchoredSQLiteWitnessAuthority,
+    WitnessCounterError,
 )
 
 
@@ -77,7 +78,10 @@ class Handler(BaseHTTPRequestHandler):
             import base64
             self._reply(200, {"body": body,
                 "signature": base64.b64encode(signature).decode("ascii")})
-        except (KeyError, TypeError, ValueError, OSError, sqlite3.Error, TPMGuardError):
+        except (
+            KeyError, TypeError, ValueError, OSError, sqlite3.Error,
+            TPMGuardError, WitnessCounterError,
+        ):
             self._reply(409, {"error": "witness operation rejected"})
 
 
