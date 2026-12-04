@@ -12,7 +12,12 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 from assistx.heavy_task_queue import QueueUnavailable
-from assistx.heavy_tombstone_tpm_nv_anchor import TPMCommandRunner, validate_owner_auth_file
+from assistx.heavy_tombstone_tpm_nv_anchor import (
+    TPMCommandRunner,
+    TPMNVExtendAccumulator,
+    TPMNVMonotonicCounter,
+    validate_owner_auth_file,
+)
 
 _SCHEMA = "assistx-tpm-nv-enrollment-preflight/v1"
 _MAX_INVENTORY_BYTES = 1024 * 1024
@@ -144,6 +149,7 @@ def inspect_enrollment_plan(
     extend_index: int,
     mode: Literal["reserve", "verify"] = "reserve",
     owner_auth_file: str | None = None,
+    expected_extend_genesis_sha256: str | None = None,
 ) -> dict[str, object]:
     """Inspect proposed NV handles; always returns a non-authorizing report."""
     _validate_handles(counter_index, extend_index)
@@ -160,6 +166,9 @@ def inspect_enrollment_plan(
     extend_report = _entry_report(extend)
     auth_file_valid = False
     auth_file_reason = "owner_auth_file_not_supplied"
+    authenticated_readback_performed = False
+    counter_initial_value_zero: bool | None = None
+    extend_initial_value_matches: bool | None = None
     if owner_auth_file is not None:
         try:
             validate_owner_auth_file(owner_auth_file)
@@ -172,6 +181,9 @@ def inspect_enrollment_plan(
     if mode == "reserve" and (counter is not None or extend is not None):
         decision = "HOLD"
         reason = "candidate_handle_already_defined_never_overwrite_or_redefine"
+    elif mode == "reserve" and expected_extend_genesis_sha256 is not None:
+        decision = "HOLD"
+        reason = "existing_genesis_pin_detected_requires_explicit_reenrollment_review"
     elif mode == "reserve" and not auth_file_valid:
         decision = "HOLD"
         reason = auth_file_reason
@@ -209,9 +221,41 @@ def inspect_enrollment_plan(
         elif not auth_file_valid:
             decision = "HOLD"
             reason = auth_file_reason
+        elif owner_auth_file is None:
+            decision = "HOLD"
+            reason = "owner_auth_file_not_supplied"
+        elif (
+            not isinstance(expected_extend_genesis_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_extend_genesis_sha256) is None
+            or expected_extend_genesis_sha256 == "0" * 64
+        ):
+            decision = "HOLD"
+            reason = "pinned_extend_genesis_digest_required"
         else:
-            decision = "PUBLIC_METADATA_MATCH_AUTHENTICATED_READBACK_REQUIRED"
-            reason = "public_definitions_and_auth_file_custody_match_but_nv_values_are_not_verified"
+            try:
+                counter_value = TPMNVMonotonicCounter(
+                    nv_index=counter_index,
+                    owner_auth_file=owner_auth_file,
+                    runner=runner,
+                ).read()
+                extend_value = TPMNVExtendAccumulator(
+                    nv_index=extend_index,
+                    owner_auth_file=owner_auth_file,
+                    runner=runner,
+                ).read()
+            except (QueueUnavailable, ValueError):
+                decision = "HOLD"
+                reason = "authenticated_nv_readback_unavailable"
+            else:
+                authenticated_readback_performed = True
+                counter_initial_value_zero = counter_value == 0
+                extend_initial_value_matches = extend_value.hex() == expected_extend_genesis_sha256
+                if not counter_initial_value_zero or not extend_initial_value_matches:
+                    decision = "HOLD"
+                    reason = "initial_tpm_values_do_not_match_pinned_genesis"
+                else:
+                    decision = "READY_FOR_EXPLICIT_ANCHOR_GENESIS_ENROLLMENT"
+                    reason = "public_metadata_auth_file_and_initial_tpm_values_match_pinned_genesis"
 
     return {
         "schema": _SCHEMA,
@@ -222,7 +266,11 @@ def inspect_enrollment_plan(
         "provisioning_performed": False,
         "nv_indices_modified": False,
         "production_enablement_authorized": False,
-        "authenticated_nv_readback_performed": False,
+        "authenticated_nv_readback_performed": authenticated_readback_performed,
+        "authenticated_nv_readback": {
+            "counter_initial_value_zero": counter_initial_value_zero,
+            "extend_initial_value_matches_pinned_genesis": extend_initial_value_matches,
+        },
         "owner_auth_file": {
             "supplied": owner_auth_file is not None,
             "custody_checked": owner_auth_file is not None,
