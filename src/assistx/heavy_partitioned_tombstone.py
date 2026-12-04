@@ -116,6 +116,31 @@ class PartitionedExactTombstoneIndex:
             raise QueueUnavailable("tombstone partition catalog schema mismatch")
         PartitionedExactTombstoneIndex._require_no_triggers(connection, _CATALOG)
 
+    def attach_readonly(self, connection, *, binding):
+        """Attach to an existing index without DDL, inserts, or schema repair."""
+        if (
+            not connection.in_transaction
+            or connection.execute("PRAGMA query_only").fetchone()[0] != 1
+        ):
+            raise QueueUnavailable("read-only tombstone attachment requires a query-only snapshot")
+        if not isinstance(binding, str) or not _BINDING.fullmatch(binding):
+            raise ValueError("invalid tombstone index binding")
+        self._validate_manifest_schema(connection)
+        self._validate_catalog_schema(connection)
+        expected = (1, _PARTITIONS, _KEY_BYTES, binding)
+        row = connection.execute(
+            f"SELECT schema_version,partition_count,key_bytes,binding FROM {_MANIFEST} WHERE namespace=?",
+            (self.namespace,),
+        ).fetchone()
+        if row is None or tuple(row) != expected:
+            raise QueueUnavailable("read-only tombstone index binding or partition mismatch")
+        self._binding = binding
+        self._bound = True
+        self._validated_connection = None
+        self._validated_schema_version = None
+        self._ensure_bound_connection(connection)
+        return self
+
     def bind(self, connection, *, binding):
         """Create or validate the binding manifest and physical partition catalog."""
         if not connection.in_transaction:

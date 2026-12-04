@@ -20,6 +20,27 @@ from .heavy_task_queue import QueueUnavailable
 
 
 class ExecutionGraphStagingSink:
+    @classmethod
+    def open_readonly(cls,path,*,binding,key,authorize,max_events=32768):
+        """Open an existing isolated staging database without schema writes or migration."""
+        self=cls.__new__(cls);self.path=Path(path);self.binding=binding;self.key=key;self.authorize=authorize;self.max_events=max_events
+        if not self.path.is_absolute() or not isinstance(binding,str) or not re.fullmatch(r'[0-9a-f]{64}',binding) or not isinstance(key,bytes) or len(key)<32 or not callable(authorize) or type(max_events) is not int or not 100<=max_events<=1_080_000:raise ValueError('invalid read-only staging source configuration')
+        self.retired_key=hmac.new(key,b'heavy-staging-retired-node-index.v1\0'+bytes.fromhex(binding),hashlib.sha256).digest()
+        self._check();self._parent()
+        p=self.path.lstat()
+        if not stat.S_ISREG(p.st_mode) or p.st_uid!=os.geteuid() or p.st_mode&0o077 or p.st_nlink!=1:raise QueueUnavailable('invalid read-only staging database custody')
+        c=sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
+        try:
+            c.execute('PRAGMA query_only=ON');c.execute('BEGIN')
+            self._checkpoint(c);self._retention(c);self._counts(c)
+            if c.execute('PRAGMA foreign_key_check').fetchone() is not None:raise QueueUnavailable('staging foreign key integrity')
+            self._check()
+            c.commit()
+        except BaseException:
+            c.rollback();raise
+        finally:c.close()
+        return self
+
     def __init__(self,path,*,binding,key,authorize,max_events=32768):
         self.path=Path(path);self.binding=binding;self.key=key;self.authorize=authorize;self.max_events=max_events
         if not self.path.is_absolute() or not isinstance(binding,str) or not re.fullmatch(r'[0-9a-f]{64}',binding) or not isinstance(key,bytes) or len(key)<32 or type(max_events) is not int or not 100<=max_events<=1_080_000:raise ValueError('invalid staging sink configuration')

@@ -136,7 +136,7 @@ def audit_inbox_retention(delivery,reader,*,authorize,_connection=None):
         if seq!=total:raise QueueUnavailable('retention hot sequence incomplete')
         page_bytes=c.execute('PRAGMA page_size').fetchone()[0];free_pages=c.execute('PRAGMA freelist_count').fetchone()[0]
         check()
-        report={'status':'verified','retired_payloads':retired,'retired_tasks':expected_retired_tasks,'hot_payloads':total-retired,'total_events':total,'hot_capacity_remaining':max(0,inbox.max_events-(total-retired)),'archive_cursor':reader.cursor,'sqlite_reusable_page_bytes':page_bytes*free_pages,'production_graph':False,'filesystem_compacted':False}
+        report={'status':'verified','retired_payloads':retired,'retired_tasks':expected_retired_tasks,'hot_payloads':total-retired,'total_events':total,'hot_capacity_remaining':max(0,inbox.max_events-(total-retired)),'archive_cursor':reader.cursor,'archive_head_sha256':reader.head,'retention_cursor':retired,'retention_head_sha256':r['archive_head'] or '0'*64,'sqlite_reusable_page_bytes':page_bytes*free_pages,'production_graph':False,'filesystem_compacted':False}
         if owns_connection:c.commit()
         return report
     except BaseException:

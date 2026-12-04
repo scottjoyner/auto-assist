@@ -144,7 +144,7 @@ def audit_staging_retention(sink,reader,*,authorize,_connection=None):
             actual=dict(c.execute('SELECT kind,count(*) FROM staging_node GROUP BY kind').fetchall())
             actual.update(edges=c.execute('SELECT count(*) FROM staging_edge').fetchone()[0],batches=c.execute('SELECT count(*) FROM staging_batch').fetchone()[0]+c.execute('SELECT count(*) FROM staging_retired_batch').fetchone()[0])
             if expected!=actual or c.execute('PRAGMA foreign_key_check').fetchone() is not None:raise QueueUnavailable('staging audit mismatch')
-        return {'status':'verified','retired_events':retired,'retired_nodes':expected_nodes,'retired_artifacts':artifacts,'retired_batches':expected_batches,'retired_tasks':expected_retired_tasks,'hot_events':total-retired,'total_events':total,'staging_counts':staging_counts,'production_graph':False}
+        return {'status':'verified','retired_events':retired,'retired_nodes':expected_nodes,'retired_artifacts':artifacts,'retired_batches':expected_batches,'retired_tasks':expected_retired_tasks,'hot_events':total-retired,'total_events':total,'archive_cursor':reader.cursor,'archive_head_sha256':reader.head,'retention_cursor':retired,'retention_head_sha256':r['archive_head'] or '0'*64,'staging_counts':staging_counts,'production_graph':False}
     except BaseException:
         if owns_connection:c.rollback()
         raise

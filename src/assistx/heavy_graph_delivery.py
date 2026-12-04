@@ -7,7 +7,10 @@ This module does not select or modify the production graph backend.
 import hashlib
 import hmac
 import json
+import os
 import re
+import sqlite3
+import stat
 import time
 from .heavy_graph_inbox import ExecutionProjectionInbox
 from .heavy_task_queue import QueueUnavailable
@@ -31,6 +34,27 @@ def _open(key,domain,value):
     return value['payload']
 
 class GraphDelivery:
+    @classmethod
+    def open_readonly(cls,inbox,*,destination,key,authorize):
+        """Bind an existing delivery cursor without creating or modifying it."""
+        if not isinstance(inbox,ExecutionProjectionInbox) or not isinstance(destination,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',destination) or not isinstance(key,bytes) or len(key)<32 or hmac.compare_digest(key,inbox.key) or not callable(authorize):raise ValueError('invalid read-only delivery configuration')
+        self=cls.__new__(cls);self.inbox=inbox;self.destination=destination;self.key=key;self.authorize=authorize
+        self.binding=_mac(key,'heavy-delivery-binding.v1',{'source':inbox.binding,'destination':destination})
+        self._check();inbox._check();inbox._parent()
+        p=inbox.path.lstat()
+        if not stat.S_ISREG(p.st_mode) or p.st_uid!=os.geteuid() or p.st_mode&0o077 or p.st_nlink!=1:raise QueueUnavailable('invalid read-only delivery database custody')
+        c=sqlite3.connect(inbox.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None)
+        c.row_factory=sqlite3.Row
+        try:
+            c.execute('PRAGMA query_only=ON');c.execute('BEGIN')
+            inbox._checkpoint(c);inbox._retention(c);self._state(c)
+            self._check();inbox._check()
+            c.commit()
+        except BaseException:
+            c.rollback();raise
+        finally:c.close()
+        return self
+
     def __init__(self,inbox,*,destination,key,authorize):
         if not isinstance(inbox,ExecutionProjectionInbox) or not isinstance(destination,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',destination) or not isinstance(key,bytes) or len(key)<32 or hmac.compare_digest(key,inbox.key):raise ValueError('invalid delivery configuration')
         self.inbox=inbox;self.destination=destination;self.key=key;self.authorize=authorize

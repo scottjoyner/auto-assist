@@ -68,3 +68,50 @@ client-supplied report, count, root or completeness assertion as proof.
 
 No production records, retention settings, NAS configuration, deletion paths or
 garbage-collection paths are changed by this slice.
+
+## Witness-side enforcement slice — 2026-12-04
+
+The follow-on implementation adds a service-side source-completeness gate. It
+is not enough for the client to call the audit and attach its report to a CAS
+request; the signing service must repeat the check using source locations,
+archive anchors and credentials configured inside the witness boundary.
+
+The new read-only openers for staging, inbox and delivery reconstruct the
+required keyed identity without invoking their normal constructors. They do
+not create missing tables, migrate schemas, insert delivery rows or acquire a
+writer transaction. The partitioned index now has an `attach_readonly` path
+that validates its manifest, catalog, partitions and binding on the existing
+query-only snapshot without DDL or repair.
+
+`StagingWitnessSource` and `InboxWitnessSource` load the archive transport key,
+archive key and anchor from the witness custody directory, reopen the source
+DB read-only, recompute the archive-derived retention audit, and compare the
+actual partitioned key set with the archived requirements. The candidate's
+namespace, binding, archive cursor/head, retention cursor/head, tombstone
+cardinality, all 256 partition counts, all 256 partition roots and aggregate
+content root must match that independent result.
+
+`SourceCompletenessEnforcingWitness` is a service-side policy decorator around
+the durable signing/CAS backend. It rereads and verifies the current signed
+predecessor, freezes the candidate, runs the configured source gate, and only
+then invokes backend CAS. Preflight rejection is a distinct error from an
+ambiguous CAS result; a failed source check must not be described as a possibly
+committed write. The backend and signing key must not be reachable directly by
+clients, or the decorator can be bypassed.
+
+## Qualification and remaining trust boundary
+
+The synthetic tests exercise both staging and inbox witness paths, successful
+CAS after independent source verification, equal-cardinality substitution,
+wrong archive anchors, and unchanged source DB bytes across read-only witness
+checks. The combined local regression is 132/132 passing.
+
+This is executable service-side policy code, not a deployed independent
+custodian. The test backend is in-memory; no remote witness process, separate
+administrator, hardware-backed anti-rollback store, network authentication,
+source-owner attestation protocol, or production signing key has been
+provisioned. Cold replica object custody and manifest ancestry still require
+their independent witness-side verification before production admission.
+
+No production records, retention settings, NAS configuration, deletion paths or
+garbage-collection paths are changed. Production retention remains HOLD.

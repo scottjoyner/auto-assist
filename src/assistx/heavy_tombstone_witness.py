@@ -1,9 +1,10 @@
 """Verify externally witnessed monotonic checkpoints for exact tombstone indexes.
 
-This module is a client-side protocol boundary only. It never creates or stores
-witness signing keys and it cannot make a same-administrator host an independent
-custodian. The witness implementation must enforce durable compare-and-swap
-outside the database and outside the fleet operator's administrative domain.
+This module verifies signed receipts and defines the client-facing witness
+protocol. It never creates or stores witness signing keys and it cannot make a
+same-administrator host an independent custodian. Service-side source admission
+lives in the separate witness-source module; the durable CAS backend must remain
+inside the independently administered witness process.
 """
 
 from __future__ import annotations
@@ -30,6 +31,12 @@ _MAX_COUNTER = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _NAMESPACE = re.compile(r"[a-z][a-z0-9_]{0,27}\Z")
 _KEY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+class WitnessPreflightRejected(QueueUnavailable):
+    """A witness rejected a candidate before invoking durable CAS."""
+
+
 _PAYLOAD_FIELDS = frozenset(
     {
         "schema",
@@ -625,6 +632,8 @@ def publish_successor(
             expected_receipt_sha256=current.digest_sha256,
             payload=_strict_json(candidate_bytes),
         )
+    except WitnessPreflightRejected:
+        raise
     except Exception as exc:
         raise QueueUnavailable(
             "witness CAS outcome unknown; read the latest head before retrying"
