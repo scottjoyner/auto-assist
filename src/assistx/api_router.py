@@ -17,6 +17,7 @@ from .fleet_node_identity_only_route import (
     build_identity_only_router, install_machine_legacy_task_guard,
 )
 from .mobile_agent_routes import register_mobile_agent_routes
+from .mobile_gateway_owner import MobileGatewayOwnerMiddleware
 from .overlay_routes import build_overlay_router
 from .passive_agents import build_passive_agent_router
 from .passive_claims import build_passive_claim_router
@@ -111,8 +112,9 @@ app.include_router(build_identity_only_router())
 # Keep the existing Tailnet identity and Basic-auth fallback; this is routing
 # registration only, not a new authentication or execution policy.
 _mobile_router = APIRouter()
-register_mobile_agent_routes(_mobile_router, auth)
+register_mobile_agent_routes(_mobile_router, auth, fleet_evidence_factory=_neo)
 app.include_router(_mobile_router)
+app.add_middleware(MobileGatewayOwnerMiddleware)
 
 app.include_router(build_overlay_router())
 app.include_router(build_passive_agent_router(_neo, auth_dependency=auth))
