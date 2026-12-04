@@ -107,6 +107,7 @@ def _verify_partitioned_index_source(
     if source_rows != expected_rows:
         raise QueueUnavailable("archive-derived tombstone source cardinality mismatch")
 
+    index.attach_readonly(connection, binding=binding)
     audit = index.audit(connection, expected_count=expected_rows)
     if (
         audit.get("namespace") != namespace
@@ -200,7 +201,21 @@ def audit_staging_tombstone_source_completeness(
         connection.commit()
         return {
             **archive,
+            "partitioned_index_audit": {
+                **index_audit,
+                "retention_cursor": archive["retention_cursor"],
+                "retention_head_sha256": archive["retention_head_sha256"],
+            },
+            "partitioned_index_namespace": index_audit["namespace"],
+            "partitioned_index_binding": index_audit["binding"],
             "partitioned_index_rows": index_audit["rows"],
+            "partitioned_index_partition_counts": {
+                f"{partition:02x}": index_audit["partition_rows"].get(partition, 0)
+                for partition in range(256)
+            },
+            "partitioned_index_partition_roots_sha256": index_audit[
+                "partition_roots_sha256"
+            ],
             "partitioned_index_content_root_sha256": index_audit[
                 "content_root_sha256"
             ],
@@ -276,7 +291,21 @@ def audit_inbox_tombstone_source_completeness(
         connection.commit()
         return {
             **archive,
+            "partitioned_index_audit": {
+                **index_audit,
+                "retention_cursor": archive["retention_cursor"],
+                "retention_head_sha256": archive["retention_head_sha256"],
+            },
+            "partitioned_index_namespace": index_audit["namespace"],
+            "partitioned_index_binding": index_audit["binding"],
             "partitioned_index_rows": index_audit["rows"],
+            "partitioned_index_partition_counts": {
+                f"{partition:02x}": index_audit["partition_rows"].get(partition, 0)
+                for partition in range(256)
+            },
+            "partitioned_index_partition_roots_sha256": index_audit[
+                "partition_roots_sha256"
+            ],
             "partitioned_index_content_root_sha256": index_audit[
                 "content_root_sha256"
             ],
