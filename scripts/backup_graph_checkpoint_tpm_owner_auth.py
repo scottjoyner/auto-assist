@@ -1165,15 +1165,17 @@ def restore_owner_auth_backup(
         ) from exc
 
     def pre_publish_check(directory_fd):
+        current = _require_current_backup_generation_at(
+            directory_fd, blob, expected_serial, expected_uuid
+        )
+        _require_witness_generation(witness, current)
+        # This must be the final external check before atomic credential
+        # publication: local history and the remote witness may take time.
         _, current_blob = _revalidate_backup_media_and_read(
             backup_file, expected_serial, expected_uuid, expected_media=media
         )
         if not hmac.compare_digest(current_blob, blob):
             raise BackupHold("encrypted backup changed before credential publication")
-        current = _require_current_backup_generation_at(
-            directory_fd, blob, expected_serial, expected_uuid
-        )
-        _require_witness_generation(witness, current)
 
     file_created = _write_owner_auth_file(
         secret,

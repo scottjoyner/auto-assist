@@ -817,6 +817,51 @@ def test_restore_refuses_media_identity_change_after_tpm_proof(
     assert not auth_file.exists()
 
 
+def test_restore_rechecks_media_after_remote_witness_read_before_publication(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    backup_dir = tmp_path / "usb-one" / "assistx-witness-backup"
+    backup_dir.mkdir(parents=True, mode=0o700)
+    backup_dir.chmod(0o700)
+    backup_file = backup_dir / backup.BACKUP_FILENAME
+    write_registered_backup(
+        backup_file, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    )
+    first_media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial-1"}
+    changed_media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial-2"}
+    media_state = {"value": first_media}
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "validate_removable_directory",
+        lambda *args, **kwargs: media_state["value"],
+    )
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
+    monkeypatch.setattr(backup, "verify_owner_auth_bytes_works", lambda secret, env: None)
+
+    class SwapDuringWitnessRead:
+        scope_id = "test-owner-auth"
+        epoch = 1
+
+        def __init__(self):
+            self.calls = 0
+
+        def require_generation(self, record):
+            self.calls += 1
+            if self.calls == 2:
+                media_state["value"] = changed_media
+
+    witness = SwapDuringWitnessRead()
+    with pytest.raises(backup.BackupHold, match="media identity changed"):
+        backup.restore_owner_auth_backup(
+            backup_file, "serial", "uuid", TEST_PHRASE, witness=witness
+        )
+    assert witness.calls == 2
+    assert not auth_file.exists()
+
+
 def test_generation_record_refuses_ciphertext_changed_after_restore_test(
     tmp_path, monkeypatch, root_owned_file_metadata,
 ):
