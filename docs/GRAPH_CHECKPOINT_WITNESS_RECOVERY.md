@@ -345,14 +345,20 @@ filesystem UUID. Verification and restoration accept only the latest committed
 generation and the exact ciphertext/media identity; older, uncommitted, or
 untracked backup files are rejected. Restore checks the generation before TPM
 proof and rechecks it under the same exclusive publication lock immediately
-before the credential pathname can appear. A crash before the local record is
+before the credential pathname can appear. After the staged credential
+has been fsynced and read back, the publisher repeats the local-generation and
+remote-witness checks, then performs the final removable-media and ciphertext
+check immediately before the atomic no-replace link. The pinned backup
+directory descriptor remains open through that link. Linux mount IDs are
+compared in addition to device/inode identity, so an unmount/remount of the same
+filesystem at the same path is rejected. A crash before the local record is
 durably published leaves an uncommitted backup that cannot be restored. The
 backup directory itself must remain on the same block-device filesystem as its
 qualified parent; nested mounts are rejected. Backup reads use nonblocking
 opens so a raced FIFO or special file cannot hang the operator workflow. The
-USB serial, filesystem UUID, mount identity, and exact ciphertext are
-revalidated after backup publication, after TPM proof, and immediately before
-credential publication or witness advancement.
+USB serial, filesystem UUID, mount ID, and exact ciphertext are revalidated
+after backup publication, after TPM proof, and immediately before credential
+publication or witness advancement.
 
 This journal detects stale removable-media copies while the local generation
 history remains intact. By itself it is not a hardware anti-rollback anchor: a

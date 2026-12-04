@@ -1157,7 +1157,7 @@ def test_backup_write_stays_on_pinned_media_after_mountpoint_swap(tmp_path, monk
         )
         assert (displaced / backup.BACKUP_FILENAME).read_bytes() == b"synthetic-encrypted-backup"
         assert not backup_file.exists()
-        with pytest.raises(backup.BackupHold, match="directory changed while validating"):
+        with pytest.raises(backup.BackupHold, match="mount identity changed"):
             backup._revalidate_backup_media_and_read(
                 backup_file, "serial", "uuid",
                 expected_media=pinned_media,
@@ -1183,7 +1183,7 @@ def test_media_revalidation_detects_backup_directory_replacement(tmp_path, monke
         return media
 
     monkeypatch.setattr(backup, "validate_removable_directory", replace_mountpoint)
-    with pytest.raises(backup.BackupHold, match="directory changed while validating"):
+    with pytest.raises(backup.BackupHold, match="mount identity changed"):
         backup._revalidate_backup_media_and_read(
             backup_file, "serial", "uuid"
         )
@@ -1244,7 +1244,7 @@ def test_restore_revalidates_pinned_media_after_staging_before_credential_link(
 
     monkeypatch.setattr(backup.os, "fsync", replace_media_after_staging_fsync)
 
-    with pytest.raises(backup.BackupHold, match="directory changed while validating"):
+    with pytest.raises(backup.BackupHold, match="mount identity changed"):
         backup.restore_owner_auth_backup(
             backup_file, "serial", "uuid", TEST_PHRASE
         )
