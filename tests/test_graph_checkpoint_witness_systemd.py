@@ -1,5 +1,8 @@
+import os
+import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +12,88 @@ import graph_checkpoint_witness_service as witness_service
 
 UNIT = ROOT / "deploy/systemd/assistx-graph-checkpoint-witness.service"
 PREFLIGHT_UNIT = ROOT / "deploy/systemd/assistx-graph-checkpoint-tpm-preflight.service"
+
+
+
+def _patch_tls_path_custody(monkeypatch, service_user_uid, service_user_gid):
+    original_lstat = Path.lstat
+
+    def fake_lstat(path):
+        info = original_lstat(path)
+        if stat.S_ISDIR(info.st_mode):
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0,
+                st_nlink=info.st_nlink, st_size=info.st_size,
+            )
+        if path.name == "server.key":
+            uid, gid = service_user_uid, service_user_gid
+        else:
+            uid, gid = 0, service_user_gid
+        return SimpleNamespace(
+            st_mode=info.st_mode, st_uid=uid, st_gid=gid,
+            st_nlink=info.st_nlink, st_size=info.st_size,
+        )
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+
+def test_tls_material_requires_root_controlled_ancestors_and_private_server_key(
+    tmp_path, monkeypatch,
+):
+    parent = tmp_path / "etc" / "assistx-witness" / "tls"
+    parent.mkdir(parents=True, mode=0o750)
+    parent.chmod(0o750)
+    cert = parent / "server.crt"
+    key = parent / "server.key"
+    ca = parent / "client-ca.crt"
+    cert.write_bytes(b"certificate")
+    key.write_bytes(b"private-key")
+    ca.write_bytes(b"ca")
+    cert.chmod(0o640)
+    key.chmod(0o600)
+    ca.chmod(0o640)
+    service_user_uid = os.geteuid()
+    service_user_gid = os.getegid()
+    _patch_tls_path_custody(monkeypatch, service_user_uid, service_user_gid)
+
+    assert witness_service.validate_tls_material(
+        str(cert), label="server cert", owner_uid=0,
+        owner_gids={0, service_user_gid},
+    ) == cert
+    assert witness_service.validate_tls_material(
+        str(key), label="server key", owner_uid=service_user_uid,
+        owner_gids={0, service_user_gid}, private=True,
+    ) == key
+    assert witness_service.validate_tls_material(
+        str(ca), label="client CA", owner_uid=0,
+        owner_gids={0, service_user_gid},
+    ) == ca
+
+
+def test_tls_material_rejects_group_writable_parent_and_non_private_key(
+    tmp_path, monkeypatch,
+):
+    parent = tmp_path / "etc" / "assistx-witness" / "tls"
+    parent.mkdir(parents=True, mode=0o770)
+    parent.chmod(0o770)
+    key = parent / "server.key"
+    key.write_bytes(b"private-key")
+    key.chmod(0o600)
+    _patch_tls_path_custody(monkeypatch, os.geteuid(), os.getegid())
+
+    with pytest.raises(ValueError, match="parent directory custody"):
+        witness_service.validate_tls_material(
+            str(key), label="server key", owner_uid=os.geteuid(),
+            owner_gids={0, os.getegid()}, private=True,
+        )
+
+    parent.chmod(0o750)
+    key.chmod(0o640)
+    with pytest.raises(ValueError, match="file custody"):
+        witness_service.validate_tls_material(
+            str(key), label="server key", owner_uid=os.geteuid(),
+            owner_gids={0, os.getegid()}, private=True,
+        )
 
 
 def test_witness_systemd_unit_is_tpm_scoped_and_fail_closed():

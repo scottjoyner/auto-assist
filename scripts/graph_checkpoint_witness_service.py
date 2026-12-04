@@ -106,6 +106,50 @@ def validate_bind_address(host: str):
     return bind_address
 
 
+def validate_tls_material(
+    value: str,
+    *,
+    label: str,
+    owner_uid: int,
+    owner_gids: set[int],
+    private: bool = False,
+) -> Path:
+    """Validate TLS files and every containing directory before SSL opens them."""
+    path = Path(value)
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError(f"{label} path must be absolute and symlink-free")
+    try:
+        if path.parent.resolve(strict=True) != path.parent:
+            raise ValueError(f"{label} parent path must be canonical")
+        current = Path("/")
+        for component in path.parent.parts[1:]:
+            current = current / component
+            directory = current.lstat()
+            writable = bool(directory.st_mode & 0o022)
+            sticky = bool(directory.st_mode & stat.S_ISVTX)
+            if (
+                not stat.S_ISDIR(directory.st_mode)
+                or directory.st_uid != 0
+                or directory.st_gid != 0
+                or (writable and not sticky)
+            ):
+                raise ValueError(f"{label} parent directory custody is unsafe")
+        info = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"{label} file or parent directory is unavailable") from exc
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != owner_uid
+        or info.st_gid not in owner_gids
+        or info.st_nlink != 1
+        or info.st_mode & 0o022
+        or not 1 <= info.st_size <= 64 * 1024
+        or (private and stat.S_IMODE(info.st_mode) != 0o600)
+    ):
+        raise ValueError(f"{label} file custody is unsafe")
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--directory", required=True)
@@ -152,14 +196,21 @@ def main():
         if len(normalized) != 64 or any(c not in "0123456789abcdef" for c in normalized):
             parser.error("client certificate fingerprints must be SHA-256 hex")
         fingerprints.add(normalized)
-    tls_key_path = Path(args.tls_key)
-    if (not tls_key_path.is_absolute() or tls_key_path.is_symlink()
-            or tls_key_path.parent.resolve(strict=True) != tls_key_path.parent):
-        parser.error("TLS private key path must be absolute and free of symlinked parents")
-    tls_key = tls_key_path.lstat()
-    if (not stat.S_ISREG(tls_key.st_mode) or tls_key.st_uid != os.geteuid()
-            or tls_key.st_mode & 0o077 or tls_key.st_nlink != 1):
-        parser.error("TLS private key must be an owner-controlled private regular file")
+    try:
+        tls_cert_path = validate_tls_material(
+            args.tls_cert, label="TLS server certificate",
+            owner_uid=0, owner_gids={0, os.getegid()},
+        )
+        tls_key_path = validate_tls_material(
+            args.tls_key, label="TLS server private key",
+            owner_uid=os.geteuid(), owner_gids={0, os.getegid()}, private=True,
+        )
+        client_ca_path = validate_tls_material(
+            args.client_ca, label="TLS client CA",
+            owner_uid=0, owner_gids={0, os.getegid()},
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     authority = SQLiteWitnessAuthority(
         args.directory, allow_tpm_guard=args.tpm_index is not None
     )
@@ -180,8 +231,8 @@ def main():
     server.authority = authority
     server.allowed_clients = fingerprints
     context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    context.load_cert_chain(args.tls_cert, args.tls_key)
-    context.load_verify_locations(cafile=args.client_ca)
+    context.load_cert_chain(str(tls_cert_path), str(tls_key_path))
+    context.load_verify_locations(cafile=str(client_ca_path))
     context.verify_mode = ssl.CERT_REQUIRED
     server.socket = context.wrap_socket(server.socket, server_side=True)
     try:
