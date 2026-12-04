@@ -140,6 +140,10 @@ def audit_staging_retention(sink,reader,*,authorize,_connection=None):
             staging_counts=live['counts']
         else:
             staging_counts=sink._counts(c)
+            expected={k:v for k,v in staging_counts.items() if v or k in ('edges','batches')}
+            actual=dict(c.execute('SELECT kind,count(*) FROM staging_node GROUP BY kind').fetchall())
+            actual.update(edges=c.execute('SELECT count(*) FROM staging_edge').fetchone()[0],batches=c.execute('SELECT count(*) FROM staging_batch').fetchone()[0]+c.execute('SELECT count(*) FROM staging_retired_batch').fetchone()[0])
+            if expected!=actual or c.execute('PRAGMA foreign_key_check').fetchone() is not None:raise QueueUnavailable('staging audit mismatch')
         return {'status':'verified','retired_events':retired,'retired_nodes':expected_nodes,'retired_artifacts':artifacts,'retired_batches':expected_batches,'retired_tasks':expected_retired_tasks,'hot_events':total-retired,'total_events':total,'staging_counts':staging_counts,'production_graph':False}
     except BaseException:
         if owns_connection:c.rollback()
