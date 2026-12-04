@@ -620,7 +620,7 @@ def verify_inbox_archive_projection(
         or candidate["namespace"] not in ("inbox_retired_event", "inbox_retired_task")
         or not isinstance(inbox_binding, str)
         or not re.fullmatch(r"[0-9a-f]{64}", inbox_binding)
-        or candidate["binding"] != inbox_binding
+        or not hmac.compare_digest(candidate["binding"], inbox_binding)
         or type(inbox_key) is not bytes
         or len(inbox_key) < 32
         or hmac.compare_digest(inbox_key, archive_reader.source_key)
@@ -639,11 +639,14 @@ def verify_inbox_archive_projection(
         )
         or not isinstance(delivery_destination, str)
         or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", delivery_destination) is None
-        or delivery_mac(
-            archive_reader.source_key,
-            "heavy-delivery-binding.v1",
-            {"source": inbox_binding, "destination": delivery_destination},
-        ) != archive_reader.source_binding
+        or not hmac.compare_digest(
+            delivery_mac(
+                archive_reader.source_key,
+                "heavy-delivery-binding.v1",
+                {"source": inbox_binding, "destination": delivery_destination},
+            ),
+            archive_reader.source_binding,
+        )
     ):
         raise QueueUnavailable("inbox archive projection identity mismatch")
     if (
