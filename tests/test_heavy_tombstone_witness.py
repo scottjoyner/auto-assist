@@ -37,6 +37,7 @@ BINDING = "ab" * 32
 KEY_EPOCH = "cd" * 32
 ARCHIVE_HEAD = "ef" * 32
 REPLICA_RECEIPT = "12" * 32
+ZERO = "0" * 64
 
 
 def audit_for(keys):
@@ -72,12 +73,40 @@ def audit_for(keys):
         "external_monotonic_anchor": False,
         "exact": True,
         "false_positive_possible": False,
+        "retention_cursor": len(keys),
+        "retention_head_sha256": (
+            ZERO
+            if not keys
+            else hashlib.sha256(
+                b"synthetic-retention-head.v1\\0" + b"".join(sorted(keys))
+            ).hexdigest()
+        ),
     }
 
 
-def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
+def with_retention_boundary(audit, *, cursor=None, head=None):
+    if cursor is None:
+        cursor = audit["rows"]
+    if head is None:
+        head = (
+            ZERO
+            if cursor == 0
+            else hashlib.sha256(
+                b"synthetic-retention-head.v1\\0"
+                + str(cursor).encode("ascii")
+                + bytes.fromhex(audit["content_root_sha256"])
+            ).hexdigest()
+        )
+    audit["retention_cursor"] = cursor
+    audit["retention_head_sha256"] = head
+    return audit
+
+
+def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=None):
+    if archive_cursor is None:
+        archive_cursor = audit["retention_cursor"]
     return {
-        "schema": "heavy-tombstone-checkpoint.v2",
+        "schema": "heavy-tombstone-checkpoint.v3",
         "namespace": NAMESPACE,
         "binding": BINDING,
         "key_epoch": KEY_EPOCH,
@@ -91,7 +120,9 @@ def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
         "partition_roots_sha256": audit["partition_roots_sha256"],
         "content_root_sha256": audit["content_root_sha256"],
         "archive_cursor": archive_cursor,
-        "archive_head_sha256": ARCHIVE_HEAD,
+        "archive_head_sha256": ZERO if archive_cursor == 0 else ARCHIVE_HEAD,
+        "retention_cursor": audit["retention_cursor"],
+        "retention_head_sha256": audit["retention_head_sha256"],
         "replica_receipt_sha256": REPLICA_RECEIPT,
         "cold_manifest_generation": None,
         "cold_manifest_sha256": None,
@@ -770,7 +801,7 @@ def _build_cold_generation(tmp_path, cold_root, name, keys):
         cold_root, index, connection, key_epoch=KEY_EPOCH
     )
     connection.commit()
-    return connection, cold, cold.audit()
+    return connection, cold, with_retention_boundary(cold.audit())
 
 
 def _build_replica_for_cold(tmp_path, cold, replica_id):
