@@ -1397,6 +1397,27 @@ def test_inbox_archive_projection_rejects_wrong_identity_key_destination_and_bou
         delivery_destination=delivery.destination, scratch_root=tmp_path,
         max_keys=len(event_keys),
     )
+    previous = dict(payload, retention_cursor=0, retention_head_sha256=ZERO)
+    evidence = verify_inbox_archive_projection(
+        reader, payload, **args, previous_payload=previous
+    )
+    assert evidence.archive_cursor == anchor["cursor"]
+    assert evidence.archive_head_sha256 == anchor["head"]
+    assert evidence.archive_segments == 1
+    unsealed_previous = dict(
+        previous, archive_cursor=1, archive_head_sha256="ab" * 32
+    )
+    with pytest.raises(QueueUnavailable, match="sealed archive boundary"):
+        verify_inbox_archive_projection(
+            reader, payload, **args, previous_payload=unsealed_previous
+        )
+    conflicting_previous = dict(
+        previous, archive_head_sha256="ab" * 32
+    )
+    with pytest.raises(QueueUnavailable, match="conflicting archive boundary"):
+        verify_inbox_archive_projection(
+            reader, payload, **args, previous_payload=conflicting_previous
+        )
     with pytest.raises(QueueUnavailable, match="identity mismatch"):
         verify_inbox_archive_projection(reader, payload, **{**args, "delivery_destination": "wrong-destination"})
     with pytest.raises(QueueUnavailable, match="identity mismatch"):
