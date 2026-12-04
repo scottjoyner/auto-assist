@@ -159,3 +159,35 @@ Focused X1-370 validation at code/test commit
 `930d3ffed5e1d7cbd7bcf051e0aaa6120b0e13ad`: 56 passed in 12.82 seconds;
 Python compilation and diff whitespace checks passed. No production
 retention or live data was modified.
+
+
+## Restored staging replica handoff
+
+The stricter `verify_staging_replica_handoff()` entry point joins the archive
+projection, signed predecessor, and actual replica objects. It does not
+accept a caller-supplied replica verification object, audit, or partition
+reader. It pins the exact candidate receipt digest before restoring into
+private disposable scratch; checks the restored manifest identity and direct
+predecessor against the signed checkpoint; rebuilds the candidate from the
+restored audit; streams both exact sets; and independently derives the
+candidate staging-node keys from authenticated archive events. All evidence
+must refer to the same canonical candidate bytes. Both archive and retirement
+boundaries are checked again after the proof. The scratch directory is
+removed after success or failure.
+
+This path requires an already enrolled cold predecessor and supports only
+`staging_retired_node`. The caller supplies a custodian-controlled archive
+reader, replica location, scratch directory, maximum projected keys and
+maximum replica payload bytes. These are workload bounds, not filesystem
+quotas. Candidate digest pins do not establish external freshness. The
+function verifies the candidate projection, and relies on trusted predecessor
+enrollment for historical source completeness. No signing, publication,
+retention grant, production deletion, or independent custody is implemented.
+
+Focused X1-370 validation at `de254e6ec34224508e3dbc45111416b8b1d59cd1`:
+61 tests passed in 16.74 seconds. Five new cases cover a valid real archive and
+replica, a coherent but substituted key set, a forked cold predecessor, a
+replica byte limit, and a mismatched receipt commitment. Compilation and
+diff whitespace checks passed. This is synthetic qualification only; the
+earlier million-key continuity result does not qualify the new projection
+and restore gate at scale.
