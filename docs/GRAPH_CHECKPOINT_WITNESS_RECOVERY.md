@@ -497,12 +497,16 @@ authorization.
 Outstanding gates:
 
 1. Complete the read-only physical GetCapability preflight on X1-370. The
-   latest prerequisite check found `/dev/tpmrm0` and `/dev/tpm0` present
-   (mode `0660`, owner `nobody:nogroup`) and `scott` in `nogroup`, but neither
-   `tpm2_getcap` nor the `tpm2-tools` package is installed. No TPM capability
-   command was issued. Keep this gate HOLD until the tooling is explicitly
-   installed and the read-only preflight passes. Deathstar has passed, with its
-   full report preserved in the repository.
+   device nodes exist (`/dev/tpmrm0` and `/dev/tpm0`, mode `0660`, owner
+   `nobody:nogroup`) and `scott` belongs to `nogroup`, but the Fleet Commander
+   execution context is constrained (`NoNewPrivs=1`, `CapEff=0`, LSM
+   `unprivileged_userns`). The read-only preflight returned
+   `TPM device open denied: Permission denied`; `sudo -n` cannot elevate in
+   this context, and `tpm2-tools` is not installed. No GetCapability command
+   was issued. Do not weaken the no-new-privileges boundary to bypass this
+   result. Run the preflight from an approved host/root context after tooling
+   installation and explicit device-access qualification. Deathstar has
+   passed, with its full report preserved in the repository.
 2. Review and explicitly execute the two-stage Deathstar owner-auth ceremony
    only after the 32-byte credential has an independently restore-tested
    offline backup. The ceremony verifies the owner credential with a transient
