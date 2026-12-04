@@ -987,3 +987,52 @@ def verify_inbox_replica_handoff(
         replica_receipt_sha256=proposed["replica_receipt_sha256"],
         manifest_sha256=proposed["cold_manifest_sha256"],
     )
+
+
+def verify_inbox_replica_handoff_from_custody(
+    previous_receipt_raw: bytes,
+    candidate_payload: Mapping[str, Any],
+    *,
+    pinned_key: PinnedWitnessKey,
+    archive_reader: GraphArchiveReader,
+    inbox_custody_root: Path,
+    authorize_inbox: Callable[[str, str, str], bool],
+    delivery_destination: str,
+    replica_root: Path,
+    replica_id: str,
+    scratch_root: Path,
+    max_keys: int,
+    max_replica_bytes: int,
+) -> VerifiedInboxReplicaHandoff:
+    """Run the inbox handoff using a key loaded from protected custody.
+
+    The expected inbox binding is taken from the verified signed predecessor;
+    callers do not pass raw key bytes, source IDs, or owner strings. The
+    custodied identity is checked against the archive transport identity and
+    then passed into the same restore, continuity and projection gate.
+    """
+    from .heavy_archive_custody import open_custodied_inbox_identity
+
+    current = verify_signed_receipt(previous_receipt_raw, pinned_key=pinned_key)
+    identity = open_custodied_inbox_identity(
+        inbox_custody_root,
+        expected_binding=current.payload["binding"],
+        archive_reader=archive_reader,
+        authorize=authorize_inbox,
+    )
+    return verify_inbox_replica_handoff(
+        previous_receipt_raw,
+        candidate_payload,
+        pinned_key=pinned_key,
+        archive_reader=archive_reader,
+        inbox_binding=identity.binding,
+        inbox_key=identity.key,
+        inbox_source_id=identity.source_id,
+        inbox_owner=identity.owner,
+        delivery_destination=delivery_destination,
+        replica_root=replica_root,
+        replica_id=replica_id,
+        scratch_root=scratch_root,
+        max_keys=max_keys,
+        max_replica_bytes=max_replica_bytes,
+    )
