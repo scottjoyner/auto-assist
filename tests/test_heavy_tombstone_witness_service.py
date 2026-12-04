@@ -28,7 +28,9 @@ KEY_EPOCH = "cd" * 32
 ZERO = "0" * 64
 
 
-def _write_private(path: Path, raw: bytes):
+def _write_private(path: Path, raw: bytes | str):
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
     path.write_bytes(raw)
     path.chmod(0o600)
 
