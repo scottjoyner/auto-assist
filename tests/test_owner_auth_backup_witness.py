@@ -527,3 +527,73 @@ def test_anchor_refuses_unset_tpm_owner_auth_before_advancing_witness(
             witness=witness,
         )
     assert binding.head is None
+
+
+def test_anchor_proves_tpm_auth_and_serializes_remote_cas_under_local_lock(
+    tmp_path, monkeypatch,
+):
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    events = []
+    secret = b"X" * 32
+    blob = b"encrypted-owner-auth-backup"
+    record = generation(1, ZERO_DIGEST, "c" * 64)
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup,
+        "validate_removable_directory",
+        lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
+    )
+    monkeypatch.setattr(backup, "_read_backup_file", lambda path: blob)
+    monkeypatch.setattr(backup, "decrypt_credential", lambda value, phrase: secret)
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: secret)
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: {"qualified": True})
+    monkeypatch.setattr(
+        backup,
+        "validate_deathstar_tpm_identity",
+        lambda preflight: {"owner_auth_set": True},
+    )
+    monkeypatch.setattr(
+        backup,
+        "verify_owner_auth_bytes_works",
+        lambda candidate, env: events.append("tpm-auth-proof")
+        if candidate == secret
+        else pytest.fail("wrong credential passed to TPM proof"),
+    )
+    monkeypatch.setattr(backup, "_env", lambda device: {})
+    monkeypatch.setattr(
+        backup,
+        "_open_backup_generation_lock",
+        lambda: (events.append("lock") or 10, 11),
+    )
+    monkeypatch.setattr(
+        backup,
+        "_close_backup_generation_lock",
+        lambda directory_fd, lock_fd: events.append("unlock"),
+    )
+    monkeypatch.setattr(
+        backup,
+        "_require_current_backup_generation_at",
+        lambda directory_fd, value, serial, uuid: record,
+    )
+
+    class OrderedBinding(FakeBinding):
+        def advance(self, identity_sha256, expected, proposed):
+            events.append("witness-cas")
+            return super().advance(identity_sha256, expected, proposed)
+
+    binding = OrderedBinding()
+    witness = make_witness(binding)
+    report = backup.anchor_owner_auth_backup(
+        tmp_path / backup.BACKUP_FILENAME,
+        "serial",
+        "uuid",
+        "test-passphrase",
+        witness=witness,
+    )
+    assert report["status"] == "PASS"
+    assert report["witness_anchor_status"] == "anchored"
+    assert report["rollback_protection"] == "TPM_ANCHORED_WITNESS"
+    assert events == ["tpm-auth-proof", "lock", "witness-cas", "unlock"]
