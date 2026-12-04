@@ -248,6 +248,7 @@ class MonotonicCheckpointWitness(Protocol):
         expected_sequence: int,
         expected_receipt_sha256: str,
         payload: Mapping[str, Any],
+        replica_id: str | None = None,
     ) -> bytes:
         """Atomically persist and return the witness-signed successor receipt.
 
@@ -591,6 +592,7 @@ def publish_successor(
     candidate_payload: Mapping[str, Any],
     *,
     pinned_key: PinnedWitnessKey,
+    replica_id: str | None = None,
 ) -> VerifiedWitnessReceipt:
     """Publish one successor using witness CAS; never retries an ambiguous write."""
     try:
@@ -607,6 +609,7 @@ def publish_successor(
             expected_sequence=current.payload["sequence"],
             expected_receipt_sha256=current.digest_sha256,
             payload=_strict_json(candidate_bytes),
+            **({"replica_id": replica_id} if replica_id is not None else {}),
         )
     except Exception as exc:
         raise QueueUnavailable(
