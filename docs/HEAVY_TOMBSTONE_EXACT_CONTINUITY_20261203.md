@@ -289,13 +289,18 @@ At review code head `2382fc90803ce22dfcc636441954eb36554d086f`:
   333,333 terminal-task tombstones. Both archive projections, exact
   continuity checks, local replica read-backs, restores, SQLite integrity
   checks, and WAL checkpoints passed. Peak RSS was 64.83 MiB.
-- A separate 100,000-event CIFS run published both namespaces to the actual
-  NAS, read back all candidate replica objects, and completed both handoffs.
-- X1-370 independently hashed all 518 NAS object blobs and restored both
-  candidate snapshots from the NAS, verifying 100,000 and 33,333 rows across
-  all 256 partitions with matching content roots.
+- A 100,000-event CIFS run published both namespaces to the actual NAS,
+  read back all candidate replica objects, and completed both handoffs.
+- The optimized 1,000,000-event CIFS run also passed for both namespaces:
+  1,000,000 event tombstones and 333,333 terminal-task tombstones, with NAS
+  read-back, archive projection, exact continuity, and restore all passing.
+- X1-370 independently hashed all 518 object blobs from the 1M NAS run
+  (42,932,036 bytes) and restored both candidate snapshots from its own CIFS
+  mount. The restored counts were 1,000,000 and 333,333 across all 256
+  partitions, with matching manifest and content roots.
 
-The million-event run is local-replica qualification. The NAS and cross-host
-qualification is at 100k. Neither run supplies an external monotonic witness,
-proves source-owner completeness for production data, qualifies physical
-power-loss durability, or authorizes production retention/deletion.
+The million-event NAS result now includes independent second-host verification
+and restore, not just a Deathstar-side round trip. Neither run supplies an
+external monotonic witness, proves source-owner completeness for production
+data, qualifies physical power-loss durability, or authorizes production
+retention/deletion.
