@@ -148,11 +148,11 @@ def _service_roots(tmp_path, queue):
 def _make_snapshot_and_payload(tmp_path, context, namespace="inbox_retired_event"):
     inbox = context["inbox"]
     sink = context["sink"]
-    archive = open_archive(sink, context["archive_root"])
     anchor = context["archive_anchor"]
+    archive_reader = context["service"]._open_archive_reader()
     events = [
         event
-        for batches in archive.segments()
+        for batches in archive_reader.segments()
         for batch in batches
         for event in batch["payload"]["events"]
     ]
