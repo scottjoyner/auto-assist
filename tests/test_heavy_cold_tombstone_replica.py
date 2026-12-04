@@ -2,9 +2,10 @@ import errno
 import fcntl
 import hashlib
 import json
-import multiprocessing
 import os
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -62,76 +63,73 @@ def build_two_generations(tmp_path):
 
 
 
-def _kill_replication_after_first_object(source_root, replica_root, replica_id):
-    original = replica_module._copy_atomic
+def _run_killed_child(mode, *arguments):
+    source_root = Path(__file__).resolve().parents[1] / "src"
+    script = r"""
+import os
+import sys
+import types
+from pathlib import Path
 
+source_root = Path(sys.argv[1])
+mode = sys.argv[2]
+arguments = sys.argv[3:]
+package = types.ModuleType("assistx")
+package.__path__ = [str(source_root / "assistx")]
+sys.modules["assistx"] = package
+from assistx import heavy_cold_tombstone_replica as replica
+
+namespace = "inbox_retired_event"
+binding = "ab" * 32
+key_epoch = "cd" * 32
+
+if mode == "replicate-after-first-object":
+    source, root, replica_id = map(Path, arguments[:2]) + (arguments[2],)
+    original = replica._copy_atomic
     def terminate_after_copy(*args, **kwargs):
         original(*args, **kwargs)
         os._exit(86)
-
-    replica_module._copy_atomic = terminate_after_copy
-    replicate_cold_snapshot(
-        source_root,
-        replica_root,
-        namespace=NAMESPACE,
-        binding=BINDING,
-        key_epoch=KEY_EPOCH,
-        replica_id=replica_id,
+    replica._copy_atomic = terminate_after_copy
+    replica.replicate_cold_snapshot(
+        source, root, namespace=namespace, binding=binding,
+        key_epoch=key_epoch, replica_id=replica_id,
     )
-
-
-def _kill_replication_before_receipt(source_root, replica_root, replica_id):
-    original = replica_module._write_atomic
-
+elif mode == "replicate-before-receipt":
+    source, root, replica_id = Path(arguments[0]), Path(arguments[1]), arguments[2]
+    original = replica._write_atomic
     def terminate_before_receipt(destination, content, **kwargs):
         if destination.name == "RECEIPT.json":
             os._exit(87)
         return original(destination, content, **kwargs)
-
-    replica_module._write_atomic = terminate_before_receipt
-    replicate_cold_snapshot(
-        source_root,
-        replica_root,
-        namespace=NAMESPACE,
-        binding=BINDING,
-        key_epoch=KEY_EPOCH,
-        replica_id=replica_id,
+    replica._write_atomic = terminate_before_receipt
+    replica.replicate_cold_snapshot(
+        source, root, namespace=namespace, binding=binding,
+        key_epoch=key_epoch, replica_id=replica_id,
     )
-
-
-def _kill_restore_after_first_object(
-    replica_root,
-    replica_id,
-    destination,
-    expected_manifest_sha256,
-    expected_receipt_sha256,
-):
-    original = replica_module._copy_atomic
-
+elif mode == "restore-after-first-object":
+    root, replica_id, destination = Path(arguments[0]), arguments[1], Path(arguments[2])
+    expected_manifest, expected_receipt = arguments[3], arguments[4]
+    original = replica._copy_atomic
     def terminate_after_copy(*args, **kwargs):
         original(*args, **kwargs)
         os._exit(88)
-
-    replica_module._copy_atomic = terminate_after_copy
-    restore_cold_replica(
-        replica_root,
-        replica_id,
-        destination,
-        expected_manifest_sha256=expected_manifest_sha256,
-        expected_receipt_sha256=expected_receipt_sha256,
+    replica._copy_atomic = terminate_after_copy
+    replica.restore_cold_replica(
+        root, replica_id, destination,
+        expected_manifest_sha256=expected_manifest,
+        expected_receipt_sha256=expected_receipt,
     )
-
-
-def _join_killed_process(process, expected_exitcode):
-    process.start()
-    process.join(timeout=30)
-    if process.is_alive():
-        process.terminate()
-        process.join(timeout=5)
-        pytest.fail("process-kill qualification child did not exit")
-    assert process.exitcode == expected_exitcode
-
-
+else:
+    raise SystemExit("unknown process-kill mode")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(source_root), mode, *map(str, arguments)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return completed.returncode
 
 def test_replica_readback_restore_and_exact_content_match(tmp_path):
     _, source, expected_keys = build_two_generations(tmp_path)
@@ -598,11 +596,15 @@ def test_real_process_termination_preserves_replica_and_never_publishes_partial_
     )
 
     partial_id = "8" * 32
-    first_kill = multiprocessing.get_context("fork").Process(
-        target=_kill_replication_after_first_object,
-        args=(tmp_path / "cold", replica_root, partial_id),
+    assert (
+        _run_killed_child(
+            "replicate-after-first-object",
+            tmp_path / "cold",
+            replica_root,
+            partial_id,
+        )
+        == 86
     )
-    _join_killed_process(first_kill, 86)
     partial_dir = replica_root / "replicas" / partial_id
     assert len(list((partial_dir / "objects").glob("*.blob"))) == 1
     assert not (partial_dir / "RECEIPT.json").exists()
@@ -610,11 +612,15 @@ def test_real_process_termination_preserves_replica_and_never_publishes_partial_
         verify_cold_replica(replica_root, partial_id)
 
     receipt_kill_id = "9" * 32
-    receipt_kill = multiprocessing.get_context("fork").Process(
-        target=_kill_replication_before_receipt,
-        args=(tmp_path / "cold", replica_root, receipt_kill_id),
+    assert (
+        _run_killed_child(
+            "replicate-before-receipt",
+            tmp_path / "cold",
+            replica_root,
+            receipt_kill_id,
+        )
+        == 87
     )
-    _join_killed_process(receipt_kill, 87)
     receipt_kill_dir = replica_root / "replicas" / receipt_kill_id
     assert len(list((receipt_kill_dir / "objects").glob("*.blob"))) == 3
     assert not (receipt_kill_dir / "RECEIPT.json").exists()
@@ -622,17 +628,17 @@ def test_real_process_termination_preserves_replica_and_never_publishes_partial_
         verify_cold_replica(replica_root, receipt_kill_id)
 
     destination = tmp_path / "killed-restore"
-    restore_kill = multiprocessing.get_context("fork").Process(
-        target=_kill_restore_after_first_object,
-        args=(
+    assert (
+        _run_killed_child(
+            "restore-after-first-object",
             replica_root,
             previous.replica_id,
             destination,
             cold.manifest_digest_sha256,
             previous.receipt_sha256,
-        ),
+        )
+        == 88
     )
-    _join_killed_process(restore_kill, 88)
 
     assert not destination.exists()
     assert len(list(tmp_path.glob(".cold-restore-*"))) == 1
