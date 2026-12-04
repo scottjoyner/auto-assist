@@ -1050,17 +1050,21 @@ def anchor_owner_auth_backup(
         raise BackupHold(
             "backup plaintext does not match the current root-only owner credential"
         )
-    generation_record = _require_current_backup_generation(
-        blob, expected_serial, expected_uuid
-    )
+    directory_fd, lock_fd = _open_backup_generation_lock()
     try:
-        anchor_status = witness.advance_generation(generation_record)
-        witness.require_generation(generation_record)
-    except OwnerAuthBackupWitnessHold as exc:
-        raise BackupHold(
-            "owner-auth backup generation could not be reconciled with the "
-            "TPM-anchored witness"
-        ) from exc
+        generation_record = _require_current_backup_generation_at(
+            directory_fd, blob, expected_serial, expected_uuid
+        )
+        try:
+            anchor_status = witness.advance_generation(generation_record)
+            witness.require_generation(generation_record)
+        except OwnerAuthBackupWitnessHold as exc:
+            raise BackupHold(
+                "owner-auth backup generation could not be reconciled with the "
+                "TPM-anchored witness"
+            ) from exc
+    finally:
+        _close_backup_generation_lock(directory_fd, lock_fd)
     return {
         "action": "anchor-owner-auth-backup-generation",
         "status": "PASS",

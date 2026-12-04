@@ -180,7 +180,11 @@ class OwnerAuthBackupWitness:
             identity = self.binding.identity()
         except Exception as exc:
             raise OwnerAuthBackupWitnessHold("owner-auth witness binding is invalid") from exc
-        if identity.get("checkpoint_id") != self.scope_id or identity.get("epoch") != self.epoch:
+        if (
+            not isinstance(identity, dict)
+            or identity.get("checkpoint_id") != self.scope_id
+            or identity.get("epoch") != self.epoch
+        ):
             raise OwnerAuthBackupWitnessHold("owner-auth witness scope does not match its binding")
 
     @staticmethod
