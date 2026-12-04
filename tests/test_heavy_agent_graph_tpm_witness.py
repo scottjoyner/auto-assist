@@ -572,6 +572,30 @@ def test_tpm_guard_holds_on_unrecognized_pending_singleton(tmp_path):
     assert state == 1
     assert heads == 0
 
+
+
+def test_tpm_guard_rechecks_schema_shape_on_each_recovery(tmp_path):
+    _, base, counter, _, binding, identity = make(tmp_path)
+    db = sqlite3.connect(base.db_path)
+    try:
+        db.execute(
+            "ALTER TABLE witness_tpm_counter_pending "
+            "RENAME TO witness_tpm_counter_pending_old"
+        )
+        db.execute(
+            "CREATE TABLE witness_tpm_counter_pending ("
+            "singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+            "payload TEXT NOT NULL, signature BLOB NOT NULL)"
+        )
+        db.execute("DROP TABLE witness_tpm_counter_pending_old")
+        db.commit()
+    finally:
+        db.close()
+
+    with pytest.raises(ValueError, match="TPM witness guard schema mismatch"):
+        binding.read(identity)
+    assert counter.value == 1
+
 def test_tpm_counter_ahead_without_pending_intent_is_rollback_hold(tmp_path):
     _,_,counter,authority,binding,identity=make(tmp_path)
     counter.value+=1

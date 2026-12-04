@@ -769,7 +769,6 @@ class TPMAnchoredSQLiteWitnessAuthority:
                 else:
                     if counter_baseline is not None:
                         raise ValueError("counter baseline may only be supplied when first anchoring a fresh witness")
-                    self._verify_guard_schema(db)
                     db.execute("BEGIN IMMEDIATE")
                     self._recover(db)
                     db.commit()
@@ -825,23 +824,19 @@ class TPMAnchoredSQLiteWitnessAuthority:
         return None if row is None else {"sequence":row[0],"checksum":row[1]}
 
     def _recover(self,db):
-        state_rows=db.execute(
-            f"SELECT singleton,counter_value FROM {self.STATE_TABLE}"
-        ).fetchall()
-        if not state_rows:
+        self._verify_guard_schema(db)
+        state_row=db.execute(
+            f"SELECT counter_value FROM {self.STATE_TABLE} WHERE singleton=1"
+        ).fetchone()
+        if state_row is None:
             raise ValueError("TPM witness counter state missing")
-        if len(state_rows)!=1 or state_rows[0][0]!=1:
-            raise ValueError("TPM witness counter state row cardinality or singleton invalid")
-        old_counter=state_rows[0][1]
+        old_counter=state_row[0]
         if (type(old_counter) is not int
                 or not 0 <= old_counter <= _SQLITE_INTEGER_MAX):
             raise ValueError("TPM witness counter state outside SQLite INTEGER range")
-        pending_rows=db.execute(
-            f"SELECT singleton,payload,signature FROM {self.PENDING_TABLE}"
-        ).fetchall()
-        if len(pending_rows)>1 or any(row[0]!=1 for row in pending_rows):
-            raise ValueError("TPM witness pending intent row cardinality or singleton invalid")
-        pending=None if not pending_rows else (pending_rows[0][1],pending_rows[0][2])
+        pending=db.execute(
+            f"SELECT payload,signature FROM {self.PENDING_TABLE} WHERE singleton=1"
+        ).fetchone()
         actual=self._counter_read()
         if pending is None:
             if actual!=old_counter:
