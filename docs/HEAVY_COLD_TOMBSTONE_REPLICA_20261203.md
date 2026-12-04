@@ -135,6 +135,20 @@ external witness must independently repeat the exact set scan from its own
 stable evidence, validate source-owner archive completeness and replica
 custody, and only then commit/sign the exact candidate bytes.
 
+### Custodied archive head binding
+
+The handoff now also has a stricter entry point that accepts a
+`GraphArchiveReader` opened through the separately pinned archive-custody
+loader. It audits the trusted archive prefix before and after exact-set and
+replica validation, then derives the checkpoint cursor/head from that verified
+archive instead of trusting caller-supplied values.
+
+A real archive/custody integration test verifies the separate transport and
+archive keys, pinned anchor digest, complete archive audit, cold snapshot,
+replica, and resulting witness payload. The independent witness must still
+repeat this validation and establish source-owner completeness; this client
+path does not establish administrative separation by itself.
+
 ## Restore
 
 restore_cold_replica() requires both the current manifest digest and the
