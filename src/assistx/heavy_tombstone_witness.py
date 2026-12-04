@@ -254,9 +254,12 @@ class MonotonicCheckpointWitness(Protocol):
         A production implementation must independently fetch the replica using
         witness-owned credentials; verify the receipt digest, every object,
         manifest ancestry and partition root; run exact-set continuity against
-        its own prior witnessed partition streams; and validate source-owner
-        archive evidence before performing durable CAS and signing. It must not
-        treat client-supplied counts or digests as evidence by themselves.
+        its own prior witnessed partition streams; independently run
+        archive-to-tombstone source-completeness checks for every replay
+        namespace; compare source-derived keys with witness-owned partitioned
+        indexes; and validate source-owner archive evidence before durable CAS
+        and signing. Client-supplied counts, digests or completeness reports are
+        not evidence by themselves.
         """
 
 
