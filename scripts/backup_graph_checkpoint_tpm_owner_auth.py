@@ -1110,7 +1110,9 @@ def verify_owner_auth_backup(
     }
 
 
-def _write_owner_auth_file(secret: bytes, *, pre_publish_check=None) -> bool:
+def _write_owner_auth_file(
+    secret: bytes, *, pre_publish_check=None, pre_link_check=None
+) -> bool:
     """Use the same atomic publisher as initial credential generation."""
     try:
         return _publish_owner_auth_file(
@@ -1119,6 +1121,7 @@ def _write_owner_auth_file(secret: bytes, *, pre_publish_check=None) -> bool:
             auth_file=DEFAULT_AUTH_FILE,
             check_directory=_check_credential_directory,
             pre_publish_check=pre_publish_check,
+            pre_link_check=pre_link_check,
             hold_type=BackupHold,
         )
     except CeremonyHold as exc:
@@ -1164,23 +1167,50 @@ def restore_owner_auth_backup(
             "no owner authorization file was created or overwritten"
         ) from exc
 
-    def pre_publish_check(directory_fd):
-        current = _require_current_backup_generation_at(
-            directory_fd, blob, expected_serial, expected_uuid
-        )
-        _require_witness_generation(witness, current)
-        # This must be the final external check before atomic credential
-        # publication: local history and the remote witness may take time.
-        _, current_blob = _revalidate_backup_media_and_read(
-            backup_file, expected_serial, expected_uuid, expected_media=media
-        )
-        if not hmac.compare_digest(current_blob, blob):
-            raise BackupHold("encrypted backup changed before credential publication")
-
-    file_created = _write_owner_auth_file(
-        secret,
-        pre_publish_check=pre_publish_check,
+    # Keep the selected removable-media directory pinned through the
+    # final no-replace credential link, not merely through TPM proof.
+    media_directory_fd, pinned_media = _open_backup_media_directory(
+        backup_file.parent,
+        expected_serial,
+        expected_uuid,
+        expected_media=media,
     )
+    try:
+        def revalidate_selected_backup():
+            _, current_blob = _revalidate_backup_media_and_read(
+                backup_file,
+                expected_serial,
+                expected_uuid,
+                expected_media=pinned_media,
+                directory_fd=media_directory_fd,
+            )
+            if not hmac.compare_digest(current_blob, blob):
+                raise BackupHold("encrypted backup changed before credential publication")
+
+        def check_generation_and_witness(directory_fd):
+            current = _require_current_backup_generation_at(
+                directory_fd, blob, expected_serial, expected_uuid
+            )
+            _require_witness_generation(witness, current)
+
+        def pre_publish_check(directory_fd):
+            check_generation_and_witness(directory_fd)
+            revalidate_selected_backup()
+
+        def pre_link_check(directory_fd):
+            # Stage-file fsync/readback has completed. Repeat the remote
+            # witness check first, then make media/ciphertext validation the
+            # last external operation before the atomic hard link.
+            check_generation_and_witness(directory_fd)
+            revalidate_selected_backup()
+
+        file_created = _write_owner_auth_file(
+            secret,
+            pre_publish_check=pre_publish_check,
+            pre_link_check=pre_link_check,
+        )
+    finally:
+        os.close(media_directory_fd)
     restored = _read_owner_auth()
     if not hmac.compare_digest(secret, restored):
         raise BackupHold("restored owner authorization failed its in-memory readback check")

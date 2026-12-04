@@ -285,6 +285,7 @@ def _publish_owner_auth_file(
     auth_file: Path | None = None,
     check_directory=None,
     pre_publish_check=None,
+    pre_link_check=None,
     hold_type: type[Exception] = CeremonyHold,
 ) -> bool:
     """Durably publish one 32-byte credential without exposing partial bytes."""
@@ -344,6 +345,15 @@ def _publish_owner_auth_file(
                 raise hold_type("staged owner authorization metadata is invalid") from exc
             if not hmac.compare_digest(os.pread(fd, AUTH_BYTES + 1, 0), secret):
                 raise hold_type("staged owner authorization failed its pre-publication readback")
+            if pre_link_check is not None:
+                try:
+                    # Recheck external evidence after the staged credential is
+                    # durable and immediately before its atomic no-replace link.
+                    pre_link_check(directory_fd)
+                except hold_type:
+                    raise
+                except Exception as exc:
+                    raise hold_type("final pre-publication owner-auth evidence check failed") from exc
             try:
                 os.link(
                     temp_name,

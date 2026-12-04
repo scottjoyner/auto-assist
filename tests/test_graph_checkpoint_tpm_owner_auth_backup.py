@@ -1192,6 +1192,71 @@ def test_media_revalidation_detects_backup_directory_replacement(tmp_path, monke
     assert directory.is_dir()
 
 
+
+def test_restore_revalidates_pinned_media_after_staging_before_credential_link(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    backup_dir = tmp_path / "usb" / "assistx-witness-backup"
+    backup_dir.mkdir(parents=True, mode=0o700)
+    backup_dir.chmod(0o700)
+    backup_file = backup_dir / backup.BACKUP_FILENAME
+    write_registered_backup(
+        backup_file,
+        backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE),
+    )
+    displaced = backup_dir.with_name("assistx-witness-backup.displaced")
+    media = {
+        "filesystem": "ext4",
+        "device_bus": "usb",
+        "device_serial": "serial",
+    }
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "validate_removable_directory",
+        lambda *args, **kwargs: media,
+    )
+    monkeypatch.setattr(
+        backup, "read_physical_preflight",
+        lambda device: deathstar_preflight(),
+    )
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works",
+        lambda secret, env: None,
+    )
+
+    original_fsync = backup.os.fsync
+    replaced = {"value": False}
+
+    def replace_media_after_staging_fsync(fd):
+        info = backup.os.fstat(fd)
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_size == backup.AUTH_BYTES
+            and not replaced["value"]
+        ):
+            backup_dir.rename(displaced)
+            backup_dir.mkdir(mode=0o700)
+            replaced["value"] = True
+        return original_fsync(fd)
+
+    monkeypatch.setattr(backup.os, "fsync", replace_media_after_staging_fsync)
+
+    with pytest.raises(backup.BackupHold, match="directory changed while validating"):
+        backup.restore_owner_auth_backup(
+            backup_file, "serial", "uuid", TEST_PHRASE
+        )
+
+    assert replaced["value"]
+    assert not auth_file.exists()
+    assert not list(auth_file.parent.glob(
+        backup.RESTORE_TEMP_PREFIX + "[0-9a-f]" * 32
+    ))
+    assert (displaced / backup.BACKUP_FILENAME).is_file()
+
+
 def test_backup_directory_rejects_wrong_media_before_creating_directory(tmp_path, monkeypatch):
     parent = tmp_path / "not-a-mount"
     parent.mkdir()
