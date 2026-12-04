@@ -397,7 +397,7 @@ def test_backup_generation_writer_refuses_local_rollback_before_append(
     binding = FakeBinding()
     binding.head = {"sequence": 1, "checksum": "f" * 64}
     witness = make_witness(binding)
-    with pytest.raises(backup.BackupHold, match="does not match"):
+    with pytest.raises(backup.BackupHold, match="not aligned"):
         backup._record_backup_generation(
             backup_file,
             "usb-serial",
