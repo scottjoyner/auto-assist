@@ -60,6 +60,7 @@ class CustodiedInboxIdentity:
     source_id: str
     owner: str
     binding: str
+    key_epoch: str
     key: bytes = field(repr=False)
 
 
@@ -67,6 +68,7 @@ def open_custodied_inbox_identity(
     custody_root,
     *,
     expected_binding,
+    expected_key_epoch,
     archive_reader,
     authorize,
 ):
@@ -81,6 +83,8 @@ def open_custodied_inbox_identity(
     if (
         not isinstance(expected_binding, str)
         or not _HEX.fullmatch(expected_binding)
+        or not isinstance(expected_key_epoch, str)
+        or not _HEX.fullmatch(expected_key_epoch)
         or not isinstance(archive_reader, GraphArchiveReader)
         or Path(custody_root).resolve() == archive_reader.root.resolve()
     ):
@@ -107,7 +111,7 @@ def open_custodied_inbox_identity(
         )
         if (
             not isinstance(identity, dict)
-            or set(identity) != {"schema", "source_id", "owner", "binding"}
+            or set(identity) != {"schema", "source_id", "owner", "binding", "key_epoch"}
             or identity["schema"] != "heavy-inbox-custody.v1"
             or not isinstance(identity["source_id"], str)
             or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", identity["source_id"]) is None
@@ -117,6 +121,8 @@ def open_custodied_inbox_identity(
             or identity["owner"] != identity["owner"].strip().lower()
             or not isinstance(identity["binding"], str)
             or not _HEX.fullmatch(identity["binding"])
+            or not isinstance(identity["key_epoch"], str)
+            or not _HEX.fullmatch(identity["key_epoch"])
             or _canonical(identity).encode() != raw
         ):
             raise ValueError("inbox identity schema or encoding")
@@ -131,6 +137,7 @@ def open_custodied_inbox_identity(
     if (
         not hmac.compare_digest(derived, identity["binding"])
         or not hmac.compare_digest(identity["binding"], expected_binding)
+        or not hmac.compare_digest(identity["key_epoch"], expected_key_epoch)
     ):
         raise QueueUnavailable("inbox identity differs from signed predecessor")
     if authorize(identity["source_id"], identity["owner"], identity["binding"]) is not True:
@@ -140,5 +147,6 @@ def open_custodied_inbox_identity(
         source_id=identity["source_id"],
         owner=identity["owner"],
         binding=identity["binding"],
+        key_epoch=identity["key_epoch"],
         key=key,
     )
