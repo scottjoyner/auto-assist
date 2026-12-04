@@ -193,3 +193,55 @@ def test_router_accepts_only_matched_signed_owner_and_current_status(signed_api,
     stamped=module.bound_principal(verified,a)
     assert stamped==OWNER_A
     assert module.assert_claim_owner(stamped,status_response(a_client).json()) is None
+
+
+@pytest.mark.parametrize("case", ["valid", "legacy", "missing_owner", "wrong_kind", "wrong_generation", "wrong_artifact", "cloud", "expired", "wrong_handle", "changed_prompt", "changed_budget", "missing_wire_digest", "wrong_wire_digest"])
+def test_mobile_claim_is_narrowed_to_current_admitted_artifact(monkeypatch, case):
+    from assistx import mobile_agent_routes as mobile
+    monkeypatch.setenv("ASSISTX_REQUIRE_OWNER_BINDING", "false" if case == "legacy" else "true")
+    monkeypatch.setenv("ASSISTX_EXECUTOR_BOOTSTRAP_TOKEN", "synthetic-bootstrap-only")
+    monkeypatch.setenv("ASSISTX_EXECUTOR_DEFAULT_MODEL_ALIASES", "auto/code,auto/other")
+    monkeypatch.setenv("KIPNERTER_MOBILE_MODEL_HANDLE_SECRET", "synthetic-test-key")
+    private = Ed25519PrivateKey.generate()
+    codec = ExecutorTokenCodec(private_key=private, key_id="test-ephemeral")
+    monkeypatch.setattr(auth.ExecutorTokenCodec, "signer_from_env", classmethod(lambda cls: codec))
+    fingerprint = "sha256:chosen"
+    handle = mobile._mobile_model_handle({"artifact_fingerprint": fingerprint})
+    payload = {"model": "auto/local", "local_only": True, "allow_cloud": False,
+               "messages": [{"role": "user", "content": "synthetic"}], "max_tokens": 32,
+               "temperature": 0.2, "stream": False,
+               "allowed_tools": ["terminal"], "allowed_model_aliases": ["auto/local", "auto/code"],
+               "metadata": {"assistx_mobile_model_handle": handle, "assistx_artifact_fingerprint": fingerprint,
+                            "assistx_source": True, "privacy": "local_only", "local_only": True,
+                            "assistx_mobile_request_id": "kmr:" + "b"*32}}
+    t = task(None if case == "missing_owner" else OWNER_A)
+    t["kind"] = "other" if case == "wrong_kind" else "mobile_model_inference_v1"
+    projection = {"generation": 80 if case == "wrong_generation" else 81,
+                  "expires_at_ms": 1 if case == "expired" else int(time.time()*1000)+60000,
+                  "providers": [{"models": [{"artifact_fingerprint": fingerprint, "alias": "chosen"}]}]}
+    monkeypatch.setattr(mobile, "_current_runtime_projection", lambda: projection)
+    from assistx.mobile_request_digest import WIRE_FIELDS, mobile_request_digest
+    t["mobile_wire_sha256"] = mobile_request_digest({k: payload[k] for k in WIRE_FIELDS})
+    if case == "changed_prompt": payload["messages"][0]["content"] = "modified after creation"
+    if case == "changed_budget": payload["max_tokens"] = 64
+    if case == "missing_wire_digest": t.pop("mobile_wire_sha256")
+    if case == "wrong_wire_digest": t["mobile_wire_sha256"] = "0"*64
+    if case == "wrong_artifact": payload["metadata"]["assistx_artifact_fingerprint"] = "sha256:other"
+    if case == "wrong_handle": payload["metadata"]["assistx_mobile_model_handle"] = "model:v1:" + "a"*32
+    if case == "cloud": payload["allow_cloud"] = True
+    t["payload_json"] = json.dumps(payload)
+    app = FastAPI()
+    app.include_router(build_executor_security_router(lambda: NativeMemoryFake(t)))
+    response = token_response(TestClient(app))
+    assert response.status_code == (200 if case == "valid" else 409)
+    if case == "valid":
+        c = codec.decode(response.json()["token"], audience="auto-router")
+        from assistx.mobile_request_digest import WIRE_FIELDS, mobile_request_digest
+        assert c["mobile_artifact_scope"] == {"model_handle": handle, "artifact_fingerprint": fingerprint,
+            "request_sha256": mobile_request_digest({k: payload[k] for k in WIRE_FIELDS})}
+        assert c["allowed_model_aliases"] == ["auto/local"]
+        assert c["allowed_tools"] == [] and c["allowed_paths"] == []
+        assert c["max_attempts"] == 1 and "context" not in c["scopes"]
+        assert c["owner_subject"] == OWNER_A["owner_subject"]
+    else:
+        assert "token" not in response.json()
