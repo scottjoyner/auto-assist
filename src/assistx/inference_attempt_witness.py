@@ -98,6 +98,9 @@ class WitnessedAttemptLedger(DurableAttemptLedger):
         except Exception:
             raise AttemptDenied("witness_signature_invalid") from None
 
+    def _stage_successor(self, conn: sqlite3.Connection, generation: int, root: str) -> None:
+        """Optional durable successor staging before the independent CAS."""
+
     @contextmanager
     def _transaction(self):
         with closing(self._connect()) as conn, conn:
@@ -116,6 +119,7 @@ class WitnessedAttemptLedger(DurableAttemptLedger):
             # SQLite write lock is held throughout. The CAS is independent of
             # SQLite and must be durably committed before it returns success.
             next_root = state_root(conn)
+            self._stage_successor(conn, before.generation + 1, next_root)
             nonce = secrets.token_hex(32)
             try:
                 after = self._witness.advance(self.authority_id, before.generation,
