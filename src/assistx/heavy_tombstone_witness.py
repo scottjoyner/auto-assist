@@ -258,6 +258,11 @@ class MonotonicCheckpointWitness(Protocol):
         its own prior witnessed partition streams; and validate source-owner
         archive evidence before performing durable CAS and signing. It must not
         treat client-supplied counts or digests as evidence by themselves.
+
+        replica_id is an untrusted locator hint, not a checkpoint commitment.
+        The witness must verify that the located receipt's full SHA-256 equals
+        payload["replica_receipt_sha256"] and that its embedded replica ID
+        equals the supplied locator before accepting any object.
         """
 
 
