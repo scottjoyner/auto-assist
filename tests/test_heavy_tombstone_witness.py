@@ -1258,7 +1258,7 @@ def test_staging_replica_handoff_checks_actual_restored_objects(tmp_path, queue,
     else:
         error = {
             "substitution": "root mismatch",
-            "fork": "cold manifest generation or digest regressed",
+            "fork": "predecessor manifest mismatch",
             "byte_limit": "byte limit",
             "receipt_tamper": "replica commitment",
         }[case]
@@ -1588,7 +1588,7 @@ def test_inbox_replica_handoff_restores_and_rederives_archive_projection(
     else:
         error = {
             "substitution": "root mismatch",
-            "fork": "predecessor manifest mismatch",
+            "fork": "cold manifest generation or digest regressed",
             "wrong_key": "identity mismatch",
             "wrong_destination": "identity mismatch",
             "byte_limit": "byte limit",
