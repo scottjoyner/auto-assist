@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
+from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
 from assistx.heavy_task_queue import QueueUnavailable
 from assistx.heavy_tombstone_witness import (
     PinnedWitnessKey,
@@ -456,7 +457,6 @@ def test_witness_receipt_binds_cold_manifest_and_detects_local_manifest_rollback
     tmp_path,
 ):
     from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
-from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
 
     connection, index = make_cold_source(
         tmp_path / "source.db", [b"\x0b" + b"p" * 31]
