@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -84,7 +85,7 @@ binding = "ab" * 32
 key_epoch = "cd" * 32
 
 if mode == "replicate-after-first-object":
-    source, root, replica_id = map(Path, arguments[:2]) + (arguments[2],)
+    source, root, replica_id = Path(arguments[0]), Path(arguments[1]), arguments[2]
     original = replica._copy_atomic
     def terminate_after_copy(*args, **kwargs):
         original(*args, **kwargs)
@@ -123,7 +124,14 @@ else:
     raise SystemExit("unknown process-kill mode")
 """
     completed = subprocess.run(
-        [sys.executable, "-c", script, str(source_root), mode, *map(str, arguments)],
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(source_root),
+            mode,
+            *map(str, arguments),
+        ],
         capture_output=True,
         text=True,
         timeout=30,
