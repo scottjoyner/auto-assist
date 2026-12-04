@@ -1485,7 +1485,8 @@ def test_inbox_replica_handoff_restores_and_rederives_archive_projection(
 ):
     from assistx.heavy_graph_restore import GraphArchiveReader
     from assistx.heavy_graph_inbox import _FINAL_STATUSES
-    from assistx.heavy_tombstone_continuity import verify_inbox_replica_handoff
+    from assistx.heavy_tombstone_continuity import verify_inbox_replica_handoff_from_custody
+    from assistx.heavy_graph_delivery import _canonical as delivery_canonical
 
     inbox_source, delivery, sink, archive_root = setup_archive(queue)
     archive = open_archive(sink, archive_root)
@@ -1566,12 +1567,30 @@ def test_inbox_replica_handoff_restores_and_rederives_archive_projection(
         replica=replica,
     )
 
+    custody_root = tmp_path / "inbox-source-custody"
+    custody_root.mkdir(mode=0o700)
+    custody_key = b"q" * 32 if case == "wrong_key" else inbox_source.key
+    (custody_root / "inbox.key").write_bytes(custody_key)
+    (custody_root / "inbox.key").chmod(0o600)
+    identity = {
+        "schema": "heavy-inbox-custody.v1",
+        "source_id": "source1",
+        "owner": "a",
+        "binding": inbox_source.binding,
+    }
+    (custody_root / "inbox.identity.json").write_bytes(
+        delivery_canonical(identity).encode()
+    )
+    (custody_root / "inbox.identity.json").chmod(0o600)
+
     def verify():
-        return verify_inbox_replica_handoff(
+        return verify_inbox_replica_handoff_from_custody(
             previous_raw, proposed, pinned_key=pinned,
-            archive_reader=reader, inbox_binding=inbox_source.binding,
-            inbox_key=b"q" * 32 if case == "wrong_key" else inbox_source.key,
-            inbox_source_id="source1", inbox_owner="a",
+            archive_reader=reader, inbox_custody_root=custody_root,
+            authorize_inbox=lambda source_id, owner, binding: (
+                source_id == "source1" and owner == "a"
+                and binding == inbox_source.binding
+            ),
             delivery_destination=(
                 "wrong-destination" if case == "wrong_destination"
                 else delivery.destination
@@ -1593,7 +1612,7 @@ def test_inbox_replica_handoff_restores_and_rederives_archive_projection(
         error = {
             "substitution": "root mismatch",
             "fork": "cold manifest generation or digest regressed",
-            "wrong_key": "identity mismatch",
+            "wrong_key": "identity differs from signed predecessor",
             "wrong_destination": "identity mismatch",
             "byte_limit": "byte limit",
         }[case]
