@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from fastapi import APIRouter, FastAPI, Request
+import pytest
 from fastapi.testclient import TestClient
 
 from assistx import mobile_agent_routes as mobile
@@ -583,3 +584,40 @@ def test_mobile_handle_default_private_mount_and_explicit_disable(monkeypatch, t
     assert mobile._mobile_model_handle(model) == mobile._mobile_model_handle(model, secret="c" * 64)
     monkeypatch.setenv("KIPNERTER_MOBILE_MODEL_HANDLE_SECRET_FILE", "")
     assert mobile._mobile_model_handle(model) is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status,code", [
+    (401, "fleet_model_authority_unavailable"),
+    (403, "fleet_model_authority_unavailable"),
+    (504, "fleet_model_deadline_exceeded"),
+    (429, "fleet_model_unavailable"),
+    (500, "fleet_model_unavailable"),
+])
+def test_mobile_model_router_failure_is_typed_and_redacted(monkeypatch, stream, status, code):
+    monkeypatch.setenv("TRUSTED_AUTH_HEADER", "Tailscale-User-Login")
+    monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS", _ALLOWED_LOGIN)
+    monkeypatch.setenv("KIPNERTER_MOBILE_MODEL_HANDLE_SECRET", "test-mobile-handle-secret")
+    monkeypatch.setenv("FLEET_ROUTER_URL", "http://router:8088")
+    monkeypatch.setenv("FLEET_ROUTER_BEARER_TOKEN", "test-only-bearer")
+    projection = _projection()
+    projection["expires_at_ms"] = 9_999_999_999_999
+    monkeypatch.setattr(mobile, "_current_runtime_projection", lambda: projection)
+    handle = mobile._mobile_model_handle(projection["providers"][0]["models"][0])
+    import httpx
+    original = httpx.AsyncClient
+    calls = []
+    def fail(request):
+        calls.append(request.method)
+        return httpx.Response(status, json={"detail": "private-upstream-diagnostic"})
+    monkeypatch.setattr(mobile.httpx, "AsyncClient", lambda *a, **kw: original(*a, transport=httpx.MockTransport(fail), **kw))
+    response = TestClient(_app()).post(
+        "/api/v1/model/chat/completions",
+        headers={"Tailscale-User-Login": _ALLOWED_LOGIN},
+        json={"model_handle": handle, "messages": [{"role": "user", "content": "test"}], "stream": stream},
+    )
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"error": code}}
+    assert calls == ["POST"]
+    assert "private-upstream-diagnostic" not in response.text
+    assert "test-only-bearer" not in response.text
