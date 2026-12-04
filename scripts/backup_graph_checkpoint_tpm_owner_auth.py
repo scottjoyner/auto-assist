@@ -779,6 +779,23 @@ def _require_current_backup_generation(
 
 
 
+def _require_current_backup_generation_and_witness(
+    blob: bytes,
+    expected_serial: str,
+    expected_uuid: str,
+    witness,
+) -> dict:
+    """Check local latest-generation and external witness head under one lock."""
+    directory_fd, lock_fd = _open_backup_generation_lock()
+    try:
+        record = _require_current_backup_generation_at(
+            directory_fd, blob, expected_serial, expected_uuid
+        )
+        _require_witness_generation(witness, record)
+        return record
+    finally:
+        _close_backup_generation_lock(directory_fd, lock_fd)
+
 def _prompt_passphrase(*, confirm: bool) -> str:
     try:
         with open("/dev/tty", "r+", encoding="utf-8") as tty:
@@ -882,10 +899,9 @@ def verify_owner_auth_backup(
     )
     secret = _read_owner_auth()
     blob = _read_backup_file(backup_file)
-    generation_record = _require_current_backup_generation(
-        blob, expected_serial, expected_uuid
+    generation_record = _require_current_backup_generation_and_witness(
+        blob, expected_serial, expected_uuid, witness
     )
-    _require_witness_generation(witness, generation_record)
     restored_secret = decrypt_credential(blob, passphrase)
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("restored credential does not match the root-only source credential")
@@ -939,10 +955,9 @@ def restore_owner_auth_backup(
     )
     blob = _read_backup_file(backup_file)
     secret = decrypt_credential(blob, passphrase)
-    generation_record = _require_current_backup_generation(
-        blob, expected_serial, expected_uuid
+    generation_record = _require_current_backup_generation_and_witness(
+        blob, expected_serial, expected_uuid, witness
     )
-    _require_witness_generation(witness, generation_record)
 
     # Existing credentials are checked under the publication lock after TPM
     # proof, so an orphaned post-link temporary can be reconciled first.

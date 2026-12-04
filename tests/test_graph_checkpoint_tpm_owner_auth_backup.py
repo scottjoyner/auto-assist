@@ -896,6 +896,65 @@ def test_backup_generation_journal_fails_closed_on_record_tampering(
 
 
 
+
+def test_verify_holds_generation_lock_across_local_and_remote_head_checks(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "validate_removable_directory",
+        lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
+    )
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: SOURCE_CREDENTIAL)
+    monkeypatch.setattr(backup, "_read_backup_file", lambda path: b"encrypted-backup")
+    monkeypatch.setattr(
+        backup, "decrypt_credential",
+        lambda blob, passphrase: SOURCE_CREDENTIAL,
+    )
+    lock_state = {"held": False}
+    events = []
+    record = {"generation": 3, "record_sha256": "c" * 64}
+
+    def open_lock():
+        assert not lock_state["held"]
+        lock_state["held"] = True
+        events.append("lock")
+        return 10, 11
+
+    def close_lock(directory_fd, lock_fd):
+        assert lock_state["held"]
+        events.append("unlock")
+        lock_state["held"] = False
+
+    def current_at(directory_fd, blob, serial, uuid):
+        assert lock_state["held"]
+        events.append("local-head")
+        return record
+
+    def witness_check(witness, current_record):
+        assert lock_state["held"]
+        assert current_record is record
+        events.append("remote-head")
+
+    monkeypatch.setattr(backup, "_open_backup_generation_lock", open_lock)
+    monkeypatch.setattr(backup, "_close_backup_generation_lock", close_lock)
+    monkeypatch.setattr(
+        backup, "_require_current_backup_generation_at", current_at
+    )
+    monkeypatch.setattr(backup, "_require_witness_generation", witness_check)
+
+    witness = SimpleNamespace(scope_id="test-owner-auth", epoch=1)
+    report = backup.verify_owner_auth_backup(
+        tmp_path / backup.BACKUP_FILENAME,
+        "serial", "uuid", TEST_PHRASE, witness=witness,
+    )
+    assert report["status"] == "PASS"
+    assert report["backup_generation"] == 3
+    assert events == ["lock", "local-head", "remote-head", "unlock"]
+    assert lock_state["held"] is False
+
+
 def test_backup_file_reader_rejects_symlink(tmp_path):
     target = tmp_path / "target"
     target.write_bytes(backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
