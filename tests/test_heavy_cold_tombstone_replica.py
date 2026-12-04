@@ -460,3 +460,45 @@ def test_objects_directory_fsync_failure_blocks_receipt_publication(
     replica_dir = replica_root / "replicas" / ("4" * 32)
     assert len(list((replica_dir / "objects").glob("*.blob"))) == 3
     assert not (replica_dir / "RECEIPT.json").exists()
+
+
+def test_restore_destination_race_cannot_replace_existing_directory(
+    tmp_path, monkeypatch
+):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x01, 1), key(0x02, 2)]
+    )
+    cold = snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    verified = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="5" * 32,
+    )
+
+    destination = tmp_path / "raced-restore"
+    marker = destination / "owned-by-concurrent-creator"
+    original_publish = replica_module._rename_noreplace
+
+    def race_destination(stage, target):
+        target.mkdir()
+        marker.write_text("preserve-existing-owner-data", encoding="utf-8")
+        return original_publish(stage, target)
+
+    monkeypatch.setattr(replica_module, "_rename_noreplace", race_destination)
+    with pytest.raises(QueueUnavailable, match="destination already exists"):
+        restore_cold_replica(
+            replica_root,
+            verified.replica_id,
+            destination,
+            expected_manifest_sha256=cold.manifest_digest_sha256,
+            expected_receipt_sha256=verified.receipt_sha256,
+        )
+
+    assert marker.read_text(encoding="utf-8") == "preserve-existing-owner-data"
+    assert not list(tmp_path.glob(".cold-restore-*"))
