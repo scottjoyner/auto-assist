@@ -225,8 +225,12 @@ def _mobile_claim_scope(task: Mapping[str, Any], payload: dict[str, Any], genera
         raise ExecutorTokenError("mobile artifact is not currently admitted")
     from .mobile_request_digest import WIRE_FIELDS, mobile_request_digest
     wire = {key: payload[key] for key in WIRE_FIELDS if key in payload}
+    wire_digest = mobile_request_digest(wire)
+    created_digest = task.get("mobile_wire_sha256")
+    if not isinstance(created_digest, str) or not hmac.compare_digest(created_digest, wire_digest):
+        raise ExecutorTokenError("mobile task wire identity differs from creation")
     return {"model_handle": handle, "artifact_fingerprint": fingerprint,
-            "request_sha256": mobile_request_digest(wire)}
+            "request_sha256": wire_digest}
 
 
 def _bearer(headers: list[tuple[bytes, bytes]]) -> str:
