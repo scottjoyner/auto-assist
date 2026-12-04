@@ -55,6 +55,7 @@ class VerifiedColdReplica:
     object_count: int
     total_bytes: int
     freshness_anchored: bool
+    previous_manifest_sha256: str | None = None
 
 
 def _plain_directory(path: Path, *, create: bool = False) -> None:
@@ -741,6 +742,7 @@ def verify_cold_replica(
         object_count=receipt["object_count"],
         total_bytes=receipt["total_bytes"],
         freshness_anchored=expected_manifest_sha256 is not None,
+        previous_manifest_sha256=current_manifest["previous_manifest_sha256"],
     )
 
 
