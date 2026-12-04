@@ -87,7 +87,7 @@ def audit_staging_retention(sink,reader,*,authorize,_connection=None):
         c.execute('PRAGMA query_only=ON');c.execute('BEGIN')
     else:
         c=_connection
-        if not c.in_transaction:raise QueueUnavailable('staging retention audit requires a stable read snapshot')
+        if not c.in_transaction or c.execute('PRAGMA query_only').fetchone()[0]!=1:raise QueueUnavailable('staging retention audit requires a read-only stable snapshot')
     try:
         cp=sink._checkpoint(c);r=sink._retention(c);total=cp['event_count'];retired=r['through']
         if type(total) is not int or not 0<=retired<=total or retired>reader.cursor or reader.cursor>total or r['archive_binding'] not in (None,reader.binding):raise QueueUnavailable('staging retention archive coverage mismatch')
