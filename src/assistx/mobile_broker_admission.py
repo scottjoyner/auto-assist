@@ -167,3 +167,48 @@ class MobileBrokerAdmission:
             return ident
         except Exception:
             raise MobileAdmissionDenied("mobile broker admission denied") from None
+
+
+class MobileLiveAdmissionCheck:
+    """Broker-local claim check plus independently controlled slot admission.
+
+    The injected slot checker must validate the selected runtime's actual
+    artifact/process/lease and generation. It is deliberately mandatory and
+    must not be supplied by a request or inferred from catalog visibility.
+    """
+    def __init__(self, *, verifier, neo_factory, slot_check, clock_ms=None):
+        if not isinstance(verifier, ExecutorTokenCodec) or verifier.public_key is None or not callable(neo_factory) or not callable(slot_check):
+            raise MobileAdmissionDenied("live admission unavailable")
+        self.verifier = verifier
+        self.neo_factory = neo_factory
+        self.slot_check = slot_check
+        self.clock_ms = clock_ms or (lambda: int(time.time()*1000))
+
+    def __call__(self, token, identity, target, phase):
+        from .executor_claims import read_claim_state, assert_claim_matches
+        from .owner_identity import owner_required
+        try:
+            if not owner_required() or phase not in ("preflight", "dispatch"):
+                return False
+            start = self.clock_ms()
+            claims = self.verifier.decode(token, audience="auto-router", now=start//1000)
+            state = read_claim_state(self.neo_factory, claims["task_id"])
+            now = self.clock_ms()
+            assert_claim_matches(claims, state)
+            if (state.get("active") is not True or state.get("status") not in ("CLAIMED", "RUNNING")
+                    or state.get("kind") != "mobile_model_inference_v1"
+                    or state.get("mobile_wire_sha256") != claims["mobile_artifact_scope"]["request_sha256"]
+                    or canonical_identity(state) != canonical_identity(claims)
+                    or identity.principal_sha256 != digest(b"assistx-mobile-principal-v1", canonical_identity(claims))
+                    or state["projection_expires_at_ts"] <= now
+                    or state["lease_expires_at_ts"] <= now
+                    or claims["exp"]*1000 > state["projection_expires_at_ts"]
+                    or type(state["checked_at_ms"]) is not int
+                    or not 0 <= now-state["checked_at_ms"] <= 2000
+                    or target.artifact_fingerprint != claims["mobile_artifact_scope"]["artifact_fingerprint"]):
+                return False
+            if self.slot_check(target, claims["projection_generation"], identity, phase) is not True:
+                return False
+            return 0 <= self.clock_ms() - start <= 2000
+        except Exception:
+            return False
