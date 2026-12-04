@@ -243,3 +243,33 @@ covering witness, cold storage/replica, graph archive, delivery, inbox,
 restore, retention, partition migration, staging retention, and archive
 custody. Python compilation and `git diff --check` passed. No production
 records, schemas, or retention settings were modified.
+
+
+## Protected inbox source-key custody
+
+The raw inbox key no longer needs to be passed through the top-level handoff
+caller. `open_custodied_inbox_identity()` reads a separate, owner-protected
+directory containing exactly 32 bytes in `inbox.key` and a canonical
+`inbox.identity.json` record with source ID, normalized owner and binding.
+It derives the binding from the key/source/owner, compares it to the binding
+in the signed predecessor, verifies the key differs from the downstream
+archive transport key, and calls a separate source authorization callback.
+Duplicate JSON fields, noncanonical identity documents, symlinks, permissive
+modes, wrong source/owner/key, wrong expected binding, and denied authorization
+are rejected. The returned identity suppresses the key from its repr.
+
+`verify_inbox_replica_handoff_from_custody()` now provides the complete
+entry point: it verifies the signed predecessor, loads the inbox identity
+from protected custody, and invokes the same actual-replica restore, exact
+continuity and archive-projection checks. Callers supply neither raw key bytes
+nor source/owner strings. This is filesystem custody under the current OS UID;
+it is not a second-administrator boundary and does not establish an external
+witness.
+
+Focused component qualification on X1-370 at
+`d8ab6f0f2ef2c65af94bf53ee80bb4d11e77b6ca`: **178 tests passed in 48.86
+seconds** across 12 related modules. This includes nine custody-loader cases
+(valid load plus permissions, symlink, wrong binding, key reuse, denied
+authorization, duplicate JSON, wrong source ID and non-normalized owner).
+Python compilation and `git diff --check` passed. No production keys, source
+records, schemas or retention settings were modified.
