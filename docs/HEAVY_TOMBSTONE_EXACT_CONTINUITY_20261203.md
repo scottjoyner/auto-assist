@@ -191,3 +191,54 @@ replica byte limit, and a mismatched receipt commitment. Compilation and
 diff whitespace checks passed. This is synthetic qualification only; the
 earlier million-key continuity result does not qualify the new projection
 and restore gate at scale.
+
+
+## Inbox event and terminal-task archive projection
+
+The inbox replay indexes have a different source identity from the downstream
+graph archive transport. The inbox key is not the delivery/archive key. The
+new `verify_inbox_archive_projection()` therefore requires the separately
+custodied inbox key, source ID, owner, binding, and delivery destination.
+It recomputes the original inbox binding from source ID/owner/key, then
+recomputes the GraphDelivery binding from the archive reader's transport key
+and destination. A key or destination substitution fails before projection.
+
+Two namespaces are supported independently:
+
+- `inbox_retired_event`: one domain-separated HMAC key for every archived
+  event ID through the sealed retirement boundary.
+- `inbox_retired_task`: one separately domain-separated HMAC key for every
+  terminal task reference through that same boundary.
+
+Both are sorted in a private, disk-backed SQLite proof store with a bounded
+cache and explicit maximum key count. All 256 committed partition roots,
+counts, the archive high-water mark, and the exact sealed retention boundary
+are recomputed. Duplicate terminal-task identities, substituted keys, a
+wrong inbox key, wrong delivery destination, invalid boundary, and capacity
+overflow fail closed.
+
+## Inbox replica handoff
+
+`verify_inbox_replica_handoff()` joins the inbox projection to the actual cold
+replica and signed predecessor. It checks the replica receipt digest and byte
+limit, restores every object into disposable local storage, validates the
+candidate manifest and direct predecessor chain, rebuilds the successor from
+the restored cold audit, streams exact predecessor/candidate continuity, and
+compares the archive-derived projection to the exact canonical candidate.
+Source identity and archive projection are checked before replica restoration;
+archive boundaries are rechecked after the proof. Temporary proof and restore
+directories are removed on exit.
+
+This is a synthetic client-side qualification of both inbox namespaces. It
+does not provide independently administered inbox-key custody, upstream
+source completeness, key-epoch provisioning/rotation, external witness CAS,
+signing, retention authority, or production deletion. The 1.01M-key v2
+benchmark does not establish v3 inbox projection or handoff performance.
+
+Focused X1-370 validation at `bc0252bfac038e257cd6ab390070427f69495097`:
+16 inbox projection/handoff cases passed in 8.04 seconds. The broader related
+component suite passed 169 tests in 40.05 seconds, covering witness, cold
+storage/replica, graph archive, delivery, inbox, restore, retention, partition
+migration, staging retention, and archive custody. Python compilation and
+`git diff --check` passed. No production records, schemas, or retention
+settings were modified.
