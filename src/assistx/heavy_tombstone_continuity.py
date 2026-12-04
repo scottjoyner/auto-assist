@@ -595,6 +595,8 @@ def verify_inbox_archive_projection(
     *,
     inbox_binding: str,
     inbox_key: bytes,
+    inbox_source_id: str,
+    inbox_owner: str,
     delivery_destination: str,
     scratch_root: Path,
     max_keys: int,
@@ -622,6 +624,19 @@ def verify_inbox_archive_projection(
         or type(inbox_key) is not bytes
         or len(inbox_key) < 32
         or hmac.compare_digest(inbox_key, archive_reader.source_key)
+        or not isinstance(inbox_source_id, str)
+        or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", inbox_source_id) is None
+        or not isinstance(inbox_owner, str)
+        or not inbox_owner.strip()
+        or len(inbox_owner) > 256
+        or not hmac.compare_digest(
+            hmac.new(
+                inbox_key,
+                ("heavy-inbox.v1\\n" + inbox_source_id + "\\n" + inbox_owner.strip().lower()).encode(),
+                hashlib.sha256,
+            ).hexdigest(),
+            inbox_binding,
+        )
         or not isinstance(delivery_destination, str)
         or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", delivery_destination) is None
         or delivery_mac(
