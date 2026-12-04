@@ -57,12 +57,18 @@ def main() -> int:
             )
     except (TPMPreflightInputError, QueueUnavailable, ValueError) as exc:
         report = {
-            "schema": "assistx-tpm-nv-enrollment-preflight/v1",
+            "schema": (
+                "assistx-tpm-ek-identity-preflight/v1"
+                if args.mode == "identify"
+                else "assistx-tpm-nv-enrollment-preflight/v1"
+            ),
+            "mode": args.mode,
             "decision": "HOLD",
             "reason": str(exc)
             if isinstance(exc, TPMPreflightInputError)
             else "tpm_inventory_or_configuration_unavailable",
-            "read_only": True,
+            "persistent_tpm_state_modified": False,
+            "persistent_handles_modified": False,
             "provisioning_performed": False,
             "nv_indices_modified": False,
             "production_enablement_authorized": False,

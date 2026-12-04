@@ -300,8 +300,11 @@ def test_cli_reports_hold_without_tpm_access_and_never_attempts_provisioning(mon
     )
     assert module.main() == 2
     report = json.loads(capsys.readouterr().out)
+    assert report["schema"] == "assistx-tpm-ek-identity-preflight/v1"
+    assert report["mode"] == "identify"
     assert report["decision"] == "HOLD"
     assert report["reason"] == "tpm_inventory_or_configuration_unavailable"
+    assert report["persistent_tpm_state_modified"] is False
     assert report["nv_indices_modified"] is False
     assert report["production_enablement_authorized"] is False
 
