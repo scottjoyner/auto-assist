@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import socket
 import threading
 import time
 import urllib.parse
@@ -293,10 +294,22 @@ def test_uvicorn_unix_socket_scope_is_compatible_with_pinned_proxy_authorizer(tm
         return {"authorized": authorize(request), "peer": request.scope.get("client")}
 
     socket_path = tmp_path / "anchor.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path))
+    listener.listen(128)
+    source_fd = os.dup(listener.fileno())
+    listener.close()
+    try:
+        saved_fd = os.dup(3)
+    except OSError:
+        saved_fd = None
+    os.dup2(source_fd, 3)
+    os.close(source_fd)
+    os.set_inheritable(3, True)
     server = uvicorn.Server(
         uvicorn.Config(
             app,
-            uds=str(socket_path),
+            fd=3,
             log_level="critical",
             access_log=False,
             lifespan="off",
@@ -307,10 +320,10 @@ def test_uvicorn_unix_socket_scope_is_compatible_with_pinned_proxy_authorizer(tm
     thread.start()
     try:
         for _ in range(100):
-            if socket_path.exists():
+            if server.started:
                 break
             time.sleep(0.02)
-        assert socket_path.exists()
+        assert server.started
         with httpx.Client(
             transport=httpx.HTTPTransport(uds=str(socket_path)),
             base_url="http://localhost",
@@ -328,6 +341,13 @@ def test_uvicorn_unix_socket_scope_is_compatible_with_pinned_proxy_authorizer(tm
         server.should_exit = True
         thread.join(timeout=3)
         assert not thread.is_alive()
+        try:
+            os.close(3)
+        except OSError:
+            pass
+        if saved_fd is not None:
+            os.dup2(saved_fd, 3)
+            os.close(saved_fd)
 
 
 def test_main_uses_only_systemd_fd3_and_disables_proxy_header_trust(monkeypatch):
