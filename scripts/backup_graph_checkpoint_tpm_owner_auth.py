@@ -1089,7 +1089,7 @@ def backup_owner_auth(
         "restore_test": "PASS",
         "credential_matches_source": True,
         "secret_contents_recorded": False,
-        "media": media,
+        "media": pinned_media,
         **_witness_report(witness),
     }
 

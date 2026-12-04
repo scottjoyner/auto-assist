@@ -139,6 +139,7 @@ def test_encrypted_backup_is_created_exclusively_and_restore_tested(
     assert report["backup_generation_record_sha256"]
     assert report["encryption"] == backup.ENCRYPTION_DESCRIPTION
     assert report["secret_contents_recorded"] is False
+    assert isinstance(report["media"]["mount_id"], int)
     assert target.read_bytes() != SOURCE_CREDENTIAL
     info = target.stat()
     assert stat.S_IMODE(info.st_mode) == 0o600
