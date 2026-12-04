@@ -205,18 +205,9 @@ def deathstar_preflight(*, owner=True):
     }
 
 
-def test_restore_backup_creates_missing_root_only_owner_file(
-    tmp_path, monkeypatch, root_owned_file_metadata,
-):
-    directory = tmp_path / "usb" / "assistx-witness-backup"
-    directory.mkdir(parents=True, mode=0o700)
-    directory.chmod(0o700)
-    target = directory / backup.BACKUP_FILENAME
-    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
+def prepare_owner_auth_target(tmp_path, monkeypatch):
     auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
     monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
-    monkeypatch.setattr(backup, "_check_root", lambda: None)
-    monkeypatch.setattr(backup, "_check_host", lambda: None)
 
     def check_directory(*, create):
         if create:
@@ -226,6 +217,217 @@ def test_restore_backup_creates_missing_root_only_owner_file(
         assert stat.S_IMODE(auth_file.parent.stat().st_mode) == 0o700
 
     monkeypatch.setattr(backup, "_check_credential_directory", check_directory)
+    return auth_file
+
+
+def test_atomic_owner_auth_publication_links_only_a_fully_written_fsynced_file(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    original_fsync = backup.os.fsync
+    original_link = backup.os.link
+    fsynced_inodes = set()
+    observed = []
+
+    def track_fsync(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size == backup.AUTH_BYTES:
+            fsynced_inodes.add((info.st_dev, info.st_ino))
+        return original_fsync(fd)
+
+    def inspect_link(source, destination, **kwargs):
+        assert not auth_file.exists(), "final credential path became visible before publication"
+        source_fd = backup.os.open(
+            source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=kwargs["src_dir_fd"],
+        )
+        try:
+            info = backup.os.fstat(source_fd)
+            assert info.st_size == backup.AUTH_BYTES
+            assert backup.os.read(source_fd, backup.AUTH_BYTES + 1) == SOURCE_CREDENTIAL
+            assert (info.st_dev, info.st_ino) in fsynced_inodes
+        finally:
+            backup.os.close(source_fd)
+        observed.append(destination)
+        return original_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(backup.os, "fsync", track_fsync)
+    monkeypatch.setattr(backup.os, "link", inspect_link)
+    assert backup._write_owner_auth_file(SOURCE_CREDENTIAL) is True
+    assert observed == [auth_file.name]
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
+    assert auth_file.stat().st_nlink == 1
+    assert not list(auth_file.parent.glob(backup.RESTORE_TEMP_PREFIX + "[0-9a-f]" * 32))
+
+
+def test_atomic_owner_auth_publication_handles_short_writes(tmp_path, monkeypatch, root_owned_file_metadata):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    original_write = backup.os.write
+    calls = []
+
+    def short_write(fd, value):
+        assert not auth_file.exists(), "partial credential became visible while writing"
+        calls.append(len(value))
+        return original_write(fd, value[:7])
+
+    monkeypatch.setattr(backup.os, "write", short_write)
+    assert backup._write_owner_auth_file(SOURCE_CREDENTIAL) is True
+    assert len(calls) > 1
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
+
+
+def test_atomic_owner_auth_write_failure_never_exposes_partial_target(tmp_path, monkeypatch, root_owned_file_metadata):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        backup.os, "write",
+        lambda *_: (_ for _ in ()).throw(OSError("synthetic ENOSPC")),
+    )
+    with pytest.raises(backup.BackupHold, match="synthetic ENOSPC|cannot durably publish"):
+        backup._write_owner_auth_file(SOURCE_CREDENTIAL)
+    assert not auth_file.exists()
+    assert not list(auth_file.parent.glob(backup.RESTORE_TEMP_PREFIX + "[0-9a-f]" * 32))
+
+
+def test_atomic_owner_auth_fsync_failure_before_link_leaves_no_target(tmp_path, monkeypatch, root_owned_file_metadata):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    original_fsync = backup.os.fsync
+
+    def fail_credential_fsync(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size == backup.AUTH_BYTES:
+            raise OSError("synthetic file fsync failure")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(backup.os, "fsync", fail_credential_fsync)
+    with pytest.raises(backup.BackupHold, match="synthetic file fsync failure|cannot durably publish"):
+        backup._write_owner_auth_file(SOURCE_CREDENTIAL)
+    assert not auth_file.exists()
+    assert not list(auth_file.parent.glob(backup.RESTORE_TEMP_PREFIX + "[0-9a-f]" * 32))
+
+
+def test_atomic_owner_auth_recovers_after_directory_fsync_failure_after_link(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    original_fsync = backup.os.fsync
+    failed = {"value": False}
+
+    def fail_first_directory_fsync(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and not failed["value"]:
+            failed["value"] = True
+            raise OSError("synthetic directory fsync failure")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(backup.os, "fsync", fail_first_directory_fsync)
+    with pytest.raises(backup.BackupHold, match="cannot durably publish"):
+        backup._write_owner_auth_file(SOURCE_CREDENTIAL)
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
+    assert auth_file.stat().st_nlink == 1
+    assert not list(auth_file.parent.glob(backup.RESTORE_TEMP_PREFIX + "[0-9a-f]" * 32))
+
+    monkeypatch.setattr(backup.os, "fsync", original_fsync)
+    assert backup._write_owner_auth_file(SOURCE_CREDENTIAL) is False
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
+
+
+def test_restore_lock_refuses_a_second_writer(tmp_path, monkeypatch, root_owned_file_metadata):
+    import fcntl
+
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = auth_file.parent / backup.RESTORE_LOCK_FILENAME
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(backup.BackupHold, match="already in progress"):
+            backup._write_owner_auth_file(SOURCE_CREDENTIAL)
+        assert not auth_file.exists()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_restore_refuses_symlinked_stale_publication_entry(tmp_path, monkeypatch, root_owned_file_metadata):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"do-not-follow")
+    stale = auth_file.parent / (backup.RESTORE_TEMP_PREFIX + "c" * 32)
+    stale.symlink_to(outside)
+    with pytest.raises(backup.BackupHold, match="cannot be opened safely"):
+        backup._write_owner_auth_file(SOURCE_CREDENTIAL)
+    assert outside.read_bytes() == b"do-not-follow"
+    assert stale.is_symlink()
+    assert not auth_file.exists()
+
+
+def test_restore_no_replace_link_wins_race_without_overwriting_new_file(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    original_link = backup.os.link
+
+    def create_racing_target(source, destination, **kwargs):
+        auth_file.write_bytes(b"Y" * backup.AUTH_BYTES)
+        auth_file.chmod(0o600)
+        return original_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(backup.os, "link", create_racing_target)
+    with pytest.raises(backup.BackupHold, match="appeared during restore"):
+        backup._write_owner_auth_file(SOURCE_CREDENTIAL)
+    assert auth_file.read_bytes() == b"Y" * backup.AUTH_BYTES
+
+
+def test_restore_cleans_orphaned_prepublication_temp_after_crash(tmp_path, monkeypatch, root_owned_file_metadata):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stale = auth_file.parent / (backup.RESTORE_TEMP_PREFIX + "a" * 32)
+    stale.write_bytes(b"partial-credential")
+    stale.chmod(0o600)
+    assert backup._write_owner_auth_file(SOURCE_CREDENTIAL) is True
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
+    assert not stale.exists()
+
+
+def test_restore_cleans_orphaned_postpublication_hardlink_after_crash(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    auth_file.write_bytes(SOURCE_CREDENTIAL)
+    auth_file.chmod(0o600)
+    stale = auth_file.parent / (backup.RESTORE_TEMP_PREFIX + "b" * 32)
+    os.link(auth_file, stale)
+    assert auth_file.stat().st_nlink == 2
+    assert backup._write_owner_auth_file(SOURCE_CREDENTIAL) is False
+    assert auth_file.stat().st_nlink == 1
+    assert not stale.exists()
+
+
+def test_restore_refuses_to_repair_legacy_partial_target_in_place(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    auth_file.write_bytes(b"partial")
+    auth_file.chmod(0o600)
+    with pytest.raises(backup.BackupHold, match="metadata is invalid|unavailable or invalid"):
+        backup._write_owner_auth_file(SOURCE_CREDENTIAL)
+    assert auth_file.read_bytes() == b"partial"
+
+
+def test_restore_backup_creates_missing_root_only_owner_file(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
     monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
     proof_calls = []
     monkeypatch.setattr(
@@ -242,6 +444,8 @@ def test_restore_backup_creates_missing_root_only_owner_file(
     assert report["owner_auth_set"] is True
     assert report["tpm_authentication"] == "PASS"
     assert report["credential_file_created"] is True
+    assert report["credential_publication"].startswith("fsynced same-directory temporary")
+    assert report["credential_restore_lock"] == "exclusive flock"
     assert proof_calls[0][0] == SOURCE_CREDENTIAL
     assert proof_calls[0][1]["TPM2TOOLS_TCTI"] == "device:/dev/tpmrm0"
     assert report["secret_contents_recorded"] is False
@@ -347,6 +551,42 @@ def test_restore_backup_is_idempotent_for_matching_existing_credential(
     assert auth_file.read_bytes() == SOURCE_CREDENTIAL
 
 
+def test_restore_backup_reconciles_crash_after_atomic_link_before_temp_unlink(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    backup_file = directory / backup.BACKUP_FILENAME
+    backup._write_backup_file(
+        backup_file, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    )
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    auth_file.write_bytes(SOURCE_CREDENTIAL)
+    auth_file.chmod(0o600)
+    orphan_link = auth_file.parent / (backup.RESTORE_TEMP_PREFIX + "d" * 32)
+    os.link(auth_file, orphan_link)
+    assert auth_file.stat().st_nlink == 2
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "validate_removable_directory",
+        lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
+    )
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
+    monkeypatch.setattr(backup, "verify_owner_auth_bytes_works", lambda *args: None)
+
+    report = backup.restore_owner_auth_backup(
+        backup_file, "serial", "uuid", TEST_PHRASE
+    )
+    assert report["status"] == "PASS"
+    assert report["credential_file_created"] is False
+    assert auth_file.stat().st_nlink == 1
+    assert not orphan_link.exists()
+
+
 def test_restore_backup_refuses_to_overwrite_existing_owner_file(
     tmp_path, monkeypatch, root_owned_file_metadata,
 ):
@@ -367,6 +607,8 @@ def test_restore_backup_refuses_to_overwrite_existing_owner_file(
         backup, "validate_removable_directory",
         lambda path, serial, uuid, create: {"filesystem": "ext4", "device_bus": "usb"},
     )
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
+    monkeypatch.setattr(backup, "verify_owner_auth_bytes_works", lambda *args: None)
     with pytest.raises(backup.BackupHold, match="already exists; refusing overwrite"):
         backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
     assert auth_file.read_bytes() == b"Y" * backup.AUTH_BYTES

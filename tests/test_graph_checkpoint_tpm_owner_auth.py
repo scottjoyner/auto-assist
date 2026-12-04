@@ -131,8 +131,17 @@ def test_validate_owner_auth_file_rejects_symlink(tmp_path, monkeypatch):
     link.symlink_to(target)
     monkeypatch.setattr(ceremony, "DEFAULT_AUTH_FILE", link)
     monkeypatch.setattr(ceremony, "_check_credential_directory", lambda **_: None)
-    with pytest.raises(ceremony.CeremonyHold, match="cannot be opened safely"):
+    with pytest.raises(ceremony.CeremonyHold, match="regular file|cannot be opened safely"):
         ceremony.validate_owner_auth_file(link)
+
+
+def test_validate_owner_auth_file_rejects_fifo_without_blocking(tmp_path, monkeypatch):
+    auth_file = tmp_path / "owner.auth"
+    os.mkfifo(auth_file, 0o600)
+    monkeypatch.setattr(ceremony, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(ceremony, "_check_credential_directory", lambda **_: None)
+    with pytest.raises(ceremony.CeremonyHold, match="regular file"):
+        ceremony.validate_owner_auth_file(auth_file)
 
 
 def test_validate_owner_auth_file_checks_root_owned_file_metadata(tmp_path, monkeypatch):
@@ -140,11 +149,12 @@ def test_validate_owner_auth_file_checks_root_owned_file_metadata(tmp_path, monk
     auth_file.write_bytes(bytes(32))
     monkeypatch.setattr(ceremony, "DEFAULT_AUTH_FILE", auth_file)
     monkeypatch.setattr(ceremony, "_check_credential_directory", lambda **_: None)
+    actual = os.stat(auth_file)
     monkeypatch.setattr(
         ceremony.os, "fstat",
         lambda _: SimpleNamespace(
             st_mode=stat.S_IFREG | 0o600, st_uid=0, st_gid=0,
-            st_nlink=1, st_size=32,
+            st_nlink=1, st_size=32, st_dev=actual.st_dev, st_ino=actual.st_ino,
         ),
     )
     assert ceremony.validate_owner_auth_file(auth_file) == auth_file

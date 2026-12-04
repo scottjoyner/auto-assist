@@ -174,12 +174,23 @@ def validate_owner_auth_file(path: Path) -> Path:
         raise CeremonyHold(f"owner authorization must be stored at {DEFAULT_AUTH_FILE}")
     _check_credential_directory(create=False)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        path_info = path.lstat()
+    except OSError as exc:
+        raise CeremonyHold("owner authorization file cannot be inspected safely") from exc
+    if not stat.S_ISREG(path_info.st_mode):
+        raise CeremonyHold("owner authorization file must be a regular file")
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
     except OSError as exc:
         raise CeremonyHold("owner authorization file cannot be opened safely") from exc
     try:
         info = os.fstat(fd)
         validate_owner_auth_stat(info)
+        if (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise CeremonyHold("owner authorization path changed during secure open")
         # Read only enough to prove the file is exactly 32 bytes. Never log,
         # return, hash, or otherwise expose the authorization value.
         content = os.read(fd, AUTH_BYTES + 1)
