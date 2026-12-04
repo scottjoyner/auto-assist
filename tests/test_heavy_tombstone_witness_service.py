@@ -315,3 +315,88 @@ def test_witness_fails_closed_when_receipt_history_is_truncated(tmp_path, queue)
         connection.execute("DELETE FROM witness_receipt WHERE sequence=0")
     with pytest.raises(QueueUnavailable, match="history is incomplete"):
         service.read_latest()
+
+
+
+def _successor_for(service, context, cold, replica, genesis, genesis_raw):
+    current = verify_signed_receipt(genesis_raw, pinned_key=context["pinned"])
+    audit = dict(
+        cold.audit(),
+        retention_cursor=genesis["retention_cursor"],
+        retention_head_sha256=genesis["retention_head_sha256"],
+    )
+    return build_successor_payload(
+        current,
+        namespace=genesis["namespace"],
+        binding=genesis["binding"],
+        key_epoch=genesis["key_epoch"],
+        index_audit=audit,
+        archive_cursor=genesis["archive_cursor"],
+        archive_head_sha256=genesis["archive_head_sha256"],
+        replica_receipt_sha256=replica.receipt_sha256,
+    )
+
+
+def test_witness_rejects_replayed_expected_head_after_first_cas(tmp_path, queue):
+    context = _service_roots(tmp_path, queue)
+    cold, replica, genesis = _make_snapshot_and_payload(tmp_path, context)
+    service = context["service"]
+    genesis_raw = service.enroll_genesis(genesis, replica_id=replica.replica_id)
+    current = verify_signed_receipt(genesis_raw, pinned_key=context["pinned"])
+    successor = _successor_for(
+        service, context, cold, replica, genesis, genesis_raw
+    )
+
+    committed_raw = service.compare_and_swap(
+        expected_sequence=0,
+        expected_receipt_sha256=current.digest_sha256,
+        payload=successor,
+        replica_id=replica.replica_id,
+    )
+    assert verify_signed_receipt(
+        committed_raw, pinned_key=context["pinned"]
+    ).payload["sequence"] == 1
+
+    with pytest.raises(QueueUnavailable, match="expected head is stale"):
+        service.compare_and_swap(
+            expected_sequence=0,
+            expected_receipt_sha256=current.digest_sha256,
+            payload=successor,
+            replica_id=replica.replica_id,
+        )
+    assert verify_signed_receipt(
+        service.read_latest(), pinned_key=context["pinned"]
+    ).payload["sequence"] == 1
+
+
+def test_witness_ambiguous_commit_requires_read_latest_not_retry(tmp_path, queue):
+    context = _service_roots(tmp_path, queue)
+    cold, replica, genesis = _make_snapshot_and_payload(tmp_path, context)
+    service = context["service"]
+    genesis_raw = service.enroll_genesis(genesis, replica_id=replica.replica_id)
+    successor = _successor_for(
+        service, context, cold, replica, genesis, genesis_raw
+    )
+    original_persist = service._persist_receipt
+    calls = []
+
+    def commit_then_lose_ack(*args, **kwargs):
+        calls.append(1)
+        original_persist(*args, **kwargs)
+        raise TimeoutError("simulated lost witness acknowledgement")
+
+    service._persist_receipt = commit_then_lose_ack
+    from assistx.heavy_tombstone_witness import publish_successor
+
+    with pytest.raises(QueueUnavailable, match="outcome unknown"):
+        publish_successor(
+            service,
+            successor,
+            pinned_key=context["pinned"],
+            replica_id=replica.replica_id,
+        )
+    assert len(calls) == 1
+    latest = verify_signed_receipt(
+        service.read_latest(), pinned_key=context["pinned"]
+    )
+    assert latest.payload["sequence"] == 1
