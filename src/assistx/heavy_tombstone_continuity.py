@@ -800,3 +800,185 @@ def verify_inbox_archive_projection(
         projected_keys=count,
         namespace=candidate["namespace"],
     )
+
+
+@dataclass(frozen=True)
+class VerifiedInboxReplicaHandoff:
+    continuity: ExactContinuityEvidence
+    projection: InboxArchiveProjectionEvidence
+    replica_receipt_sha256: str
+    manifest_sha256: str
+
+
+def verify_inbox_replica_handoff(
+    previous_receipt_raw: bytes,
+    candidate_payload: Mapping[str, Any],
+    *,
+    pinned_key: PinnedWitnessKey,
+    archive_reader: GraphArchiveReader,
+    inbox_binding: str,
+    inbox_key: bytes,
+    inbox_source_id: str,
+    inbox_owner: str,
+    delivery_destination: str,
+    replica_root: Path,
+    replica_id: str,
+    scratch_root: Path,
+    max_keys: int,
+    max_replica_bytes: int,
+) -> VerifiedInboxReplicaHandoff:
+    """Verify an inbox tombstone handoff from its actual archive and replica.
+
+    This is the inbox analogue of verify_staging_replica_handoff(). The inbox
+    source identity/key is distinct from the downstream delivery/archive key.
+    The archive-to-inbox binding is recomputed from the authenticated delivery
+    identity, and the candidate tombstone set is independently projected from
+    archived events. The signed predecessor must already name its cold
+    manifest. This client-side proof does not sign, publish, or grant retention.
+    """
+    from .heavy_cold_tombstone import (
+        ColdTombstoneSnapshot,
+        _canonical as cold_canonical,
+        _read_regular_file,
+        _strict_json as cold_json,
+        _validate_manifest,
+    )
+    from .heavy_cold_tombstone_replica import _load_receipt, restore_cold_replica
+    from .heavy_tombstone_witness import (
+        build_successor_payload,
+        verify_index_audit_matches_receipt,
+    )
+
+    current = verify_signed_receipt(previous_receipt_raw, pinned_key=pinned_key)
+    old = current.payload
+    proposed = json.loads(_canonical(_validate_successor(current, candidate_payload)))
+    if (
+        proposed["namespace"] not in ("inbox_retired_event", "inbox_retired_task")
+        or proposed["binding"] != inbox_binding
+        or old["cold_manifest_sha256"] is None
+        or proposed["cold_manifest_sha256"] is None
+    ):
+        raise QueueUnavailable("inbox handoff requires enrolled cold source identity")
+    if (
+        type(max_keys) is not int
+        or max_keys < 0
+        or proposed["tombstone_count"] > max_keys
+        or type(max_replica_bytes) is not int
+        or max_replica_bytes <= 0
+    ):
+        raise QueueUnavailable("inbox handoff capacity limit exceeded")
+    root = Path(scratch_root)
+    source = Path(replica_root)
+    try:
+        info = root.lstat()
+    except OSError as exc:
+        raise QueueUnavailable("inbox handoff scratch unavailable") from exc
+    if (
+        not root.is_absolute()
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+        or not source.is_absolute()
+    ):
+        raise QueueUnavailable("inbox handoff scratch or replica custody invalid")
+
+    raw, receipt = _load_receipt(source, replica_id)
+    if (
+        hashlib.sha256(raw).hexdigest() != proposed["replica_receipt_sha256"]
+        or receipt["manifest_sha256"] != proposed["cold_manifest_sha256"]
+        or receipt["total_bytes"] > max_replica_bytes
+    ):
+        raise QueueUnavailable("inbox handoff replica commitment or byte limit mismatch")
+
+    before = _verify_archive_boundaries(archive_reader, old, proposed)
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="assistx-inbox-handoff-", dir=root
+        ) as work:
+            restored = restore_cold_replica(
+                source, replica_id, Path(work) / "restored",
+                expected_manifest_sha256=proposed["cold_manifest_sha256"],
+                expected_receipt_sha256=proposed["replica_receipt_sha256"],
+            )
+            manifest = restored.manifest
+            for field in ("namespace", "binding", "key_epoch"):
+                if manifest[field] != proposed[field]:
+                    raise QueueUnavailable("inbox handoff manifest identity mismatch")
+            if manifest["generation"] == old["cold_manifest_generation"]:
+                if restored.manifest_digest_sha256 != old["cold_manifest_sha256"]:
+                    raise QueueUnavailable("inbox handoff predecessor manifest mismatch")
+                previous = restored
+            else:
+                if manifest["previous_manifest_sha256"] != old["cold_manifest_sha256"]:
+                    raise QueueUnavailable("inbox handoff predecessor manifest mismatch")
+                previous_raw = _read_regular_file(
+                    restored.root / "manifests" / (old["cold_manifest_sha256"] + ".json"),
+                    immutable=True, max_bytes=262144,
+                )
+                previous_manifest = _validate_manifest(cold_json(previous_raw))
+                if (
+                    hashlib.sha256(previous_raw).hexdigest() != old["cold_manifest_sha256"]
+                    or cold_canonical(previous_manifest) != previous_raw
+                    or previous_manifest["key_epoch"] != old["key_epoch"]
+                ):
+                    raise QueueUnavailable("inbox handoff predecessor manifest invalid")
+                previous = ColdTombstoneSnapshot(
+                    restored.root, previous_manifest, old["cold_manifest_sha256"]
+                )
+
+            old_audit = dict(
+                previous.audit(),
+                retention_cursor=old["retention_cursor"],
+                retention_head_sha256=old["retention_head_sha256"],
+            )
+            verify_index_audit_matches_receipt(old_audit, current)
+            audit = dict(
+                restored.audit(),
+                retention_cursor=proposed["retention_cursor"],
+                retention_head_sha256=proposed["retention_head_sha256"],
+            )
+            rebuilt = build_successor_payload(
+                current,
+                namespace=proposed["namespace"],
+                binding=proposed["binding"],
+                key_epoch=proposed["key_epoch"],
+                index_audit=audit,
+                archive_cursor=before[0],
+                archive_head_sha256=before[1],
+                replica_receipt_sha256=proposed["replica_receipt_sha256"],
+            )
+            if _canonical(rebuilt) != _canonical(proposed):
+                raise QueueUnavailable("inbox handoff restored audit differs from proposal")
+            continuity = verify_exact_set_successor(
+                previous_receipt_raw,
+                proposed,
+                pinned_key=pinned_key,
+                previous_partition=previous.iter_partition,
+                candidate_partition=restored.iter_partition,
+            )
+            projection = verify_inbox_archive_projection(
+                archive_reader,
+                proposed,
+                inbox_binding=inbox_binding,
+                inbox_key=inbox_key,
+                inbox_source_id=inbox_source_id,
+                inbox_owner=inbox_owner,
+                delivery_destination=delivery_destination,
+                scratch_root=Path(work),
+                max_keys=max_keys,
+            )
+            if projection.payload_sha256 != continuity.candidate_payload_sha256:
+                raise QueueUnavailable("inbox handoff evidence payload mismatch")
+            if _verify_archive_boundaries(archive_reader, old, proposed) != before:
+                raise QueueUnavailable("inbox handoff archive changed")
+    except QueueUnavailable:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        raise QueueUnavailable("inbox replica handoff unavailable") from exc
+
+    return VerifiedInboxReplicaHandoff(
+        continuity=continuity,
+        projection=projection,
+        replica_receipt_sha256=proposed["replica_receipt_sha256"],
+        manifest_sha256=proposed["cold_manifest_sha256"],
+    )
