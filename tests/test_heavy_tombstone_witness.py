@@ -1401,6 +1401,10 @@ def test_inbox_archive_projection_rejects_wrong_identity_key_destination_and_bou
         verify_inbox_archive_projection(reader, payload, **{**args, "delivery_destination": "wrong-destination"})
     with pytest.raises(QueueUnavailable, match="identity mismatch"):
         verify_inbox_archive_projection(reader, payload, **{**args, "inbox_key": b"q" * 32})
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "inbox_source_id": "other-source"})
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "inbox_owner": "other-owner"})
     with pytest.raises(QueueUnavailable, match="key limit"):
         verify_inbox_archive_projection(reader, payload, **{**args, "max_keys": len(event_keys) - 1})
     forged = dict(payload)
