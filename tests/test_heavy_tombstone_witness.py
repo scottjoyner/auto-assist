@@ -15,6 +15,7 @@ from test_heavy_task_queue import ALLOW, queue
 from assistx.heavy_tombstone_continuity import (
     verify_and_build_replica_successor,
     verify_and_build_replica_successor_from_custodied_archive,
+    verify_staging_archive_projection,
 )
 from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
 from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
@@ -1092,3 +1093,74 @@ def test_v3_rejects_retention_rollback_and_head_substitution():
     with pytest.raises(QueueUnavailable, match="retention head changed"):
         publish_successor(witness, changed, pinned_key=pinned)
     assert witness.cas_calls == 1
+
+
+
+def test_staging_archive_projection_exact_keys_and_rejects_substitution(tmp_path, queue):
+    _, _, source, archive_root = setup_archive(queue)
+    archive = open_archive(source, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    reader = GraphArchiveReader(
+        archive_root, source_binding=source.binding, source_key=source.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    keys = []
+    for batches in reader.segments():
+        for batch in batches:
+            for event in batch["payload"]["events"]:
+                keys.append(source._retired_node_key("transition:" + event["event_id"]))
+                if "artifact_ref" in event:
+                    keys.append(source._retired_node_key("artifact:" + event["artifact_ref"]))
+
+    def proposal(items):
+        index = PartitionedExactTombstoneIndex("staging_retired_node")
+        with sqlite3.connect(":memory:") as db:
+            db.execute("BEGIN")
+            index.bind(db, binding=source.binding)
+            index.insert_many(db, items)
+            audit = index.audit(db)
+        return {
+            "schema": "heavy-tombstone-checkpoint.v3",
+            "namespace": "staging_retired_node",
+            "binding": source.binding,
+            "key_epoch": KEY_EPOCH,
+            "sequence": 0,
+            "previous_receipt_sha256": None,
+            "partition_count": 256,
+            "tombstone_count": audit["rows"],
+            "partition_counts": {
+                f"{i:02x}": audit["partition_rows"].get(i, 0) for i in range(256)
+            },
+            "partition_roots_sha256": audit["partition_roots_sha256"],
+            "content_root_sha256": audit["content_root_sha256"],
+            "archive_cursor": anchor["cursor"],
+            "archive_head_sha256": anchor["head"],
+            "retention_cursor": anchor["cursor"],
+            "retention_head_sha256": anchor["head"],
+            "replica_receipt_sha256": REPLICA_RECEIPT,
+            "cold_manifest_generation": None,
+            "cold_manifest_sha256": None,
+        }
+
+    candidate_payload = proposal(keys)
+    evidence = verify_staging_archive_projection(
+        reader, candidate_payload, scratch_root=tmp_path, max_keys=len(keys)
+    )
+    assert evidence.projected_keys == len(keys)
+    assert evidence.retention_cursor == anchor["cursor"]
+    assert evidence.payload_sha256 == hashlib.sha256(_canonical(candidate_payload)).hexdigest()
+
+    forged = bytes([keys[0][0]]) + hashlib.sha256(b"substitution").digest()[1:]
+    with pytest.raises(QueueUnavailable, match="root mismatch"):
+        verify_staging_archive_projection(
+            reader, proposal([forged, *keys[1:]]), scratch_root=tmp_path,
+            max_keys=len(keys),
+        )
+    with pytest.raises(QueueUnavailable, match="key limit"):
+        verify_staging_archive_projection(
+            reader, candidate_payload, scratch_root=tmp_path, max_keys=len(keys)-1
+        )
+    assert not list(tmp_path.glob("assistx-archive-proof-*"))
