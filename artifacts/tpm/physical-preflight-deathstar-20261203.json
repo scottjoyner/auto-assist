@@ -293,6 +293,34 @@
     "witness_service_installed": false
   },
   "physical_tpm_nv_state_modified": false,
+  "post_restore_hardening_readonly_recheck": {
+    "deathstar": {
+      "backup_media_writes": 0,
+      "endorsement_auth_set": false,
+      "in_lockout": false,
+      "loaded_transient_handles": 0,
+      "lockout_auth_set": true,
+      "owner_auth_file": "absent",
+      "owner_auth_set": false,
+      "seagate_backup_candidate_mounted": false,
+      "transient_handle_count": 0,
+      "witness_systemd_unit": "absent"
+    },
+    "read_only": true,
+    "result": "HOLD; physical TPM remains unprovisioned, installer media preserved, Seagate remains unmounted, and no backup media was written",
+    "timestamp": "2026-12-03T19:25:38-05:00",
+    "x1_370": {
+      "installer_usb_device": "/dev/sde",
+      "installer_usb_filesystem": "iso9660",
+      "installer_usb_label": "PVE",
+      "installer_usb_model": "USB DISK 3.0",
+      "installer_usb_modified": false,
+      "installer_usb_mounted": false,
+      "installer_usb_serial": "07215AB0E3154772",
+      "installer_usb_size": "57.8 GiB",
+      "installer_usb_uuid": "2026-11-25-12-34-37-00"
+    }
+  },
   "post_tooling_audit": {
     "endorsement_auth_set": false,
     "in_lockout": false,

@@ -359,6 +359,14 @@ credential directory and witness systemd unit remain absent. The PVE installer
 USB remains unmounted and unmodified. No TPM authorization or backup-media
 writes have occurred; provisioning remains **HOLD**.
 
+A second read-only check at 2026-12-03 19:25 EST, after the restore-hardening
+changes, reconfirmed `ownerAuthSet=0`, `endorsementAuthSet=0`,
+`lockoutAuthSet=1`, `inLockout=0`, zero transient handles, no owner-auth file,
+and no witness service unit. The Seagate remained unmounted. X1-370's 57.8 GiB
+`PVE` installer USB (`07215AB0E3154772`) remained unmounted and unmodified.
+No TPM or backup-media writes occurred. The updated snapshot is preserved in
+`artifacts/tpm/physical-preflight-deathstar-20261203.json`.
+
 The `set` subcommand requires both an exact owner-change confirmation and an
 explicit offline-backup confirmation. It refuses to run unless the hostname
 is exactly `deathstar-XPS-8920`, the TPM manufacturer/firmware match the
