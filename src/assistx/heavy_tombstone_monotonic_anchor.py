@@ -998,3 +998,27 @@ class ExternallyAnchoredMonotonicWitness:
         anchor_current = self._verify_anchor(anchor_raw)
         if anchor_current.witness.digest_sha256 != current.digest_sha256:
             raise QueueUnavailable("external monotonic anchor head changed before CAS")
+        candidate = _validate_successor(current, dict(payload))
+        witness_raw = self._backend._prepare_successor_receipt(
+            expected_sequence=expected_sequence,
+            expected_receipt_sha256=expected_receipt_sha256,
+            payload=candidate,
+        )
+        anchor_next_raw = self._anchor.compare_and_swap(
+            expected_sequence=anchor_current.sequence,
+            expected_anchor_sha256=anchor_current.digest_sha256,
+            witness_receipt=witness_raw,
+        )
+        anchor_next = self._verify_anchor(anchor_next_raw)
+        if (
+            anchor_next.sequence != expected_sequence + 1
+            or anchor_next.previous_anchor_sha256 != anchor_current.digest_sha256
+            or anchor_next.witness.digest_sha256 != _sha(witness_raw)
+        ):
+            raise QueueUnavailable("external monotonic anchor returned a mismatched successor")
+        self._backend._append_anchored_receipt(
+            expected_sequence=expected_sequence,
+            expected_receipt_sha256=expected_receipt_sha256,
+            receipt_raw=witness_raw,
+        )
+        return witness_raw
