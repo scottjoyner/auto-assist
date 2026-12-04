@@ -943,7 +943,6 @@ def verify_inbox_replica_handoff(
 
     if not isinstance(archive_reader, GraphArchiveReader):
         raise QueueUnavailable("inbox handoff requires an authenticated archive reader")
-    before = _verify_archive_boundaries(archive_reader, old, proposed)
     projection = verify_inbox_archive_projection(
         archive_reader,
         proposed,
@@ -954,6 +953,7 @@ def verify_inbox_replica_handoff(
         delivery_destination=delivery_destination,
         scratch_root=root,
         max_keys=max_keys,
+        previous_payload=old,
     )
     try:
         with tempfile.TemporaryDirectory(
@@ -1007,8 +1007,8 @@ def verify_inbox_replica_handoff(
                 binding=proposed["binding"],
                 key_epoch=proposed["key_epoch"],
                 index_audit=audit,
-                archive_cursor=before[0],
-                archive_head_sha256=before[1],
+                archive_cursor=projection.archive_cursor,
+                archive_head_sha256=projection.archive_head_sha256,
                 replica_receipt_sha256=proposed["replica_receipt_sha256"],
             )
             if _canonical(rebuilt) != _canonical(proposed):
@@ -1022,7 +1022,11 @@ def verify_inbox_replica_handoff(
             )
             if projection.payload_sha256 != continuity.candidate_payload_sha256:
                 raise QueueUnavailable("inbox handoff evidence payload mismatch")
-            if _verify_archive_boundaries(archive_reader, old, proposed) != before:
+            after = archive_reader.audit()
+            if (after["cursor"], after["head"]) != (
+                projection.archive_cursor,
+                projection.archive_head_sha256,
+            ):
                 raise QueueUnavailable("inbox handoff archive changed")
     except QueueUnavailable:
         raise
