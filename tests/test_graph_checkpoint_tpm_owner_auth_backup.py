@@ -229,7 +229,9 @@ def prepare_owner_auth_target(tmp_path, monkeypatch):
 
 def write_registered_backup(target, blob, serial="serial", uuid="uuid"):
     backup._write_backup_file(target, blob)
-    return backup._record_backup_generation(target, serial, uuid)
+    return backup._record_backup_generation(
+        target, serial, uuid, backup.hashlib.sha256(blob).hexdigest()
+    )
 
 
 def test_atomic_owner_auth_publication_links_only_a_fully_written_fsynced_file(
@@ -744,6 +746,28 @@ def test_restore_rechecks_backup_generation_under_credential_publication_lock(
     with pytest.raises(backup.BackupHold, match="stale backup generation 1"):
         backup.restore_owner_auth_backup(old_backup, "serial", "uuid", TEST_PHRASE)
     assert not auth_file.exists()
+
+
+
+def test_generation_record_refuses_ciphertext_changed_after_restore_test(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    prepare_owner_auth_target(tmp_path, monkeypatch)
+    backup_dir = tmp_path / "usb" / "assistx-witness-backup"
+    backup_dir.mkdir(parents=True, mode=0o700)
+    backup_dir.chmod(0o700)
+    backup_file = backup_dir / backup.BACKUP_FILENAME
+    actual_blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    restore_tested_blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    backup._write_backup_file(backup_file, actual_blob)
+    with pytest.raises(backup.BackupHold, match="changed after its successful restore-test"):
+        backup._record_backup_generation(
+            backup_file, "serial", "uuid",
+            backup.hashlib.sha256(restore_tested_blob).hexdigest(),
+        )
+    assert not list(backup.DEFAULT_AUTH_FILE.parent.glob(
+        backup.BACKUP_GENERATION_PREFIX + "*.json"
+    ))
 
 
 def test_backup_generation_journal_fails_closed_on_record_tampering(

@@ -662,12 +662,18 @@ def _publish_backup_generation_record(directory_fd: int, record: dict) -> None:
 
 
 def _record_backup_generation(
-    backup_file: Path, expected_serial: str, expected_uuid: str
+    backup_file: Path,
+    expected_serial: str,
+    expected_uuid: str,
+    expected_backup_sha256: str,
 ) -> dict:
     directory_fd, lock_fd = _open_backup_generation_lock()
     try:
         _cleanup_backup_generation_temps(directory_fd)
         blob = _read_backup_file(backup_file)
+        backup_digest = hashlib.sha256(blob).hexdigest()
+        if not hmac.compare_digest(backup_digest, expected_backup_sha256):
+            raise BackupHold("encrypted backup changed after its successful restore-test")
         records = _read_backup_generation_records(directory_fd)
         generation = len(records) + 1
         previous_digest = (
@@ -678,7 +684,7 @@ def _record_backup_generation(
             "host": EXPECTED_HOSTNAME,
             "generation": generation,
             "backup_filename": BACKUP_FILENAME,
-            "backup_sha256": hashlib.sha256(blob).hexdigest(),
+            "backup_sha256": backup_digest,
             "previous_record_sha256": previous_digest,
             "media_serial": expected_serial,
             "filesystem_uuid": expected_uuid,
@@ -779,7 +785,8 @@ def backup_owner_auth(
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("encrypted backup restore-test did not match the source credential")
     generation_record = _record_backup_generation(
-        destination, expected_serial, expected_uuid
+        destination, expected_serial, expected_uuid,
+        hashlib.sha256(restored_blob).hexdigest(),
     )
     return {
         "action": "backup-owner-auth",
