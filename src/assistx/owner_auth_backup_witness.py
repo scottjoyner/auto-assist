@@ -123,6 +123,8 @@ def _read_root_file(
             path,
             os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
         )
+    except OwnerAuthBackupWitnessHold:
+        raise
     except (OSError, RuntimeError) as exc:
         raise OwnerAuthBackupWitnessHold(f"{label} cannot be opened safely") from exc
     try:

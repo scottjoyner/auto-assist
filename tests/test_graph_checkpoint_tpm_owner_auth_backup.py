@@ -1160,9 +1160,9 @@ def test_restore_rechecks_remote_witness_under_credential_publication_lock(
 
     def track_flock(fd, operation):
         result = original_flock(fd, operation)
-        if operation == backup.fcntl.LOCK_EX:
+        if operation & backup.fcntl.LOCK_EX:
             held_locks.add(fd)
-        elif operation == backup.fcntl.LOCK_UN:
+        elif operation & backup.fcntl.LOCK_UN:
             held_locks.discard(fd)
         return result
 
