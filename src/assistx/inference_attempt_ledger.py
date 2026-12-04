@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -65,6 +66,37 @@ class ClaimGrant:
                        _integer(self.projection_generation, 1, 2**63-1))
 
 
+@dataclass(frozen=True)
+class DispatchBinding:
+    """Exact immutable physical runtime and provider request byte identity."""
+
+    runtime_id: str
+    provider_model: str
+    artifact_sha256: str
+    payload_sha256: str
+    route: str
+
+    @property
+    def digest(self) -> str:
+        for value in (self.artifact_sha256, self.payload_sha256):
+            if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise AttemptDenied("invalid_dispatch_digest")
+        if self.route not in {"chat_completions", "responses", "completions", "embeddings"}:
+            raise AttemptDenied("invalid_dispatch_route")
+        return _digest("dispatch/v1", _id(self.runtime_id), _id(self.provider_model),
+                       self.artifact_sha256, self.payload_sha256, self.route)
+
+
+# Explicit schema extension; legacy reservations cannot be upgraded to bound ones.
+DISPATCH_SCHEMA = """
+CREATE TABLE dispatch_fences (
+    request_key TEXT PRIMARY KEY REFERENCES reservations(request_key),
+    binding_digest TEXT NOT NULL,
+    consumed_at_ms INTEGER CHECK(consumed_at_ms IS NULL OR consumed_at_ms > 0)
+);
+"""
+
+
 SCHEMA = """
 CREATE TABLE authority (id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL,
     highwater_ms INTEGER NOT NULL);
@@ -76,7 +108,7 @@ CREATE TABLE tokens (jti_key TEXT PRIMARY KEY, claim_key TEXT NOT NULL REFERENCE
 CREATE TABLE reservations (request_key TEXT PRIMARY KEY, claim_key TEXT NOT NULL REFERENCES grants,
     jti_key TEXT NOT NULL REFERENCES tokens, attempt INTEGER NOT NULL, request_digest TEXT NOT NULL,
     reserved_at_ms INTEGER NOT NULL);
-"""
+""" + DISPATCH_SCHEMA
 
 
 class DurableAttemptLedger:
@@ -133,30 +165,38 @@ class DurableAttemptLedger:
             if changed != 1:
                 raise AttemptDenied("grant_not_found")
 
+    def _verified_request(self, token: str, request_id: str, model: str,
+                          input_tokens: int, output_tokens: int):
+        claims = self.verifier.decode(token, audience="auto-router")
+        owner = canonical_identity(claims)
+        scopes = claims.get("scopes")
+        aliases = claims.get("allowed_model_aliases")
+        if (not isinstance(scopes, list) or not all(type(v) is str for v in scopes)
+            or not isinstance(aliases, list) or not all(type(v) is str for v in aliases)
+            or "inference" not in scopes or model not in aliases):
+            raise AttemptDenied("model_or_scope_denied")
+        _id(model)
+        _integer(input_tokens, 1, _integer(claims.get("max_input_tokens"), 1, 10**9))
+        _integer(output_tokens, 1, _integer(claims.get("max_output_tokens"), 1, 10**9))
+        maximum = _integer(claims.get("max_attempts"), 1, 100_000)
+        expiry = _integer(claims.get("exp"), 1, (2**63-1)//1000)*1000
+        grant = ClaimGrant(_id(claims["task_id"]), _id(claims["claim_id"]), _id(claims["agent_id"]),
+                           owner["owner_issuer"], owner["owner_subject"],
+                           claims.get("projection_generation"), expiry, maximum)
+        jti = _digest("jti/v1", _id(claims["jti"]))
+        request = _digest("request/v1", _id(request_id))
+        token_digest = _digest("token/v1", token)
+        request_digest = _digest("request-content/v1", grant.binding, model, input_tokens, output_tokens)
+        return grant, jti, request, token_digest, request_digest, expiry, maximum
+
     def reserve(self, token: str, *, request_id: str, model: str, input_tokens: int,
-                output_tokens: int) -> int:
+                output_tokens: int, dispatch: DispatchBinding | None = None) -> int:
         """Burn one attempt before dispatch; duplicate request IDs never re-authorize."""
         try:
-            claims = self.verifier.decode(token, audience="auto-router")
-            owner = canonical_identity(claims)
-            scopes = claims.get("scopes")
-            aliases = claims.get("allowed_model_aliases")
-            if (not isinstance(scopes, list) or not all(type(v) is str for v in scopes)
-                or not isinstance(aliases, list) or not all(type(v) is str for v in aliases)
-                or "inference" not in scopes or model not in aliases):
-                raise AttemptDenied("model_or_scope_denied")
-            _id(model)
-            _integer(input_tokens, 1, _integer(claims.get("max_input_tokens"), 1, 10**9))
-            _integer(output_tokens, 1, _integer(claims.get("max_output_tokens"), 1, 10**9))
-            maximum = _integer(claims.get("max_attempts"), 1, 100_000)
-            expiry = _integer(claims.get("exp"), 1, (2**63-1)//1000)*1000
-            grant = ClaimGrant(_id(claims["task_id"]), _id(claims["claim_id"]), _id(claims["agent_id"]),
-                               owner["owner_issuer"], owner["owner_subject"],
-                               claims.get("projection_generation"), expiry, maximum)
-            jti = _digest("jti/v1", _id(claims["jti"]))
-            request = _digest("request/v1", _id(request_id))
-            token_digest = _digest("token/v1", token)
-            request_digest = _digest("request-content/v1", grant.binding, model, input_tokens, output_tokens)
+            grant, jti, request, token_digest, request_digest, expiry, maximum = (
+                self._verified_request(token, request_id, model, input_tokens, output_tokens)
+            )
+            binding_digest = dispatch.digest if dispatch is not None else None
             with closing(self._connect()) as conn, conn:
                 now = int(time.time()*1000)
                 row = conn.execute("SELECT binding,expires_ms,maximum,spent,revoked FROM grants WHERE claim_key=?",
@@ -177,6 +217,53 @@ class DurableAttemptLedger:
                 conn.execute("UPDATE tokens SET spent=spent+1 WHERE jti_key=?", (jti,))
                 conn.execute("INSERT INTO reservations VALUES(?,?,?,?,?,?)",
                              (request, grant.claim_key, jti, attempt, request_digest, now))
+                if binding_digest is not None:
+                    conn.execute("INSERT INTO dispatch_fences(request_key,binding_digest) VALUES(?,?)",
+                                 (request, binding_digest))
                 return attempt
         except (ExecutorTokenError, TaskOwnerError, sqlite3.Error, TypeError, ValueError, KeyError) as exc:
             raise AttemptDenied("attempt_reservation_denied") from exc
+
+
+    def consume_dispatch(self, token: str, *, request_id: str, model: str,
+                         input_tokens: int, output_tokens: int, dispatch: DispatchBinding) -> int:
+        """Durably consume a bound reservation once. NOT production dispatch permission.
+
+        Requires the same signed token, grant, request and physical runtime binding.
+        The gateway must still establish live claim authority, exclusive provider
+        custody and rollback protection before invoking any external effect.
+        """
+        try:
+            grant, jti, request, token_digest, request_digest, expiry, maximum = (
+                self._verified_request(token, request_id, model, input_tokens, output_tokens)
+            )
+            digest = dispatch.digest
+            with closing(self._connect()) as conn, conn:
+                now = int(time.time()*1000)
+                row = conn.execute(
+                    "SELECT r.claim_key,r.jti_key,r.attempt,r.request_digest,"
+                    "g.binding,g.expires_ms,g.revoked,g.spent,g.maximum,"
+                    "t.token_digest,t.maximum,t.spent,t.claim_key,"
+                    "f.binding_digest,f.consumed_at_ms "
+                    "FROM reservations r JOIN grants g ON r.claim_key=g.claim_key "
+                    "JOIN tokens t ON r.jti_key=t.jti_key "
+                    "JOIN dispatch_fences f ON r.request_key=f.request_key "
+                    "WHERE r.request_key=?", (request,),
+                ).fetchone()
+                if (row is None or row[0] != grant.claim_key or row[1] != jti
+                    or row[3] != request_digest or row[4] != grant.binding
+                    or expiry <= now or row[5] < expiry or row[6] != 0
+                    or not 1 <= row[2] <= row[7] <= row[8]
+                    or row[9] != token_digest or row[10] != maximum
+                    or not 1 <= row[11] <= maximum or row[12] != grant.claim_key
+                    or row[13] != digest or row[14] is not None):
+                    raise AttemptDenied("dispatch_fence_denied")
+                changed = conn.execute(
+                    "UPDATE dispatch_fences SET consumed_at_ms=? "
+                    "WHERE request_key=? AND consumed_at_ms IS NULL", (now, request),
+                ).rowcount
+                if changed != 1:
+                    raise AttemptDenied("dispatch_fence_denied")
+                return row[2]
+        except (ExecutorTokenError, TaskOwnerError, sqlite3.Error, TypeError, ValueError, KeyError) as exc:
+            raise AttemptDenied("dispatch_fence_denied") from exc
