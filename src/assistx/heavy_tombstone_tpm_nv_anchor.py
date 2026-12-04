@@ -5,6 +5,7 @@ been committed and fsynced.  A later read reconciles a database-ahead/counter-
 behind state (the only safe interrupted-commit state) and rejects a TPM-ahead
 state as rollback.  This module never defines, undefines, or clears an NV index.
 """
+
 from __future__ import annotations
 
 import fcntl
@@ -17,8 +18,9 @@ import stat
 import subprocess
 import tempfile
 import threading
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Protocol
 
 from assistx.heavy_task_queue import QueueUnavailable
 from assistx.heavy_tombstone_monotonic_anchor import (
@@ -62,11 +64,7 @@ class TPM2ToolsCommandRunner:
             raise ValueError("TPM command is not allowlisted")
         if any(not isinstance(item, str) or "\x00" in item for item in arguments):
             raise ValueError("invalid TPM command argument")
-        binary = (
-            str(self.executable_dir / executable)
-            if self.executable_dir is not None
-            else shutil.which(executable)
-        )
+        binary = str(self.executable_dir / executable) if self.executable_dir is not None else shutil.which(executable)
         if not binary:
             raise QueueUnavailable(f"required TPM utility unavailable: {executable}")
         env = {
@@ -79,8 +77,7 @@ class TPM2ToolsCommandRunner:
             completed = subprocess.run(
                 [binary, *arguments],
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 timeout=self.timeout_seconds,
                 check=False,
                 close_fds=True,
@@ -106,7 +103,7 @@ def _read_nv_public_entry(runner: TPMCommandRunner, nv_index: int) -> tuple[set[
         if int(match.group(1), 16) != nv_index:
             continue
         end = matches[position + 1].start() if position + 1 < len(matches) else len(text)
-        selected = text[match.end():end]
+        selected = text[match.end() : end]
         break
     if selected is None:
         raise QueueUnavailable("configured TPM NV index is not defined")
@@ -121,11 +118,11 @@ def _read_nv_public_entry(runner: TPMCommandRunner, nv_index: int) -> tuple[set[
     size_match = re.search(r"(?m)^\s*size:\s*(\d+)\s*$", selected)
     attributes_friendly = (
         re.search(r"(?m)^\s*friendly:\s*([^\n]+)\s*$", attributes_section.group("section"))
-        if attributes_section else None
+        if attributes_section
+        else None
     )
     hash_friendly = (
-        re.search(r"(?m)^\s*friendly:\s*([^\n]+)\s*$", hash_section.group("section"))
-        if hash_section else None
+        re.search(r"(?m)^\s*friendly:\s*([^\n]+)\s*$", hash_section.group("section")) if hash_section else None
     )
     if size_match is None or attributes_friendly is None or hash_friendly is None:
         raise QueueUnavailable("TPM NV index public definition invalid")
@@ -221,10 +218,14 @@ class TPMNVMonotonicCounter:
             self.runner.run(
                 "tpm2_nvread",
                 [
-                    "--hierarchy", "o",
-                    "--auth", self._auth_argument(),
-                    "--size", str(_COUNTER_SIZE),
-                    "--output", str(output),
+                    "--hierarchy",
+                    "o",
+                    "--auth",
+                    self._auth_argument(),
+                    "--size",
+                    str(_COUNTER_SIZE),
+                    "--output",
+                    str(output),
                     f"0x{self.nv_index:08x}",
                 ],
             )
@@ -241,8 +242,10 @@ class TPMNVMonotonicCounter:
         self.runner.run(
             "tpm2_nvincrement",
             [
-                "--hierarchy", "o",
-                "--auth", self._auth_argument(),
+                "--hierarchy",
+                "o",
+                "--auth",
+                self._auth_argument(),
                 f"0x{self.nv_index:08x}",
             ],
         )
@@ -284,10 +287,14 @@ class TPMNVExtendAccumulator:
             self.runner.run(
                 "tpm2_nvread",
                 [
-                    "--hierarchy", "o",
-                    "--auth", self._auth_argument(),
-                    "--size", "32",
-                    "--output", str(output),
+                    "--hierarchy",
+                    "o",
+                    "--auth",
+                    self._auth_argument(),
+                    "--size",
+                    "32",
+                    "--output",
+                    str(output),
                     f"0x{self.nv_index:08x}",
                 ],
             )
@@ -310,9 +317,12 @@ class TPMNVExtendAccumulator:
             self.runner.run(
                 "tpm2_nvextend",
                 [
-                    "--hierarchy", "o",
-                    "--auth", self._auth_argument(),
-                    "--input", str(input_path),
+                    "--hierarchy",
+                    "o",
+                    "--auth",
+                    self._auth_argument(),
+                    "--input",
+                    str(input_path),
                     f"0x{self.nv_index:08x}",
                 ],
             )
@@ -464,11 +474,12 @@ class TPMGuardedMonotonicAnchor:
             if confirmed_states != expected_states:
                 raise QueueUnavailable("TPM anchor history changed during high-water read")
             matches = [
-                sequence for sequence, state in enumerate(expected_states)
-                if hmac.compare_digest(extend_value, state)
+                sequence for sequence, state in enumerate(expected_states) if hmac.compare_digest(extend_value, state)
             ]
             if len(matches) != 1:
-                raise QueueUnavailable("TPM digest accumulator does not match signed anchor history; rollback or fork detected")
+                raise QueueUnavailable(
+                    "TPM digest accumulator does not match signed anchor history; rollback or fork detected"
+                )
             extended_sequence = matches[0]
             if counter_value > extended_sequence:
                 raise QueueUnavailable("TPM counter is ahead of digest accumulator; hard hold")
@@ -501,10 +512,7 @@ class TPMGuardedMonotonicAnchor:
             final_head = self._verify_head()
             if final_head.digest_sha256 != head.digest_sha256:
                 continue
-            if (
-                final_counter == head.sequence
-                and hmac.compare_digest(final_extend, expected_states[-1])
-            ):
+            if final_counter == head.sequence and hmac.compare_digest(final_extend, expected_states[-1]):
                 return head
             raise QueueUnavailable("TPM counter/digest high-water readback mismatch")
         raise QueueUnavailable("TPM monotonic anchor kept advancing during reconciliation")
