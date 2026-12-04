@@ -265,7 +265,6 @@ def test_root_file_reader_rejects_group_writable_parent_directory(
 
 def test_witness_config_rejects_non_tpm_anchor_before_client_setup(tmp_path, monkeypatch):
     import json
-    from types import SimpleNamespace
 
     import assistx.owner_auth_backup_witness as witness_module
 
