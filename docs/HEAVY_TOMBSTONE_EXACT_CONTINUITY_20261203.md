@@ -250,10 +250,12 @@ records, schemas, or retention settings were modified.
 The raw inbox key no longer needs to be passed through the top-level handoff
 caller. `open_custodied_inbox_identity()` reads a separate, owner-protected
 directory containing exactly 32 bytes in `inbox.key` and a canonical
-`inbox.identity.json` record with source ID, normalized owner and binding.
-It derives the binding from the key/source/owner, compares it to the binding
-in the signed predecessor, verifies the key differs from the downstream
-archive transport key, and calls a separate source authorization callback.
+`inbox.identity.json` record with source ID, normalized owner, binding and
+key epoch. It derives the binding from the key/source/owner, compares both
+binding and key epoch to the signed predecessor, verifies the key differs
+from the downstream archive transport key, and calls a separate source
+authorization callback. Key rotation remains a separate migration; this
+loader only pins the currently enrolled epoch.
 Duplicate JSON fields, noncanonical identity documents, symlinks, permissive
 modes, wrong source/owner/key, wrong expected binding, and denied authorization
 are rejected. The returned identity suppresses the key from its repr.
@@ -267,9 +269,9 @@ it is not a second-administrator boundary and does not establish an external
 witness.
 
 Focused component qualification on X1-370 at
-`d8ab6f0f2ef2c65af94bf53ee80bb4d11e77b6ca`: **178 tests passed in 48.86
-seconds** across 12 related modules. This includes nine custody-loader cases
-(valid load plus permissions, symlink, wrong binding, key reuse, denied
-authorization, duplicate JSON, wrong source ID and non-normalized owner).
-Python compilation and `git diff --check` passed. No production keys, source
+`aa256bb4e7abb61662b1e233c91daf7fab6f8814`: **179 tests passed in 41.96
+seconds** across 12 related modules. This includes ten custody-loader cases
+(valid load plus permissions, symlink, wrong binding, wrong key epoch, key
+reuse, denied authorization, duplicate JSON, wrong source ID and
+non-normalized owner). Python compilation and `git diff --check` passed. No production keys, source
 records, schemas or retention settings were modified.
