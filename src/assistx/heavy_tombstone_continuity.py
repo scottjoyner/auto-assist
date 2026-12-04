@@ -584,6 +584,8 @@ def verify_staging_replica_handoff(
 class InboxArchiveProjectionEvidence:
     payload_sha256: str
     archive_cursor: int
+    archive_head_sha256: str
+    archive_segments: int
     retention_cursor: int
     projected_keys: int
     namespace: str
@@ -600,21 +602,35 @@ def verify_inbox_archive_projection(
     delivery_destination: str,
     scratch_root: Path,
     max_keys: int,
+    previous_payload: Mapping[str, Any] | None = None,
 ) -> InboxArchiveProjectionEvidence:
-    """Re-derive inbox replay tombstones from the authenticated graph archive.
+    """Re-derive inbox replay tombstones and all signed archive boundaries.
 
-    The archive is downstream of GraphDelivery, so its transport key is not the
-    inbox key. The caller must provide the separately custodied inbox key and
-    binding. Their relationship to this archive is checked by recomputing the
-    delivery binding from the archive reader's source key and destination.
-    Only the inbox's retired-event and retired-terminal-task indexes are
-    supported. This proves archive projection, not source completeness or
-    independent key custody.
+    GraphArchiveReader already validates segment MACs, source-batch MACs,
+    event schemas, event ordering, and the complete archive chain. This
+    projection consumes its verified segment digests directly rather than
+    serializing and hashing each segment a second time. Keys are inserted in
+    bounded batches into a private disk-backed SQLite proof store.
     """
     from .heavy_graph_delivery import _mac as delivery_mac
-    from .heavy_graph_inbox import ExecutionProjectionInbox, _FINAL_STATUSES
+    from .heavy_graph_inbox import _FINAL_STATUSES
 
     candidate = _validate_payload(json.loads(_canonical(dict(candidate_payload))))
+    previous = None
+    if previous_payload is not None:
+        previous = _validate_payload(
+            json.loads(_canonical(dict(previous_payload)))
+        )
+        if (
+            previous["namespace"] != candidate["namespace"]
+            or previous["binding"] != candidate["binding"]
+            or previous["key_epoch"] != candidate["key_epoch"]
+            or previous["archive_cursor"] > candidate["archive_cursor"]
+            or previous["retention_cursor"] > candidate["retention_cursor"]
+        ):
+            raise QueueUnavailable(
+                "inbox archive projection predecessor identity or cursor mismatch"
+            )
     if (
         not isinstance(archive_reader, GraphArchiveReader)
         or candidate["namespace"] not in ("inbox_retired_event", "inbox_retired_task")
@@ -647,8 +663,10 @@ def verify_inbox_archive_projection(
             ),
             archive_reader.source_binding,
         )
+        or (candidate["archive_cursor"], candidate["archive_head_sha256"])
+        != (archive_reader.cursor, archive_reader.head)
     ):
-        raise QueueUnavailable("inbox archive projection identity mismatch")
+        raise QueueUnavailable("inbox archive projection identity or anchor mismatch")
     if (
         type(max_keys) is not int
         or max_keys < 0
@@ -667,6 +685,23 @@ def verify_inbox_archive_projection(
         or info.st_mode & 0o077
     ):
         raise QueueUnavailable("inbox archive projection scratch custody invalid")
+
+    required_boundaries = {0: "0" * 64}
+    for checkpoint in (previous, candidate):
+        if checkpoint is None:
+            continue
+        for cursor_field, head_field in (
+            ("archive_cursor", "archive_head_sha256"),
+            ("retention_cursor", "retention_head_sha256"),
+        ):
+            boundary_cursor = checkpoint[cursor_field]
+            boundary_head = checkpoint[head_field]
+            if (
+                boundary_cursor in required_boundaries
+                and required_boundaries[boundary_cursor] != boundary_head
+            ):
+                raise QueueUnavailable("conflicting archive boundary commitments")
+            required_boundaries[boundary_cursor] = boundary_head
 
     event_index_key = hmac.new(
         inbox_key,
@@ -699,8 +734,25 @@ def verify_inbox_archive_projection(
 
     cursor = 0
     head = "0" * 64
-    boundary_seen = candidate["retention_cursor"] == 0
+    seen_boundaries = {0}
+    segments = 0
     count = 0
+    pending_keys: list[bytes] = []
+
+    def flush_keys(connection: sqlite3.Connection) -> None:
+        if not pending_keys:
+            return
+        try:
+            connection.executemany(
+                "INSERT INTO keys VALUES(?)",
+                ((key,) for key in pending_keys),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise QueueUnavailable(
+                "duplicate inbox archive tombstone identity"
+            ) from exc
+        pending_keys.clear()
+
     try:
         with tempfile.TemporaryDirectory(
             prefix="assistx-inbox-archive-proof-", dir=root
@@ -710,56 +762,50 @@ def verify_inbox_archive_projection(
                 conn.execute("PRAGMA cache_size=-8192")
                 conn.execute("PRAGMA temp_store=FILE")
                 conn.execute("CREATE TABLE keys (key BLOB PRIMARY KEY) WITHOUT ROWID")
-                for batches in archive_reader.segments():
-                    segment = archive_reader._payload(cursor, head, batches)
+                conn.execute("BEGIN IMMEDIATE")
+                for batches, start, through, digest in archive_reader.segments_with_evidence():
+                    if start != cursor:
+                        raise QueueUnavailable("inbox archive segment cursor discontinuity")
                     for batch in batches:
                         for event in batch["payload"]["events"]:
-                            ExecutionProjectionInbox._event(event)
                             cursor += 1
                             if cursor > candidate["retention_cursor"]:
                                 continue
                             if candidate["namespace"] == "inbox_retired_event":
-                                keys = (retired_event_key(event["event_id"]),)
+                                key = retired_event_key(event["event_id"])
                             elif event["status"] in _FINAL_STATUSES:
-                                keys = (retired_task_key(event["task_ref"]),)
+                                key = retired_task_key(event["task_ref"])
                             else:
-                                keys = ()
-                            for key in keys:
-                                count += 1
-                                if count > max_keys or count > candidate["tombstone_count"]:
-                                    raise QueueUnavailable(
-                                        "inbox archive projection exceeds committed key limit"
-                                    )
-                                try:
-                                    conn.execute("INSERT INTO keys VALUES(?)", (key,))
-                                except sqlite3.IntegrityError as exc:
-                                    raise QueueUnavailable(
-                                        "duplicate inbox archive tombstone identity"
-                                    ) from exc
-                    head = hashlib.sha256(
-                        _archive_canonical({
-                            "payload": segment,
-                            "mac": _mac(
-                                archive_reader.key,
-                                "heavy-archive-segment.v1",
-                                segment,
-                            ),
-                        }).encode()
-                    ).hexdigest()
-                    cursor = segment["through"]
-                    if cursor == candidate["retention_cursor"]:
-                        if head != candidate["retention_head_sha256"]:
+                                continue
+                            count += 1
+                            if count > max_keys or count > candidate["tombstone_count"]:
+                                raise QueueUnavailable(
+                                    "inbox archive projection exceeds committed key limit"
+                                )
+                            pending_keys.append(key)
+                            if len(pending_keys) >= 4096:
+                                flush_keys(conn)
+                    if cursor != through:
+                        raise QueueUnavailable("inbox archive segment event count mismatch")
+                    flush_keys(conn)
+                    head = digest
+                    cursor = through
+                    segments += 1
+                    if cursor in required_boundaries:
+                        if required_boundaries[cursor] != head:
                             raise QueueUnavailable(
-                                "inbox archive projection retention boundary mismatch"
+                                "authenticated archive boundary digest mismatch"
                             )
-                        boundary_seen = True
+                        seen_boundaries.add(cursor)
+
+                flush_keys(conn)
                 if (
-                    not boundary_seen
+                    not required_boundaries.keys() <= seen_boundaries
                     or (cursor, head)
                     != (candidate["archive_cursor"], candidate["archive_head_sha256"])
                 ):
                     raise QueueUnavailable(
-                        "inbox archive projection sealed archive boundary mismatch"
+                        "retention or archive cursor is not a sealed archive boundary"
                     )
                 if count != candidate["tombstone_count"]:
                     raise QueueUnavailable("inbox archive projection key count mismatch")
@@ -799,6 +845,8 @@ def verify_inbox_archive_projection(
     return InboxArchiveProjectionEvidence(
         payload_sha256=hashlib.sha256(_canonical(candidate)).hexdigest(),
         archive_cursor=cursor,
+        archive_head_sha256=head,
+        archive_segments=segments,
         retention_cursor=candidate["retention_cursor"],
         projected_keys=count,
         namespace=candidate["namespace"],
