@@ -210,6 +210,87 @@ This million-event qualification uses a local replica target. The separate
 100k NAS qualification remains the real-CIFS publication and cross-host
 restore result; no million-event NAS throughput claim is made.
 
+## 1,000,000-event real NAS qualification
+
+The optimized v3 million-event workload was then repeated with the replica
+target on the actual CIFS NAS:
+
+`/nas/assistx-qualification/inbox-v3-1m-20261203-2200`
+
+Host: Deathstar XPS-8920. Local scratch remained on `/tmp`; only the replica
+target used the NAS. The directory was new and empty before the run.
+
+| Measurement | Event index | Terminal-task index |
+| --- | ---: | ---: |
+| Projected keys | 1,000,000 | 333,333 |
+| Cold snapshot | 32.11 MB | 10.78 MB |
+| Candidate replica objects | 258 | 258 |
+| Candidate replica bytes | 32,112,121 | 10,778,518 |
+| NAS publication + read-back | 19.395 s | 14.811 s |
+| Archive projection | 38.686 s | 29.585 s |
+| Complete replica handoff | 72.974 s | 61.029 s |
+| Exact continuity | PASS | PASS |
+| Restore | PASS | PASS |
+| SQLite integrity | PASS | PASS |
+| WAL checkpoint | PASS | PASS |
+
+Additional measurements:
+
+- Staging ingest: 383.496 s.
+- Staging audit: 9.265 s.
+- Archive seal: 48.811 s.
+- Archive audit: 25.369 s.
+- Archive reader audit: 28.074 s.
+- Archive: 625 segments and 10,000 batches.
+- Archive size: 296.33 MB.
+- Staging SQLite: 898.40 MB.
+- Peak process RSS: 60.79 MiB.
+- NAS free space after run: approximately 25 TB.
+- Swap after run: 16 GiB, unchanged from pre-run.
+- Run ID: `834dfb01819cfdb0339b74d4`.
+- JSON report SHA-256:
+  `80841d3df6697d9ca103558391326b91a6d12a983b6771bde0bf5fa840d9b9a7`.
+
+## Independent X1-370 verification and restore of the 1M NAS replicas
+
+X1-370 independently read the Deathstar-produced receipts and objects over its
+own CIFS mount (`//192.168.1.202/fileserver`). The verifier matched all four
+receipt digests to the benchmark run record, then recomputed every object hash
+and byte length.
+
+| Check | Result |
+| --- | ---: |
+| Replica receipts | 4 |
+| Object blobs checked | 518 |
+| Object bytes checked | 42,932,036 |
+| Hash/length mismatches | 0 |
+| Event-index restored rows | 1,000,000 |
+| Terminal-task restored rows | 333,333 |
+| Partitions verified per namespace | 256 |
+| Restores with matching manifest/content roots | 2/2 |
+
+The two candidate snapshots were restored from NAS to new local X1-370
+directories. Their manifest digests, content roots, row counts, and full
+partition audits matched the run record and receipt inventory.
+
+Evidence retained in
+`/nas/assistx-qualification/inbox-v3-1m-20261203-2200`:
+
+- `benchmark-1m-nas.json`
+  - SHA-256:
+    `80841d3df6697d9ca103558391326b91a6d12a983b6771bde0bf5fa840d9b9a7`
+- `cross-host-verification-x1-370.json`
+  - SHA-256:
+    `ba1d2356e23ff839426ba2ddf8a184ebb811ebcb68559350944aa9008ccc49db`
+- `cross-host-restore-x1-370.json`
+  - SHA-256:
+    `91908b5e0fadb19be55b672bf79379bbb8b2634ae91e751ed0d810566e2e3d9a`
+
+This is the million-event NAS plus independent second-host verification and
+restore qualification. The report still marks external witness anchoring,
+freshness anchoring, source-owner completeness, independent administrative
+custody, and physical power-loss qualification false.
+
 ## Remaining qualification boundaries
 
 The current reports explicitly leave these false:
@@ -222,11 +303,11 @@ The current reports explicitly leave these false:
 - `production_retention_authorized`
 - `production_deletion_performed`
 
-The 100k CIFS result demonstrates real NAS publication, read-back, and a
-second-host restore. It does not establish abrupt NAS disconnect recovery,
-NAS server restart recovery, physical power-loss durability, independent
-witness custody, anti-rollback freshness, or completeness of a real production
-source archive.
+The 100k and 1M CIFS results demonstrate real NAS publication, read-back,
+and independent second-host restore. They do not establish abrupt NAS
+disconnect recovery, NAS server restart recovery, physical power-loss
+durability, independent witness custody, anti-rollback freshness, or
+completeness of a real production source archive.
 
 The optimized v3 million-event local run is now complete and passed both
 namespaces, exact archive projection, continuity, replica read-back, restore,
