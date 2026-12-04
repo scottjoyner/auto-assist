@@ -129,7 +129,7 @@ def _service_roots(tmp_path, queue):
         scratch_root=scratch_root,
         max_keys=1000,
         max_replica_bytes=10_000_000,
-        authorize_genesis=lambda: True,
+        authorize_genesis=lambda payload, replica_id: True,
     )
     return {
         "service": service,
@@ -300,7 +300,7 @@ def test_witness_genesis_requires_out_of_band_custodian_approval(tmp_path, queue
     context = _service_roots(tmp_path, queue)
     _, replica, genesis = _make_snapshot_and_payload(tmp_path, context)
     service = context["service"]
-    service.authorize_genesis = lambda: False
+    service.authorize_genesis = lambda payload, replica_id: False
     with pytest.raises(QueueUnavailable, match="unauthorized"):
         service.enroll_genesis(genesis, replica_id=replica.replica_id)
     assert service.read_latest() is None
