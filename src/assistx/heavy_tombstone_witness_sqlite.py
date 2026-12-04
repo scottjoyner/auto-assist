@@ -443,6 +443,77 @@ class SQLiteMonotonicCheckpointWitness:
             raise QueueUnavailable("witness receipt log is empty or incomplete")
         return previous
 
+    def _prepare_successor_receipt(
+        self,
+        *,
+        expected_sequence: int,
+        expected_receipt_sha256: str,
+        payload: Mapping[str, Any],
+    ) -> bytes:
+        """Sign a successor without persisting it; external anchor commits first."""
+        current_raw = self.read_latest()
+        current = verify_signed_receipt(current_raw, pinned_key=self.pinned_key)
+        if (
+            current.payload["sequence"] != expected_sequence
+            or not hmac.compare_digest(current.digest_sha256, expected_receipt_sha256)
+        ):
+            raise QueueUnavailable("witness prepare predecessor changed")
+        candidate = _validate_successor(current, dict(payload))
+        return _signed_receipt(self.private_key, self.key_id, candidate)
+
+    def _append_anchored_receipt(
+        self,
+        *,
+        expected_sequence: int,
+        expected_receipt_sha256: str,
+        receipt_raw: bytes,
+    ) -> bytes:
+        """Persist an already externally anchored receipt; idempotent on replay."""
+        if type(receipt_raw) is not bytes:
+            raise ValueError("anchored witness receipt must be bytes")
+        candidate = verify_signed_receipt(receipt_raw, pinned_key=self.pinned_key)
+        self._check_authority()
+        self._check_path()
+        connection = sqlite3.connect(self.path, timeout=3, isolation_level=None)
+        try:
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA synchronous=FULL")
+            if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "delete":
+                raise QueueUnavailable("witness append requires rollback-journal mode")
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._verify_chain(connection)
+            if current.digest_sha256 == candidate.digest_sha256:
+                connection.commit()
+                already_persisted = True
+            else:
+                already_persisted = False
+            if not already_persisted:
+                if (
+                    current.payload["sequence"] != expected_sequence
+                    or not hmac.compare_digest(current.digest_sha256, expected_receipt_sha256)
+                ):
+                    raise QueueUnavailable("anchored witness append predecessor changed")
+                _validate_successor(current, candidate.payload)
+                connection.execute(
+                    "INSERT INTO witness_receipt VALUES(?,?,?,?,?)",
+                    (
+                        candidate.payload["sequence"],
+                        candidate.digest_sha256,
+                        current.digest_sha256,
+                        receipt_raw,
+                        time.time_ns(),
+                    ),
+                )
+                self._check_authority()
+                connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+        self._fsync_file_and_parent(self.path)
+        return receipt_raw
+
     def read_latest(self) -> bytes:
         self._check_authority()
         self._check_path()
