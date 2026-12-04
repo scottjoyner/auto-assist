@@ -248,6 +248,7 @@ class MonotonicCheckpointWitness(Protocol):
         expected_sequence: int,
         expected_receipt_sha256: str,
         payload: Mapping[str, Any],
+        replica_id: str | None = None,
     ) -> bytes:
         """Atomically persist and return the witness-signed successor receipt.
 
@@ -257,6 +258,11 @@ class MonotonicCheckpointWitness(Protocol):
         its own prior witnessed partition streams; and validate source-owner
         archive evidence before performing durable CAS and signing. It must not
         treat client-supplied counts or digests as evidence by themselves.
+
+        replica_id is an untrusted locator hint, not a checkpoint commitment.
+        The witness must verify that the located receipt's full SHA-256 equals
+        payload["replica_receipt_sha256"] and that its embedded replica ID
+        equals the supplied locator before accepting any object.
         """
 
 
@@ -591,6 +597,7 @@ def publish_successor(
     candidate_payload: Mapping[str, Any],
     *,
     pinned_key: PinnedWitnessKey,
+    replica_id: str | None = None,
 ) -> VerifiedWitnessReceipt:
     """Publish one successor using witness CAS; never retries an ambiguous write."""
     try:
@@ -607,6 +614,7 @@ def publish_successor(
             expected_sequence=current.payload["sequence"],
             expected_receipt_sha256=current.digest_sha256,
             payload=_strict_json(candidate_bytes),
+            **({"replica_id": replica_id} if replica_id is not None else {}),
         )
     except Exception as exc:
         raise QueueUnavailable(
