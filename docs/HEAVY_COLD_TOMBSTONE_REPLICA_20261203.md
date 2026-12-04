@@ -245,15 +245,36 @@ the resulting replica is independently verified/restored on OptiPlex. The
 planned X1-370 1M hardware-specific rerun remains outstanding while X1 I/O
 pressure is elevated.
 
+### Actual CIFS process-termination qualification
+
+A separate disposable run on Deathstar exercised the real CIFS mount and
+terminated child processes with `os._exit()` at three publication boundaries:
+
+| Termination point | Observed state | Result |
+| --- | --- | --- |
+| After first object publication during transfer | 1 object, no receipt | PASS |
+| After complete object batch and directory fsync, before receipt | 3 objects, no receipt | PASS |
+| After first local restore object, before directory publication | Destination absent; staging orphan remains | PASS |
+
+The previously verified replica remained readable and verified after all three
+terminations. This demonstrates process-crash behavior against the mounted
+CIFS share; it is not a power-loss or NAS-server crash test.
+
+- Host: Deathstar XPS-8920.
+- Repository commit: `e1226b4f93484ea5b44fa592673cd9d2c5101cf3`.
+- Preserved prior replica ID: `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
+- Report: `/nas/.assistx-cold-replica-qualification-20261203/process-kill-cifs-deathstar-20261204/process-kill-cifs-report.json`.
+- Report SHA-256: `c9a6661c0a21abee900fc5e44520219c304e7042470718eabdd2759fb0262cb8`.
+
 ## Qualification gates
 
 1. Repeat the 1M benchmark on X1-370 with local NVMe source/restore and a
    disposable NAS target once its I/O pressure clears. The Deathstar 1M run and
    independent OptiPlex verification/restore are complete.
-2. Perform real process termination during object transfer, after the last
-   object, during receipt publication, and during restore. The unit tests
-   inject failures at these boundaries, but physical process-kill qualification
-   remains outstanding.
+2. Actual process termination on the mounted CIFS share is complete for
+   partial transfer, post-object-batch/pre-receipt, and interrupted restore.
+   CI also exercises these boundaries in isolated subprocesses. Abrupt NAS
+   disconnect, server restart, and power-loss qualification remain outstanding.
 3. Disconnect and recover the NAS mount; re-verify every object and restore
    from the replica after remount.
 4. Independent-host verification and restore are complete for the 1M Deathstar
@@ -264,9 +285,10 @@ pressure is elevated.
 6. Advance to 10M keys only after X1-370 1M, physical interruption, remount,
    and witness gates pass.
 
-The 1M capacity benchmark and independent-host restore are now demonstrated,
-but they do not establish power-loss durability, independent custody,
-anti-rollback freshness, source completeness, a billion-key performance claim,
-or production retention authorization.
+The 1M capacity benchmark, independent-host restore, and process-termination
+tests against the actual CIFS mount are now demonstrated. They do not establish
+power-loss durability, NAS server restart/disconnect recovery, independent
+custody, anti-rollback freshness, source completeness, a billion-key
+performance claim, or production retention authorization.
 
 Production deletion, hot-index reclamation, and retention remain disabled.
