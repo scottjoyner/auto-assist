@@ -496,8 +496,13 @@ authorization.
 
 Outstanding gates:
 
-1. Complete the read-only physical GetCapability preflight on X1-370; Deathstar
-   has passed, with its full report preserved in the repository.
+1. Complete the read-only physical GetCapability preflight on X1-370. The
+   latest prerequisite check found `/dev/tpmrm0` and `/dev/tpm0` present
+   (mode `0660`, owner `nobody:nogroup`) and `scott` in `nogroup`, but neither
+   `tpm2_getcap` nor the `tpm2-tools` package is installed. No TPM capability
+   command was issued. Keep this gate HOLD until the tooling is explicitly
+   installed and the read-only preflight passes. Deathstar has passed, with its
+   full report preserved in the repository.
 2. Review and explicitly execute the two-stage Deathstar owner-auth ceremony
    only after the 32-byte credential has an independently restore-tested
    offline backup. The ceremony verifies the owner credential with a transient
