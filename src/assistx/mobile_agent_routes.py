@@ -612,6 +612,16 @@ def _mobile_router_config() -> tuple[str, str]:
     return base_url, token
 
 
+def _mobile_router_failure(status_code: int) -> HTTPException:
+    """Distinguish upstream authority and deadline failures without exposing details."""
+    code = {
+        401: "fleet_model_authority_unavailable",
+        403: "fleet_model_authority_unavailable",
+        504: "fleet_model_deadline_exceeded",
+    }.get(status_code, "fleet_model_unavailable")
+    return HTTPException(status_code=503, detail={"error": code})
+
+
 def _mobile_model_router_payload(
     body: MobileModelChatIn,
     resolved: dict[str, Any],
@@ -836,10 +846,7 @@ def register_mobile_agent_routes(
                 ) from exc
             try:
                 if response.status_code >= 400:
-                    raise HTTPException(
-                        status_code=503,
-                        detail={"error": "fleet_model_unavailable"},
-                    )
+                    raise _mobile_router_failure(response.status_code)
                 decoded = response.json()
                 if not isinstance(decoded, dict):
                     raise HTTPException(
@@ -874,10 +881,7 @@ def register_mobile_agent_routes(
             await response.aread()
             await stream_context.__aexit__(None, None, None)
             await client.aclose()
-            raise HTTPException(
-                status_code=503,
-                detail={"error": "fleet_model_unavailable"},
-            )
+            raise _mobile_router_failure(response.status_code)
         return StreamingResponse(
             _sanitized_router_stream(
                 response,
