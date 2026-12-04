@@ -1099,3 +1099,63 @@ def test_backup_confirmation_is_required(monkeypatch, capsys):
     ])
     assert rc == 2
     assert '"status": "HOLD"' in capsys.readouterr().out
+
+
+def test_restore_rechecks_remote_witness_under_credential_publication_lock(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    backup_dir = tmp_path / "usb" / "assistx-witness-backup"
+    backup_dir.mkdir(parents=True, mode=0o700)
+    backup_dir.chmod(0o700)
+    backup_file = backup_dir / backup.BACKUP_FILENAME
+    write_registered_backup(
+        backup_file,
+        backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE),
+    )
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup,
+        "validate_removable_directory",
+        lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
+    )
+    monkeypatch.setattr(
+        backup, "read_physical_preflight", lambda device: deathstar_preflight()
+    )
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works", lambda secret, env: None
+    )
+
+    original_flock = backup.fcntl.flock
+    held_locks = set()
+    witness_checks = []
+
+    def track_flock(fd, operation):
+        result = original_flock(fd, operation)
+        if operation == backup.fcntl.LOCK_EX:
+            held_locks.add(fd)
+        elif operation == backup.fcntl.LOCK_UN:
+            held_locks.discard(fd)
+        return result
+
+    def witness_check(witness, record):
+        assert held_locks, "witness must be checked while the generation/publication lock is held"
+        witness_checks.append(record["generation"])
+        if len(witness_checks) == 2:
+            raise backup.BackupHold("remote witness head changed before publication")
+
+    monkeypatch.setattr(backup.fcntl, "flock", track_flock)
+    monkeypatch.setattr(backup, "_require_witness_generation", witness_check)
+    witness = SimpleNamespace(scope_id="owner-auth-backup-deathstar", epoch=1)
+
+    with pytest.raises(backup.BackupHold, match="remote witness head changed"):
+        backup.restore_owner_auth_backup(
+            backup_file, "serial", "uuid", TEST_PHRASE, witness=witness
+        )
+
+    assert witness_checks == [1, 1]
+    assert not auth_file.exists()
+    assert not list(auth_file.parent.glob(backup.RESTORE_TEMP_PREFIX + "[0-9a-f]" * 32))
+    assert not held_locks
