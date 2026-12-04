@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .heavy_cold_tombstone_replica import VerifiedColdReplica
+from .heavy_graph_restore import GraphArchiveReader
 from .heavy_task_queue import QueueUnavailable
 from .heavy_tombstone_witness import (
     PinnedWitnessKey,
@@ -211,7 +212,7 @@ def verify_and_build_replica_successor_from_custodied_archive(
     previous_partition: PartitionReader,
     candidate_partition: PartitionReader,
     index_audit: Mapping[str, Any],
-    archive_reader,
+    archive_reader: GraphArchiveReader,
     replica: VerifiedColdReplica,
 ) -> VerifiedReplicaSuccessor:
     """Bind replica continuity to a fully audited, separately anchored archive.
@@ -223,8 +224,6 @@ def verify_and_build_replica_successor_from_custodied_archive(
     this client wrapper does not prove source-owner completeness or admin
     separation.
     """
-    from .heavy_graph_restore import GraphArchiveReader
-
     if not isinstance(archive_reader, GraphArchiveReader):
         raise QueueUnavailable("custodied graph archive reader required")
     before = archive_reader.audit()
