@@ -79,6 +79,21 @@ def test_encryption_rejects_short_passphrases(bad):
         backup.encrypt_credential(SOURCE_CREDENTIAL, bad)
 
 
+@pytest.mark.parametrize("bad", ["X" * 20 + "\x00", "X" * 20 + "\n", "X" * 20 + "\r"])
+def test_encryption_rejects_nul_and_linebreak_passphrases(bad):
+    with pytest.raises(backup.BackupHold, match="NUL or line breaks"):
+        backup.encrypt_credential(SOURCE_CREDENTIAL, bad)
+
+
+def test_encryption_rejects_oversized_utf8_passphrase_before_opening_pipe(monkeypatch):
+    monkeypatch.setattr(
+        backup.os, "pipe",
+        lambda: pytest.fail("oversized passphrase must be rejected before pipe creation"),
+    )
+    with pytest.raises(backup.BackupHold, match="1024 UTF-8 bytes"):
+        backup.encrypt_credential(SOURCE_CREDENTIAL, "é" * 513)
+
+
 def test_decryption_rejects_wrong_passphrase_and_tampering():
     blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
     with pytest.raises(backup.BackupHold, match="authentication failed"):
@@ -119,6 +134,7 @@ def test_encrypted_backup_is_created_exclusively_and_restore_tested(
     assert report["status"] == "PASS"
     assert report["restore_test"] == "PASS"
     assert report["credential_matches_source"] is True
+    assert report["encryption"] == backup.ENCRYPTION_DESCRIPTION
     assert report["secret_contents_recorded"] is False
     assert target.read_bytes() != SOURCE_CREDENTIAL
     info = target.stat()

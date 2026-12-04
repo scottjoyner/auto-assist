@@ -299,8 +299,11 @@ offline backup before changing the TPM. The dedicated
 custody step without writing the credential in plaintext to removable media
 or a temporary file. It uses GnuPG symmetric AES-256 with SHA-512 S2K, the
 maximum supported S2K work factor, and MDC integrity protection. The passphrase
-is entered twice through `/dev/tty`; it is sent to GnuPG over a private file
-descriptor, never argv or the environment. GnuPG runs with no user config,
+is entered twice through `/dev/tty`; it must be at least 20 characters, no more
+than 1024 UTF-8 bytes, and contain no NUL or line breaks. It is sent to GnuPG
+over a private file descriptor, never argv or the environment. The byte limit
+prevents an oversized passphrase from filling the pipe before GnuPG starts.
+GnuPG runs with no user config,
 no agent autostart, no symmetric-key cache, and a private temporary home.
 
 The backup command requires the exact USB device serial and filesystem UUID,

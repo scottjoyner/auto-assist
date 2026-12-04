@@ -38,6 +38,8 @@ from set_graph_checkpoint_tpm_owner_auth import (  # noqa: E402
 MAGIC = b"ASSTX-TPM-OWNER-AUTH-GPG\x01"
 GPG_S2K_COUNT = "65011712"
 MIN_PASSPHRASE_CHARS = 20
+MAX_PASSPHRASE_BYTES = 1024
+ENCRYPTION_DESCRIPTION = "OpenPGP symmetric AES-256; SHA-512 S2K; MDC integrity"
 BACKUP_FILENAME = "deathstar-owner-auth.gpg"
 BACKUP_CONFIRMATION = "ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB"
 RESTORE_CONFIRMATION = "RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP"
@@ -210,12 +212,17 @@ def validate_removable_directory(
 def _validate_passphrase(passphrase: str) -> bytes:
     if len(passphrase) < MIN_PASSPHRASE_CHARS:
         raise BackupHold(f"backup passphrase must contain at least {MIN_PASSPHRASE_CHARS} characters")
-    if "\n" in passphrase or "\r" in passphrase:
-        raise BackupHold("backup passphrase must not contain line breaks")
+    if any(character in passphrase for character in ("\x00", "\n", "\r")):
+        raise BackupHold("backup passphrase must not contain NUL or line breaks")
     try:
-        return passphrase.encode("utf-8", errors="strict")
+        encoded = passphrase.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
         raise BackupHold("backup passphrase is not valid UTF-8") from exc
+    if len(encoded) > MAX_PASSPHRASE_BYTES:
+        raise BackupHold(
+            f"backup passphrase must not exceed {MAX_PASSPHRASE_BYTES} UTF-8 bytes"
+        )
+    return encoded
 
 
 def _trusted_gpg() -> str:
@@ -403,7 +410,7 @@ def backup_owner_auth(
         "backup_bytes": len(restored_blob),
         "backup_sha256": hashlib.sha256(restored_blob).hexdigest(),
         "credential_bytes": AUTH_BYTES,
-        "encryption": "scrypt + AES-256-GCM",
+        "encryption": ENCRYPTION_DESCRIPTION,
         "restore_test": "PASS",
         "credential_matches_source": True,
         "secret_contents_recorded": False,
