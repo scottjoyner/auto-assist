@@ -632,7 +632,7 @@ def verify_inbox_archive_projection(
         or not hmac.compare_digest(
             hmac.new(
                 inbox_key,
-                ("heavy-inbox.v1\\n" + inbox_source_id + "\\n" + inbox_owner.strip().lower()).encode(),
+                ("heavy-inbox.v1\n" + inbox_source_id + "\n" + inbox_owner.strip().lower()).encode(),
                 hashlib.sha256,
             ).hexdigest(),
             inbox_binding,
