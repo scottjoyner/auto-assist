@@ -71,7 +71,7 @@ def reclaim_archived_inbox_segment(delivery,reader,*,authorize,verify_before_com
         check()
         return {'status':'reclaimed','through':through,'removed_payloads':n,'retired_tasks':retired_tasks,'archive_segment_sha256':digest,'production_graph':False}
 
-def audit_inbox_retention(delivery,reader,*,authorize):
+def audit_inbox_retention(delivery,reader,*,authorize,_connection=None):
     """Audit retained payload continuity and exact archived replay tombstones.
 
     A read-only snapshot avoids reserving the SQLite writer lock. This is an
@@ -85,9 +85,14 @@ def audit_inbox_retention(delivery,reader,*,authorize):
         p=inbox.path.lstat()
         if not stat.S_ISREG(p.st_mode) or p.st_uid!=os.geteuid() or p.st_mode&0o077 or p.st_nlink!=1 or authorize(inbox.owner,str(inbox.path),reader.binding,reader.cursor,reader.head) is not True:raise QueueUnavailable('retention audit custody or authority')
     check()
-    c=sqlite3.connect(inbox.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
-    try:
+    owns_connection = _connection is None
+    if owns_connection:
+        c=sqlite3.connect(inbox.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
         c.execute('PRAGMA query_only=ON');c.execute('BEGIN')
+    else:
+        c=_connection
+        if not c.in_transaction:raise QueueUnavailable('retention audit requires a stable read snapshot')
+    try:
         cp=inbox._checkpoint(c);r=inbox._retention(c);total=cp['event_count'];retired=r['through']
         if type(total) is not int or not 0<=retired<=total or retired>reader.cursor or reader.cursor>total or r['archive_binding'] not in (None,reader.binding):raise QueueUnavailable('retention archive coverage mismatch')
         delivery._state(c)
@@ -130,7 +135,12 @@ def audit_inbox_retention(delivery,reader,*,authorize):
             if seq%100==0:check()
         if seq!=total:raise QueueUnavailable('retention hot sequence incomplete')
         page_bytes=c.execute('PRAGMA page_size').fetchone()[0];free_pages=c.execute('PRAGMA freelist_count').fetchone()[0]
-        check();c.commit()
-        return {'status':'verified','retired_payloads':retired,'retired_tasks':expected_retired_tasks,'hot_payloads':total-retired,'total_events':total,'hot_capacity_remaining':max(0,inbox.max_events-(total-retired)),'archive_cursor':reader.cursor,'sqlite_reusable_page_bytes':page_bytes*free_pages,'production_graph':False,'filesystem_compacted':False}
-    except BaseException:c.rollback();raise
-    finally:c.close()
+        check()
+        report={'status':'verified','retired_payloads':retired,'retired_tasks':expected_retired_tasks,'hot_payloads':total-retired,'total_events':total,'hot_capacity_remaining':max(0,inbox.max_events-(total-retired)),'archive_cursor':reader.cursor,'sqlite_reusable_page_bytes':page_bytes*free_pages,'production_graph':False,'filesystem_compacted':False}
+        if owns_connection:c.commit()
+        return report
+    except BaseException:
+        if owns_connection:c.rollback()
+        raise
+    finally:
+        if owns_connection:c.close()
