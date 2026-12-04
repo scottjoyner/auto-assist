@@ -179,3 +179,223 @@ def test_witness_read_failure_is_fail_closed():
     witness = make_witness(Unavailable())
     with pytest.raises(OwnerAuthBackupWitnessHold, match="read failed"):
         witness.require_head(None)
+
+
+def test_root_file_reader_rejects_symlink_and_group_writable_file(tmp_path):
+    from assistx.owner_auth_backup_witness import _read_root_file
+
+    target = tmp_path / "target"
+    target.write_bytes(b"trusted")
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    with pytest.raises(OwnerAuthBackupWitnessHold, match="symlink-free"):
+        _read_root_file(link, label="test", maximum_bytes=32)
+
+    target.chmod(0o620)
+    with pytest.raises(OwnerAuthBackupWitnessHold, match="metadata is unsafe"):
+        _read_root_file(target, label="test", maximum_bytes=32)
+
+
+def test_witness_config_rejects_non_tpm_anchor_before_client_setup(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import assistx.owner_auth_backup_witness as witness_module
+
+    config_path = tmp_path / "witness.json"
+    config_path.write_text(json.dumps({
+        "schema": witness_module.CONFIG_SCHEMA,
+        "base_url": "https://witness.example:9443",
+        "ca_file": "/not/read/ca.pem",
+        "client_cert": "/not/read/client.crt",
+        "client_key": "/not/read/client.key",
+        "public_key_file": "/not/read/public.key",
+        "scope_id": "owner-auth-backup-deathstar",
+        "epoch": 1,
+        "tpm_anchor": False,
+    }))
+    config_path.chmod(0o600)
+    original_fstat = witness_module.os.fstat
+
+    def root_fstat(fd):
+        info = original_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_uid=0,
+            st_gid=0,
+            st_nlink=info.st_nlink,
+            st_size=info.st_size,
+        )
+
+    monkeypatch.setattr(witness_module.os, "fstat", root_fstat)
+    with pytest.raises(OwnerAuthBackupWitnessHold, match="TPM-anchored"):
+        witness_module.load_owner_auth_backup_witness(
+            config_path,
+            host="deathstar-XPS-8920",
+            generation_schema="assistx.owner-auth-backup-generation.v1",
+            backup_filename="deathstar-owner-auth.gpg",
+            credential_bytes=32,
+        )
+
+
+def test_backup_generation_writer_anchors_only_after_local_durable_publication(
+    tmp_path, monkeypatch,
+):
+    import hashlib
+    import json
+    import stat
+    from types import SimpleNamespace
+
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    monkeypatch.setattr(backup.os, "fchown", lambda *args: None)
+    original_fstat = backup.os.fstat
+
+    def root_fstat(fd):
+        info = original_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_uid=0,
+            st_gid=0,
+            st_nlink=info.st_nlink,
+            st_size=info.st_size,
+            st_dev=info.st_dev,
+            st_ino=info.st_ino,
+        )
+
+    monkeypatch.setattr(backup.os, "fstat", root_fstat)
+    auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
+    auth_file.parent.mkdir(parents=True, mode=0o700)
+    auth_file.parent.chmod(0o700)
+    monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(backup, "_check_credential_directory", lambda **_: None)
+
+    media = tmp_path / "usb"
+    media.mkdir()
+    backup_file = media / backup.BACKUP_FILENAME
+    blob = b"synthetic-encrypted-owner-auth-backup"
+    backup._write_backup_file(backup_file, blob)
+
+    binding = FakeBinding()
+    binding.fail_without_commit = True
+    witness = make_witness(binding)
+    with pytest.raises(backup.BackupHold, match="durably committed"):
+        backup._record_backup_generation(
+            backup_file,
+            "usb-serial",
+            "filesystem-uuid",
+            hashlib.sha256(blob).hexdigest(),
+            witness=witness,
+        )
+
+    records = list(auth_file.parent.glob(
+        backup.BACKUP_GENERATION_PREFIX + "*.json"
+    ))
+    assert len(records) == 1
+    record = json.loads(records[0].read_text())
+    assert record["generation"] == 1
+    assert binding.head is None
+
+    # The local record is not discarded. An explicit retry can anchor that
+    # exact record after the remote witness becomes reachable.
+    binding.fail_without_commit = False
+    assert witness.advance_generation(record) == "anchored"
+    assert witness.require_generation(record) == binding.head
+
+
+def test_backup_generation_writer_refuses_local_rollback_before_append(
+    tmp_path, monkeypatch,
+):
+    import hashlib
+    import stat
+    from types import SimpleNamespace
+
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    monkeypatch.setattr(backup.os, "fchown", lambda *args: None)
+    original_fstat = backup.os.fstat
+
+    def root_fstat(fd):
+        info = original_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_uid=0,
+            st_gid=0,
+            st_nlink=info.st_nlink,
+            st_size=info.st_size,
+            st_dev=info.st_dev,
+            st_ino=info.st_ino,
+        )
+
+    monkeypatch.setattr(backup.os, "fstat", root_fstat)
+    auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
+    auth_file.parent.mkdir(parents=True, mode=0o700)
+    auth_file.parent.chmod(0o700)
+    monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(backup, "_check_credential_directory", lambda **_: None)
+
+    media = tmp_path / "usb"
+    media.mkdir()
+    backup_file = media / backup.BACKUP_FILENAME
+    blob = b"synthetic-encrypted-owner-auth-backup"
+    backup._write_backup_file(backup_file, blob)
+
+    binding = FakeBinding()
+    binding.head = {"sequence": 1, "checksum": "f" * 64}
+    witness = make_witness(binding)
+    with pytest.raises(backup.BackupHold, match="does not match"):
+        backup._record_backup_generation(
+            backup_file,
+            "usb-serial",
+            "filesystem-uuid",
+            hashlib.sha256(blob).hexdigest(),
+            witness=witness,
+        )
+    assert not list(auth_file.parent.glob(
+        backup.BACKUP_GENERATION_PREFIX + "*.json"
+    ))
+
+
+def test_cli_requires_witness_unless_local_only_is_explicit(monkeypatch, capsys):
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup,
+        "_prompt_passphrase",
+        lambda **_: pytest.fail("must not prompt without a rollback witness"),
+    )
+    common = [
+        "backup",
+        "--directory", "/tmp/backup",
+        "--expected-device-serial", "serial",
+        "--expected-filesystem-uuid", "uuid",
+        "--confirm-removable-backup", backup.BACKUP_CONFIRMATION,
+    ]
+    rc = backup.main(common)
+    assert rc == 2
+    assert "witness config is required" in capsys.readouterr().out
+
+    rc = backup.main(common + ["--allow-local-only"])
+    assert rc == 2
+    assert "controlling terminal" not in capsys.readouterr().out
+
+
+def test_witness_identity_cli_prints_registration_digest(capsys):
+    import json
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    rc = backup.main(["witness-identity"])
+    output = json.loads(capsys.readouterr().out)
+    expected = build_identity_sha256(
+        host=backup.EXPECTED_HOSTNAME,
+        generation_schema=backup.BACKUP_GENERATION_SCHEMA,
+        backup_filename=backup.BACKUP_FILENAME,
+        credential_bytes=backup.AUTH_BYTES,
+        scope_id=backup.DEFAULT_WITNESS_SCOPE,
+        epoch=backup.DEFAULT_WITNESS_EPOCH,
+    )
+    assert rc == 0
+    assert output["identity_sha256"] == expected
+    assert output["tpm_anchor_required"] is True

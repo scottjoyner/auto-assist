@@ -793,6 +793,24 @@ def _prompt_passphrase(*, confirm: bool) -> str:
         raise BackupHold("a controlling terminal is required for passphrase entry") from exc
 
 
+def _require_witness_local_history(witness) -> None:
+    if witness is None:
+        return
+    directory_fd, lock_fd = _open_backup_generation_lock()
+    try:
+        _cleanup_backup_generation_temps(directory_fd)
+        records = _read_backup_generation_records(directory_fd)
+        try:
+            witness.require_local_head(records)
+        except OwnerAuthBackupWitnessHold as exc:
+            raise BackupHold(
+                "local backup-generation history is not aligned with the "
+                "independent TPM-anchored witness"
+            ) from exc
+    finally:
+        _close_backup_generation_lock(directory_fd, lock_fd)
+
+
 def backup_owner_auth(
     directory: Path,
     expected_serial: str,
@@ -803,6 +821,10 @@ def backup_owner_auth(
 ) -> dict:
     _check_root()
     _check_host()
+    # Refuse a rolled-back local journal before creating or writing anything
+    # on the selected removable medium. The generation writer repeats this
+    # check while holding the same lock to close the race.
+    _require_witness_local_history(witness)
     media = validate_removable_directory(
         directory, expected_serial, expected_uuid, create=True
     )
