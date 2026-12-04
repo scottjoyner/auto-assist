@@ -1,5 +1,6 @@
 """TPM-anchored witness state-machine tests with a deterministic counter double."""
 import base64
+import json
 import os
 import shutil
 import sqlite3
@@ -9,15 +10,15 @@ from pathlib import Path
 
 import pytest
 
-
-SQLITE_INTEGER_MAX = (1 << 63) - 1
-
 from assistx.heavy_agent_graph_witness import (
     SQLiteWitnessAuthority,
     TPMAnchoredSQLiteWitnessAuthority,
     WitnessBinding,
     WitnessCounterError,
 )
+
+
+SQLITE_INTEGER_MAX = (1 << 63) - 1
 
 
 class CounterDouble:
