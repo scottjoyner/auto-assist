@@ -645,6 +645,38 @@ def test_restore_backup_rejects_wrong_passphrase_before_creating_owner_file(
 
 
 
+
+def test_backup_witness_alignment_is_checked_before_removable_media_write(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    prepare_owner_auth_target(tmp_path, monkeypatch)
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "validate_removable_directory",
+        lambda *args, **kwargs: pytest.fail(
+            "witness mismatch must be rejected before touching removable media"
+        ),
+    )
+    monkeypatch.setattr(
+        backup, "_read_owner_auth",
+        lambda: pytest.fail("witness mismatch must be rejected before reading source credential"),
+    )
+
+    class StaleWitness:
+        def require_local_head(self, records):
+            assert records == []
+            raise backup.OwnerAuthBackupWitnessHold("synthetic remote head mismatch")
+
+    destination = tmp_path / "usb" / "assistx-witness-backup"
+    with pytest.raises(backup.BackupHold, match="not aligned"):
+        backup.backup_owner_auth(
+            destination, "serial", "uuid", TEST_PHRASE,
+            witness=StaleWitness(),
+        )
+    assert not destination.exists()
+
+
 def test_backup_generations_are_monotonic_and_old_media_is_rejected(
     tmp_path, monkeypatch, root_owned_file_metadata,
 ):
