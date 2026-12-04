@@ -285,8 +285,13 @@ The dedicated service template in `deploy/anchor/` keeps
 The service can serve reads only while the TPM already matches the signed
 history; it will refuse a recovery requiring TPM advancement and reject new
 CAS writes until an administrator explicitly authorizes advancement. The
-service performs a startup `read_latest()` check before opening its socket,
-using the same gate. The service account cannot modify the root-managed config.
+boolean is an ongoing policy grant, not a one-shot token: setting it true
+allows future CAS and crash-recovery paths to advance TPM NV without a separate
+prompt for each operation. It must remain false until that ongoing policy is
+explicitly approved. This slice does not implement per-operation signed
+approval receipts. The service performs a startup `read_latest()` check before
+opening its socket, using the same gate. The service account cannot modify the
+root-managed config.
 
 The service is socket-activated over a permissioned Unix-domain socket. Nginx
 terminates mTLS, overwrites the client-certificate headers, and the app verifies

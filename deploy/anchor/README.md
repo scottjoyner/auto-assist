@@ -87,8 +87,12 @@ The service account cannot edit this file.
    boundary, AppArmor profile and udev result have been independently reviewed.
    Confirm the backend socket is absent from all TCP listeners and is
    accessible only to the proxy group.
-10. Keep advancement disabled until an explicit operator approval authorizes
-    persistent TPM increments/extensions. Production retention remains HOLD.
+10. Keep advancement disabled. `tpm_advancement_authorized=true` is an ongoing
+    policy grant: it allows future CAS and crash-recovery paths to increment or
+    extend TPM NV without a separate prompt for each operation. Do not set it
+    true until the operator explicitly approves that ongoing policy. This slice
+    does not implement per-operation signed approval receipts. Production
+    retention remains HOLD.
 
 The current X1-370 device reports `/dev/tpmrm0` as `0660 nobody:nogroup`, and
 its ACL grants read/write to that group; the Fleet Commander process is already
