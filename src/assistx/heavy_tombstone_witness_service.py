@@ -3,7 +3,10 @@
 This is a service-side acceptance engine, not a claim that an independent
 administrator has been provisioned. Its roots, signing key, database, and
 authorization callbacks must be owned by a custodian outside the fleet
-operator's administrative domain before production use.
+operator's administrative domain before production use. The SQLite history
+is still rollbackable by an administrator who can restore the whole state
+directory; production anti-rollback requires a separately administered
+monotonic anchor (for example, a TPM NV counter or remote witness).
 """
 from __future__ import annotations
 
@@ -163,7 +166,7 @@ class SQLiteInboxCheckpointWitness:
         scratch_root: Path,
         max_keys: int,
         max_replica_bytes: int,
-        authorize_genesis: Callable[[], bool],
+        authorize_genesis: Callable[[Mapping[str, Any], str], bool],
     ) -> None:
         self.state_root = _private_directory(state_root, label="witness state directory")
         self.signing_key_root = _private_directory(
@@ -377,9 +380,6 @@ class SQLiteInboxCheckpointWitness:
             raise QueueUnavailable("witness restored cold audit differs from candidate")
 
     def _verify_genesis_candidate(self, payload: Mapping[str, Any], replica_id: str) -> None:
-        from .heavy_archive_custody import open_custodied_inbox_identity
-        from .heavy_cold_tombstone_replica import _load_receipt
-
         if _REPLICA_ID.fullmatch(replica_id) is None:
             raise QueueUnavailable("witness replica locator invalid")
         reader = self._open_archive_reader()
@@ -479,6 +479,16 @@ class SQLiteInboxCheckpointWitness:
                 or history_count != expected_sequence + 1
             ):
                 raise QueueUnavailable("witness durable CAS conflict")
+            else:
+                current_raw = bytes(row["receipt"])
+                current = verify_signed_receipt(
+                    current_raw, pinned_key=self.pinned_key
+                )
+                if (
+                    current.digest_sha256 != expected_receipt_sha256
+                    or current.payload["sequence"] != expected_sequence
+                ):
+                    raise QueueUnavailable("witness stored predecessor receipt invalid")
             connection.execute(
                 "INSERT INTO witness_receipt VALUES(?,?,?,?)",
                 (
@@ -532,7 +542,7 @@ class SQLiteInboxCheckpointWitness:
     ) -> bytes:
         """Enroll one verified genesis only after out-of-band custodian approval."""
         try:
-            authorized = self.authorize_genesis() is True
+            authorized = self.authorize_genesis(dict(payload), replica_id) is True
         except Exception as exc:
             raise QueueUnavailable("witness genesis authorization unavailable") from exc
         if not authorized:
