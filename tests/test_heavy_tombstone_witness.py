@@ -155,7 +155,7 @@ class FakeWitness:
     def read_latest(self):
         return self.latest
 
-    def compare_and_swap(self, *, expected_sequence, expected_receipt_sha256, payload):
+    def compare_and_swap(self, *, expected_sequence, expected_receipt_sha256, payload, replica_id=None):
         self.cas_calls += 1
         if self.race_receipt is not None:
             self.latest = self.race_receipt
