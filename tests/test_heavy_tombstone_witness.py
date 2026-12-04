@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
+from assistx.heavy_tombstone_continuity import verify_and_build_replica_successor
 from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
 from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
 from assistx.heavy_task_queue import QueueUnavailable
@@ -752,3 +753,152 @@ def test_builder_binds_actual_verified_replica_receipt_to_witness_payload(
             archive_head_sha256="34" * 32,
             replica=replica,
         )
+
+
+
+def _build_cold_generation(tmp_path, cold_root, name, keys):
+    connection, index = make_cold_source(tmp_path / f"{name}.db", keys)
+    connection.execute("BEGIN")
+    cold = compact_partitioned_index_to_cold(
+        cold_root, index, connection, key_epoch=KEY_EPOCH
+    )
+    connection.commit()
+    return connection, cold, cold.audit()
+
+
+def _build_replica_for_cold(tmp_path, cold, replica_id):
+    replica_root = tmp_path / f"nas-{replica_id}"
+    replica_root.mkdir()
+    return replicate_cold_snapshot(
+        cold.root,
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id=replica_id,
+    )
+
+
+def test_verified_replica_successor_combines_real_cold_stream_continuity(
+    tmp_path,
+):
+    old_key = b"\x12" + b"o" * 31
+    added_key = b"\x12" + b"a" * 31
+    cold_root = tmp_path / "cold"
+    first_connection, first, first_audit = _build_cold_generation(
+        tmp_path, cold_root, "first", [old_key]
+    )
+
+    _, pinned, witness, _, current = setup()
+    first_payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, first_payload, pinned_key=pinned)
+
+    second_connection, second, second_audit = _build_cold_generation(
+        tmp_path, cold_root, "second", [old_key, added_key]
+    )
+    replica = _build_replica_for_cold(
+        tmp_path, second, "a" * 32
+    )
+    proposed = build_successor_payload_from_verified_replica(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=second_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+
+    verified = verify_and_build_replica_successor(
+        witness.latest,
+        proposed,
+        pinned_key=pinned,
+        previous_partition=first.iter_partition,
+        candidate_partition=second.iter_partition,
+        index_audit=second_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+    assert verified.continuity.previous_rows == 1
+    assert verified.continuity.candidate_rows == 2
+    assert verified.continuity.added_rows == 1
+    assert verified.payload_json == _canonical(proposed)
+    assert verified.payload_sha256 == hashlib.sha256(
+        verified.payload_json
+    ).hexdigest()
+    first_connection.close()
+    second_connection.close()
+
+
+def test_verified_replica_successor_rejects_growth_that_replaces_old_key(
+    tmp_path,
+):
+    old_key = b"\x13" + b"o" * 31
+    replacement_a = b"\x13" + b"a" * 31
+    replacement_b = b"\x13" + b"b" * 31
+    cold_root = tmp_path / "cold"
+    first_connection, first, first_audit = _build_cold_generation(
+        tmp_path, cold_root, "first", [old_key]
+    )
+
+    _, pinned, witness, _, current = setup()
+    first_payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, first_payload, pinned_key=pinned)
+
+    second_connection, second, second_audit = _build_cold_generation(
+        tmp_path,
+        cold_root,
+        "replacement",
+        [replacement_a, replacement_b],
+    )
+    replica = _build_replica_for_cold(
+        tmp_path, second, "b" * 32
+    )
+    proposed = build_successor_payload_from_verified_replica(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=second_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+
+    # The ordinary monotonic builder accepts net growth; the combined handoff
+    # must reject it because the predecessor's exact key disappeared.
+    assert proposed["tombstone_count"] == 2
+    with pytest.raises(QueueUnavailable, match="removed a prior tombstone"):
+        verify_and_build_replica_successor(
+            witness.latest,
+            proposed,
+            pinned_key=pinned,
+            previous_partition=first.iter_partition,
+            candidate_partition=second.iter_partition,
+            index_audit=second_audit,
+            archive_cursor=10,
+            archive_head_sha256="34" * 32,
+            replica=replica,
+        )
+    first_connection.close()
+    second_connection.close()
