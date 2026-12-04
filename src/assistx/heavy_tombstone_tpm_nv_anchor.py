@@ -1,9 +1,9 @@
-"""TPM 2.0 NV-counter guard for the external monotonic tombstone anchor.
+"""TPM 2.0 NV counter and digest guard for the external tombstone anchor.
 
-The TPM counter is advanced only after the signed SQLite anchor receipt has
-been committed and fsynced.  A later read reconciles a database-ahead/counter-
-behind state (the only safe interrupted-commit state) and rejects a TPM-ahead
-state as rollback.  This module never defines, undefines, or clears an NV index.
+The signed SQLite anchor is committed first, then its receipt digest is
+irreversibly extended into a TPM SHA-256 NV index, then the TPM sequence counter
+is incremented. Readback reconciles interrupted operations and rejects stale or
+forked anchor histories. This module never defines, undefines, or clears NV.
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ class TPM2ToolsCommandRunner:
         return completed.stdout
 
 
-def _read_nv_public_entry(runner: TPMCommandRunner, nv_index: int) -> tuple[set[str], int, str]:
+def _read_nv_public_entry(runner: TPMCommandRunner, nv_index: int) -> tuple[set[str], int, str, int]:
     raw = runner.run("tpm2_nvreadpublic", [])
     try:
         text = raw.decode("utf-8", errors="strict")
@@ -124,10 +124,19 @@ def _read_nv_public_entry(runner: TPMCommandRunner, nv_index: int) -> tuple[set[
     hash_friendly = (
         re.search(r"(?m)^\s*friendly:\s*([^\n]+)\s*$", hash_section.group("section")) if hash_section else None
     )
-    if size_match is None or attributes_friendly is None or hash_friendly is None:
+    hash_value = (
+        re.search(r"(?m)^\s*value:\s*(0x[0-9a-fA-F]+|[0-9]+)\s*$", hash_section.group("section"))
+        if hash_section
+        else None
+    )
+    if size_match is None or attributes_friendly is None or hash_friendly is None or hash_value is None:
         raise QueueUnavailable("TPM NV index public definition invalid")
     attributes = {part.strip().lower() for part in attributes_friendly.group(1).split("|")}
-    return attributes, int(size_match.group(1)), hash_friendly.group(1).strip().lower()
+    try:
+        hash_algorithm_id = int(hash_value.group(1), 0)
+    except ValueError:
+        raise QueueUnavailable("TPM NV index hash algorithm identifier invalid") from None
+    return attributes, int(size_match.group(1)), hash_friendly.group(1).strip().lower(), hash_algorithm_id
 
 
 def _require_nv_public(
@@ -138,19 +147,22 @@ def _require_nv_public(
     type_aliases: set[str],
     require_sha256: bool = False,
 ) -> None:
-    attributes, actual_size, hash_algorithm = _read_nv_public_entry(runner, nv_index)
+    attributes, actual_size, hash_algorithm, hash_algorithm_id = _read_nv_public_entry(runner, nv_index)
     nv_types = {item for item in attributes if item.startswith("nt=")}
+    alternate_authorizers = {"authread", "authwrite", "policyread", "policywrite", "ppread", "ppwrite"}
     if (
         actual_size != size
         or not {"ownerread", "ownerwrite"}.issubset(attributes)
+        or bool(alternate_authorizers.intersection(attributes))
         or len(nv_types) != 1
         or not nv_types.issubset(type_aliases)
-        or (require_sha256 and hash_algorithm not in {"sha256", "0xb"})
+        or (require_sha256 and (hash_algorithm not in {"sha256", "0xb"} or hash_algorithm_id != 0xB))
     ):
         raise QueueUnavailable("TPM NV index public definition does not match pinned type/size/authority")
 
 
-def _validate_private_auth_file(path: str | Path) -> Path:
+def validate_owner_auth_file(path: str | Path) -> Path:
+    """Validate owner-only authorization-file custody without reading its secret."""
     value = Path(path)
     if not value.is_absolute():
         raise ValueError("absolute TPM owner-auth file path required")
@@ -194,14 +206,10 @@ class TPMNVMonotonicCounter:
         self.nv_index = nv_index
         self.owner_auth_file = Path(owner_auth_file)
         self.runner = runner or TPM2ToolsCommandRunner()
-        self._validate_auth_file()
-
-    def _validate_auth_file(self) -> Path:
-        return _validate_private_auth_file(self.owner_auth_file)
+        validate_owner_auth_file(self.owner_auth_file)
 
     def _auth_argument(self) -> str:
-        path = self._validate_auth_file()
-        return f"file:{path}"
+        return f"file:{validate_owner_auth_file(self.owner_auth_file)}"
 
     def _verify_public_index(self) -> None:
         _require_nv_public(
@@ -209,6 +217,7 @@ class TPMNVMonotonicCounter:
             self.nv_index,
             size=_COUNTER_SIZE,
             type_aliases={"nt=counter", "nt=1", "nt=0x1"},
+            require_sha256=True,
         )
 
     def read(self) -> int:
@@ -266,10 +275,10 @@ class TPMNVExtendAccumulator:
         self.nv_index = nv_index
         self.owner_auth_file = Path(owner_auth_file)
         self.runner = runner or TPM2ToolsCommandRunner()
-        TPMNVMonotonicCounter._validate_auth_file(self)
+        validate_owner_auth_file(self.owner_auth_file)
 
     def _auth_argument(self) -> str:
-        return f"file:{_validate_private_auth_file(self.owner_auth_file)}"
+        return f"file:{validate_owner_auth_file(self.owner_auth_file)}"
 
     def _verify_public_index(self) -> None:
         _require_nv_public(
@@ -331,11 +340,11 @@ class TPMNVExtendAccumulator:
 class TPMGuardedMonotonicAnchor:
     """Wrap a durable signed anchor and bind its head to a TPM NV high-water.
 
-    A successful CAS is acknowledged only after the TPM counter has caught up
-    with the durable signed anchor sequence. If a crash occurs after the SQLite
-    commit but before the TPM increment, a later read safely advances the TPM
-    to the already verified signed head. If the TPM is ahead of the database,
-    the database has been rolled back and the wrapper fails closed.
+    A successful CAS is acknowledged only after both TPM indices match the
+    durable signed anchor history. The extend index binds the exact receipt
+    digest sequence; the numeric counter binds its length. A later read safely
+    completes interrupted extend/increment operations and fails closed on a
+    stale or forked database.
     """
 
     def __init__(
