@@ -13,9 +13,18 @@ The TPM stores two complementary values:
    receipt digests in order.
 
 For every signed anchor receipt after genesis, the extend accumulator evolves as
-`SHA256(previous_accumulator || anchor_receipt_digest_bytes)`. The initial NV
-extend value is the all-zero SHA-256 digest. The TPM counter and extend index
-must be on the same TPM and use the same owner authorization domain.
+`SHA256(previous_accumulator || anchor_receipt_digest_bytes)`. Before anchor
+genesis, the NV extend index is seeded exactly once with a fresh 32-byte random
+enrollment nonce. The TPM computes `SHA256(32_zero_bytes || nonce)`; that
+nonzero result is pinned in protected service configuration outside the
+rollbackable SQLite database. The nonce is discarded and must not enter ordinary
+backups. The TPM counter remains zero at anchor genesis. Both indices must be on
+the same TPM and use the same owner authorization domain.
+
+This nonzero genesis pin is essential: a replacement TPM with newly defined,
+empty NV indices starts with a zero extend value and cannot silently replay the
+local signed history. It will fail closed until an operator performs an
+explicit, independently authorized trust re-enrollment.
 
 The numeric counter alone is not enough: two different signed histories can
 have the same sequence. The extend accumulator closes that same-sequence fork
@@ -23,8 +32,8 @@ and digest-substitution gap.
 
 ## State interpretation
 
-- Counter `n` and extend state equal to the recomputed signed-history prefix `n`:
-  normal.
+- Counter `n` and extend state equal to the recomputed signed-history prefix
+  `n`, starting from the separately pinned nonzero genesis digest: normal.
 - Extend state is at prefix `n`, counter is `n-1`: recover the counter. This is
   the crash window after TPM extend but before TPM increment.
 - Both TPM values are behind the verified signed database head: replay the
@@ -85,7 +94,8 @@ UID that will execute the service. The command runner has an explicit
 allowlist, never invokes a shell, and pins both adapters to the same device TCTI.
 The code never defines, undefines, writes, or clears an NV index.
 
-The service wiring is:
+The service wiring is (the genesis digest is loaded from root-managed service
+configuration, not from the SQLite database):
 
 ```python
 runner = TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0")
@@ -103,6 +113,7 @@ guarded_store = TPMGuardedMonotonicAnchor(
     anchor_store,
     counter=counter,
     digest_accumulator=accumulator,
+    genesis_extend_value=bytes.fromhex(ANCHOR_TPM_GENESIS_EXTEND_SHA256),
 )
 app = create_anchor_app(guarded_store, authorize_request=authorize_mtls_client)
 ```
@@ -115,14 +126,28 @@ TPM's complete NV inventory and reserving two collision-free handles.
 The adapter intentionally does not provision the TPM. Run the read-only
 `scripts/heavy-tombstone-tpm-enrollment-preflight.py` first, supplying both
 candidate handles and the private owner-authorization file. `--mode reserve`
-requires both handles to be absent; `--mode verify` checks public metadata but
-still requires authenticated NV value readback. The preflight never writes to
-the TPM and never grants production authorization. After an administrator has
+requires both handles to be absent; `--mode verify` checks public metadata,
+owner-auth custody, authenticated counter/extend reads, a zero counter, and an
+extend value matching `--expected-extend-genesis-sha256`. Example verification:
+
+```sh
+python3 scripts/heavy-tombstone-tpm-enrollment-preflight.py \
+  --counter-index 0x01500042 \
+  --extend-index 0x01500043 \
+  --owner-auth-file /var/lib/assistx-anchor/private/tpm-owner.auth \
+  --mode verify \
+  --expected-extend-genesis-sha256 "$GENESIS_SHA256"
+```
+
+The preflight never writes to the TPM and never grants production authorization. After an administrator has
 approved two free owner NV handles and established the private owner auth file
 under `/var/lib/assistx-anchor/private` (owned by the dedicated anchor service
 identity, directory mode `0700`, file mode `0600`), the operator procedure is:
 
-1. Verify the TPM identity and the complete `tpm2_nvreadpublic` inventory.
+1. Verify the intended host and TPM device against independent hardware
+   inventory, then inspect the complete `tpm2_nvreadpublic` inventory. This
+   software pins the one-time NV genesis state; it does not derive a unique EK
+   public-key fingerprint.
 2. Confirm both handles are absent and not reserved by firmware, the OS,
    another service, or a previous enrollment.
 3. Define one 8-byte owner-readable/owner-writable counter:
@@ -145,15 +170,32 @@ identity, directory mode `0700`, file mode `0600`), the operator procedure is:
      0x01YYYYYY
    ```
 
-5. Read both public definitions and values back. The counter must be zero and
-   the extend value must be 32 zero bytes.
-6. Pin both handles in service configuration and restrict device access to the
+5. Create a one-time nonce on volatile storage and extend the NV extend index
+   exactly once. The nonce must be 32 cryptographically random bytes and must
+   not be copied into ordinary backups:
+
+   ```sh
+   set -euo pipefail
+   umask 077
+   dd if=/dev/urandom of=/run/assistx-tpm-genesis.nonce bs=32 count=1 status=none
+   tpm2_nvextend --hierarchy o \
+     --auth file:/var/lib/assistx-anchor/private/tpm-owner.auth \
+     --input /run/assistx-tpm-genesis.nonce 0x01YYYYYY
+   GENESIS_SHA256=$(python3 -c 'import hashlib,pathlib; n=pathlib.Path("/run/assistx-tpm-genesis.nonce").read_bytes(); print(hashlib.sha256(bytes(32)+n).hexdigest())')
+   rm -f /run/assistx-tpm-genesis.nonce
+   ```
+
+6. Pin `GENESIS_SHA256` in protected, root-managed service configuration
+   outside the SQLite anchor database. The service may read the digest but must
+   not be able to rewrite its trust pin. Keep the digest; do not retain or back
+   up the nonce.
+7. Pin both handles in service configuration and restrict device access to the
    dedicated anchor service identity.
-7. Re-run preflight with `--mode verify` and confirm both public definitions.
-8. Separately perform authenticated reads to prove the counter is zero and the
-   extend value is 32 zero bytes. Public metadata alone is not enough.
-9. Enroll the anchor at witness/anchor genesis sequence zero. Do not attach new
-   zero-valued TPM indices to an already advanced anchor history.
+8. Run preflight with `--mode verify` and
+   `--expected-extend-genesis-sha256 "$GENESIS_SHA256"`. It must authenticate
+   both NV reads, observe counter zero, and match the seeded extend digest.
+9. Enroll the anchor at witness/anchor genesis sequence zero. Never attach an
+   empty or newly defined TPM to an already advanced anchor history.
 
 Do not use `tpm2_clear`, `tpm2_nvundefine`, or an NV redefine as a recovery
 mechanism. Replacing the TPM or either NV index is a new trust enrollment and
@@ -173,7 +215,8 @@ selected, and no NV index was defined or modified.
 
 The focused tests use deterministic fake TPM command runners. They qualify
 public-index validation, read-only inventory parsing, handle collision checks,
-auth-file custody, exact widths and algorithms, increment/extend ordering,
+auth-file custody, nonzero genesis pin enforcement, authenticated initial-value
+readback, replacement-TPM refusal, exact widths and algorithms, increment/extend ordering,
 ambiguous command-response recovery, interrupted anchor/TPM commit, stale
 backup detection, and same-sequence fork detection. They do not constitute live
 TPM qualification.
@@ -186,9 +229,15 @@ before enabling the guard. Do not use world-writable device permissions.
 ## Security boundary
 
 The TPM indices protect against rollback of the anchor database after an
-acknowledged commit and bind the exact signed history. They do not by themselves
-protect against a compromised service that can both authorize arbitrary new
-anchor signatures and advance both TPM indices. Keep the anchor signing key,
+acknowledged commit and bind the exact signed history. The one-time nonzero
+extend genesis prevents an empty replacement TPM from silently replaying the
+local database. It is an enrollment-state pin, not a unique EK public-key
+fingerprint. It depends on destroying the one-time nonce and protecting the
+root-managed genesis digest; a privileged attacker who can replace that pin,
+access the owner authorization and obtain the discarded nonce can still
+re-enroll hardware. The TPM indices do not by themselves protect against a
+compromised service that can authorize arbitrary new anchor signatures and
+advance both TPM indices. Keep the anchor signing key,
 service authorization, TPM owner authorization, and database backup custody in
 separate controls. A coordinated replacement of the physical TPM and all
 external anchor backups still requires independent recovery evidence and
@@ -201,7 +250,7 @@ NAS data, retention setting, or garbage-collection path.
 ## Enrollment preflight execution — 2026-12-04
 
 The new CLI was executed against the actual X1-370 `/dev/tpmrm0` device using
-the user-extracted tpm2-tools 5.7 binary. It returned a machine-readable HOLD
+the user-extracted tpm2-tools 5.7 binary in `reserve` mode. It returned a machine-readable HOLD
 with `tpm_inventory_or_configuration_unavailable`, exit code 2,
 `nv_indices_modified=false`, and `production_enablement_authorized=false`. The
 underlying device remains inaccessible to the current Fleet Commander identity.
