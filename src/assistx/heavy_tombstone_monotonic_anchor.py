@@ -595,6 +595,25 @@ class SQLiteMonotonicAnchorStore:
         finally:
             connection.close()
 
+    def read_all_history(self) -> tuple[bytes, ...]:
+        """Return the bounded, fully verified local anchor chain for TPM reconciliation."""
+        self._check_authority()
+        connection = self._connect_readonly()
+        try:
+            connection.execute("BEGIN")
+            records, _ = self._verify_chain(connection)
+            if len(records) - 1 > _MAX_HISTORY:
+                raise QueueUnavailable("monotonic-anchor history exceeds configured bound")
+            result = tuple(record.raw for record in records)
+            self._check_authority()
+            connection.commit()
+            return result
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def compare_and_swap(self, *, expected_sequence: int, expected_anchor_sha256: str, witness_receipt: bytes) -> bytes:
         if type(expected_sequence) is not int or expected_sequence < 0 or not isinstance(expected_anchor_sha256, str) or _HEX.fullmatch(expected_anchor_sha256) is None or type(witness_receipt) is not bytes:
             raise ValueError("invalid monotonic-anchor CAS request")
@@ -979,46 +998,3 @@ class ExternallyAnchoredMonotonicWitness:
                 previous = record.witness
             fresh_raw = self._anchor.read_latest()
             if fresh_raw is None:
-                raise QueueUnavailable("external monotonic anchor disappeared during recovery")
-            fresh = self._verify_anchor(fresh_raw)
-            if fresh.witness.digest_sha256 == previous.digest_sha256:
-                return previous.raw
-            # The anchor advanced while history was being replayed; loop from the
-            # now-recovered local head and fetch the next bounded history segment.
-        raise QueueUnavailable("external monotonic anchor kept advancing during recovery")
-
-    def compare_and_swap(self, *, expected_sequence: int, expected_receipt_sha256: str, payload: Mapping[str, Any]) -> bytes:
-        current_raw = self.read_latest()
-        current = verify_signed_receipt(current_raw, pinned_key=self._witness_key)
-        if current.payload["sequence"] != expected_sequence or not hmac.compare_digest(current.digest_sha256, expected_receipt_sha256):
-            raise QueueUnavailable("externally anchored witness predecessor changed")
-        anchor_raw = self._anchor.read_latest()
-        if anchor_raw is None:
-            raise QueueUnavailable("external monotonic anchor unavailable")
-        anchor_current = self._verify_anchor(anchor_raw)
-        if anchor_current.witness.digest_sha256 != current.digest_sha256:
-            raise QueueUnavailable("external monotonic anchor head changed before CAS")
-        candidate = _validate_successor(current, dict(payload))
-        witness_raw = self._backend._prepare_successor_receipt(
-            expected_sequence=expected_sequence,
-            expected_receipt_sha256=expected_receipt_sha256,
-            payload=candidate,
-        )
-        anchor_next_raw = self._anchor.compare_and_swap(
-            expected_sequence=anchor_current.sequence,
-            expected_anchor_sha256=anchor_current.digest_sha256,
-            witness_receipt=witness_raw,
-        )
-        anchor_next = self._verify_anchor(anchor_next_raw)
-        if (
-            anchor_next.sequence != expected_sequence + 1
-            or anchor_next.previous_anchor_sha256 != anchor_current.digest_sha256
-            or anchor_next.witness.digest_sha256 != _sha(witness_raw)
-        ):
-            raise QueueUnavailable("external monotonic anchor returned a mismatched successor")
-        self._backend._append_anchored_receipt(
-            expected_sequence=expected_sequence,
-            expected_receipt_sha256=expected_receipt_sha256,
-            receipt_raw=witness_raw,
-        )
-        return witness_raw
