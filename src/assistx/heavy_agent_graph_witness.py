@@ -118,6 +118,30 @@ class TPM2ToolsNvCounter:
     undefines, or resets an NV index. TPM errors after increment are ambiguous;
     callers must reread the counter and reconcile a durable pending intent.
     """
+    @staticmethod
+    def _trusted_directory(path, *, label):
+        """Require every path component to be trusted against replacement."""
+        path = Path(path)
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError(f"{label} must be absolute and canonical")
+        current = Path("/")
+        trusted_owners = {0, os.geteuid()}
+        for component in path.parts[1:]:
+            current = current / component
+            try:
+                info = current.lstat()
+            except OSError as exc:
+                raise ValueError(f"{label} custody is unavailable") from exc
+            writable = bool(info.st_mode & 0o022)
+            sticky = bool(info.st_mode & stat.S_ISVTX)
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid not in trusted_owners
+                or (writable and not sticky)
+            ):
+                raise ValueError(f"{label} custody is unsafe")
+        return path.lstat()
+
     def __init__(self, index, *, lock_path, tcti="device:/dev/tpmrm0",
                  tpm2_nvread="tpm2_nvread", tpm2_nvincrement="tpm2_nvincrement",
                  owner_auth_file=None, index_auth_file=None, timeout=5, temp_dir=None):
@@ -135,9 +159,10 @@ class TPM2ToolsNvCounter:
             raise ValueError("TPM counter lock path must be absolute and not a symlink")
         if self.lock_path.parent.resolve(strict=True) != self.lock_path.parent:
             raise ValueError("TPM counter lock parent must not contain symlinks")
-        parent=self.lock_path.parent.lstat()
-        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=os.geteuid()
-                or parent.st_mode & 0o077):
+        parent = self._trusted_directory(
+            self.lock_path.parent, label="TPM counter lock parent"
+        )
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
             raise ValueError("TPM counter lock parent must be private and owner-controlled")
         if owner_auth_file is not None and index_auth_file is not None:
             raise ValueError("choose owner or index authorization, not both")
@@ -147,9 +172,10 @@ class TPM2ToolsNvCounter:
         if self.temp_dir is not None:
             if not self.temp_dir.is_absolute() or self.temp_dir.is_symlink():
                 raise ValueError("TPM counter temporary directory must be absolute and not a symlink")
-            temp_st=self.temp_dir.lstat()
-            if (not stat.S_ISDIR(temp_st.st_mode) or temp_st.st_uid!=os.geteuid()
-                    or temp_st.st_mode & 0o077):
+            temp_st = self._trusted_directory(
+                self.temp_dir, label="TPM counter temporary directory"
+            )
+            if temp_st.st_uid != os.geteuid() or temp_st.st_mode & 0o077:
                 raise ValueError("TPM counter temporary directory must be private")
         self.nvread=self._executable(tpm2_nvread)
         self.nvincrement=self._executable(tpm2_nvincrement)
@@ -178,22 +204,9 @@ class TPM2ToolsNvCounter:
 
         # The file can be mode 0600 and still be replaceable if a parent is
         # controlled by another account or is writable without the sticky bit.
-        current = Path("/")
-        trusted_owners = {0, os.geteuid()}
-        for component in path.parent.parts[1:]:
-            current = current / component
-            try:
-                parent = current.lstat()
-            except OSError as exc:
-                raise ValueError("TPM owner authorization parent custody is unsafe") from exc
-            writable = bool(parent.st_mode & 0o022)
-            sticky = bool(parent.st_mode & stat.S_ISVTX)
-            if (
-                not stat.S_ISDIR(parent.st_mode)
-                or parent.st_uid not in trusted_owners
-                or (writable and not sticky)
-            ):
-                raise ValueError("TPM owner authorization parent custody is unsafe")
+        TPM2ToolsNvCounter._trusted_directory(
+            path.parent, label="TPM owner authorization parent"
+        )
 
         try:
             st = path.lstat()

@@ -99,6 +99,35 @@ def test_counter_auth_file_accepts_root_sticky_tmp_ancestor(tmp_path):
     assert TPM2ToolsNvCounter._private_auth_file(auth) == auth
 
 
+
+def test_counter_lock_rejects_group_writable_ancestor(tmp_path):
+    untrusted = tmp_path / "untrusted"
+    private = untrusted / "private"
+    private.mkdir(parents=True, mode=0o700)
+    untrusted.chmod(0o770)
+    with pytest.raises(ValueError, match="custody is unsafe"):
+        TPM2ToolsNvCounter(
+            0x01500025,
+            lock_path=private / "counter.lock",
+        )
+
+
+def test_counter_temp_directory_rejects_untrusted_ancestor(tmp_path):
+    untrusted = tmp_path / "untrusted"
+    private = untrusted / "private"
+    private.mkdir(parents=True, mode=0o700)
+    untrusted.chmod(0o770)
+    lock_dir = tmp_path / "lock"
+    lock_dir.mkdir(mode=0o700)
+
+    with pytest.raises(ValueError, match="custody is unsafe"):
+        TPM2ToolsNvCounter(
+            0x01500026,
+            lock_path=lock_dir / "counter.lock",
+            temp_dir=private,
+        )
+
+
 def test_counter_lock_rejects_symlink(tmp_path):
     target = tmp_path / "target"
     target.write_text("do not open")
