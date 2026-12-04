@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+
+SQLITE_INTEGER_MAX = (1 << 63) - 1
+
 from assistx.heavy_agent_graph_witness import (
     SQLiteWitnessAuthority,
     TPMAnchoredSQLiteWitnessAuthority,
@@ -304,6 +307,174 @@ def test_tpm_pending_intent_holds_on_counter_rollback_or_multi_step_advance(
     assert pending == 1
     assert state == 1
     assert heads == 0
+
+
+
+def test_tpm_counter_uses_last_sqlite_integer_value_once_then_holds(tmp_path):
+    _, base, counter, _, binding, identity = make(
+        tmp_path, value=SQLITE_INTEGER_MAX - 1
+    )
+    first = {"sequence": 1, "checksum": "1" * 64}
+    binding.advance(identity, None, first)
+    assert counter.value == SQLITE_INTEGER_MAX
+    assert binding.read(identity) == first
+
+    second = {"sequence": 2, "checksum": "2" * 64}
+    with pytest.raises(ValueError, match="exhausted SQLite INTEGER range"):
+        binding.advance(identity, first, second)
+    assert counter.value == SQLITE_INTEGER_MAX
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        state = db.execute(
+            "SELECT counter_value FROM witness_tpm_counter_state WHERE singleton=1"
+        ).fetchone()[0]
+        pending = db.execute(
+            "SELECT COUNT(*) FROM witness_tpm_counter_pending"
+        ).fetchone()[0]
+        head = db.execute(
+            "SELECT sequence,checksum FROM witness_heads WHERE checkpoint_id=?",
+            ("tpm-anchored-test",),
+        ).fetchone()
+    finally:
+        db.close()
+    assert state == SQLITE_INTEGER_MAX
+    assert pending == 0
+    assert head == (1, "1" * 64)
+
+
+@pytest.mark.parametrize(
+    "baseline",
+    [SQLITE_INTEGER_MAX + 1, (1 << 64) - 1],
+)
+def test_tpm_guard_rejects_baseline_outside_sqlite_integer_range(
+    tmp_path, baseline,
+):
+    root = tmp_path / "authority"
+    base = SQLiteWitnessAuthority.provision(root)
+    counter = CounterDouble(baseline)
+    with pytest.raises(ValueError, match="counter baseline outside SQLite INTEGER range"):
+        TPMAnchoredSQLiteWitnessAuthority(
+            base, counter, counter_baseline=baseline
+        )
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        tables = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+    finally:
+        db.close()
+    assert "witness_tpm_counter_state" not in tables
+    assert "witness_tpm_counter_pending" not in tables
+
+
+def test_tpm_guard_rejects_hardware_counter_outside_sqlite_integer_range(tmp_path):
+    root = tmp_path / "authority"
+    base = SQLiteWitnessAuthority.provision(root)
+    counter = CounterDouble(SQLITE_INTEGER_MAX + 1)
+    with pytest.raises(ValueError, match="outside SQLite INTEGER range"):
+        TPMAnchoredSQLiteWitnessAuthority(
+            base, counter, counter_baseline=SQLITE_INTEGER_MAX
+        )
+
+
+def test_tpm_guard_holds_on_non_integer_sqlite_counter_state(tmp_path):
+    _, base, counter, _, binding, identity = make(tmp_path)
+    db = sqlite3.connect(base.db_path)
+    try:
+        db.execute(
+            "UPDATE witness_tpm_counter_state SET counter_value=1.5 WHERE singleton=1"
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    with pytest.raises(
+        ValueError, match="counter state outside SQLite INTEGER range"
+    ):
+        binding.read(identity)
+    assert counter.value == 1
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        state = db.execute(
+            "SELECT counter_value FROM witness_tpm_counter_state WHERE singleton=1"
+        ).fetchone()[0]
+        pending = db.execute(
+            "SELECT COUNT(*) FROM witness_tpm_counter_pending"
+        ).fetchone()[0]
+        heads = db.execute("SELECT COUNT(*) FROM witness_heads").fetchone()[0]
+    finally:
+        db.close()
+    assert state == 1.5
+    assert pending == 0
+    assert heads == 0
+
+
+def test_tpm_pending_intent_rejects_sqlite_head_sequence_overflow(tmp_path):
+    _, base, counter, authority, binding, identity = make(tmp_path)
+    expected = {"sequence": SQLITE_INTEGER_MAX, "checksum": "a" * 64}
+    proposed = {"sequence": SQLITE_INTEGER_MAX + 1, "checksum": "b" * 64}
+    payload = {
+        "schema": "graph-checkpoint-tpm-pending.v1",
+        "old_counter": 1,
+        "new_counter": 2,
+        "checkpoint_id": "tpm-anchored-test",
+        "epoch": 1,
+        "identity_sha256": identity,
+        "expected": expected,
+        "proposed": proposed,
+    }
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    signature = authority._private_key.sign(raw)
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        db.execute(
+            "INSERT INTO witness_heads VALUES(?,?,?,?,?)",
+            (
+                "tpm-anchored-test",
+                1,
+                identity,
+                SQLITE_INTEGER_MAX,
+                "a" * 64,
+            ),
+        )
+        db.execute(
+            "INSERT INTO witness_tpm_counter_pending VALUES(1,?,?)",
+            (raw, signature),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    with pytest.raises(ValueError, match="TPM pending proposed head invalid"):
+        binding.read(identity)
+    assert counter.value == 1
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        pending = db.execute(
+            "SELECT COUNT(*) FROM witness_tpm_counter_pending"
+        ).fetchone()[0]
+        state = db.execute(
+            "SELECT counter_value FROM witness_tpm_counter_state WHERE singleton=1"
+        ).fetchone()[0]
+        head = db.execute(
+            "SELECT sequence,checksum FROM witness_heads WHERE checkpoint_id=?",
+            ("tpm-anchored-test",),
+        ).fetchone()
+    finally:
+        db.close()
+    assert pending == 1
+    assert state == 1
+    assert head == (SQLITE_INTEGER_MAX, "a" * 64)
 
 def test_tpm_counter_ahead_without_pending_intent_is_rollback_hold(tmp_path):
     _,_,counter,authority,binding,identity=make(tmp_path)

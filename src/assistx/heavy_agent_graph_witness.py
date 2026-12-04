@@ -104,6 +104,7 @@ class WitnessBinding:
 
 
 _SHA = re.compile(r"[0-9a-f]{64}")
+_SQLITE_INTEGER_MAX = (1 << 63) - 1
 
 
 class WitnessCounterError(RuntimeError):
@@ -744,8 +745,11 @@ class TPMAnchoredSQLiteWitnessAuthority:
                     heads=db.execute("SELECT COUNT(*) FROM witness_heads").fetchone()[0]
                     if scopes or heads:
                         raise ValueError("cannot attach TPM rollback guard to an existing witness history")
-                    if type(counter_baseline) is not int or not 0<=counter_baseline<2**64:
-                        raise ValueError("fresh TPM witness requires an explicit counter baseline")
+                    if (type(counter_baseline) is not int
+                            or not 0 <= counter_baseline <= _SQLITE_INTEGER_MAX):
+                        raise ValueError(
+                            "fresh TPM witness counter baseline outside SQLite INTEGER range"
+                        )
                     observed=self._counter_read()
                     if observed!=counter_baseline:
                         raise ValueError("TPM counter baseline does not match hardware")
@@ -790,8 +794,10 @@ class TPMAnchoredSQLiteWitnessAuthority:
             value=self.counter.read()
         except Exception as exc:
             raise ValueError("TPM monotonic counter unavailable") from exc
-        if type(value) is not int or not 0<=value<2**64:
-            raise ValueError("TPM monotonic counter returned invalid value")
+        if type(value) is not int or not 0 <= value <= _SQLITE_INTEGER_MAX:
+            raise ValueError(
+                "TPM monotonic counter returned value outside SQLite INTEGER range"
+            )
         return value
 
     @staticmethod
@@ -803,6 +809,9 @@ class TPMAnchoredSQLiteWitnessAuthority:
         if state_row is None:
             raise ValueError("TPM witness counter state missing")
         old_counter=state_row[0]
+        if (type(old_counter) is not int
+                or not 0 <= old_counter <= _SQLITE_INTEGER_MAX):
+            raise ValueError("TPM witness counter state outside SQLite INTEGER range")
         pending=db.execute(f"SELECT payload,signature FROM {self.PENDING_TABLE} WHERE singleton=1").fetchone()
         actual=self._counter_read()
         if pending is None:
@@ -822,6 +831,7 @@ class TPMAnchoredSQLiteWitnessAuthority:
         if (not isinstance(payload,dict) or set(payload)!=fields
                 or payload["schema"]!="graph-checkpoint-tpm-pending.v1"
                 or type(payload["old_counter"]) is not int or payload["old_counter"]!=old_counter
+                or old_counter >= _SQLITE_INTEGER_MAX
                 or type(payload["new_counter"]) is not int or payload["new_counter"]!=old_counter+1
                 or not isinstance(payload["checkpoint_id"],str)
                 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}",payload["checkpoint_id"])
@@ -832,11 +842,13 @@ class TPMAnchoredSQLiteWitnessAuthority:
         proposed=payload["proposed"]
         if expected is not None and (not isinstance(expected,dict)
                 or set(expected)!={"sequence","checksum"}
-                or type(expected["sequence"]) is not int or expected["sequence"]<=0
+                or type(expected["sequence"]) is not int
+                or not 0 < expected["sequence"] < 2**63
                 or not isinstance(expected["checksum"],str) or not _SHA.fullmatch(expected["checksum"])):
             raise ValueError("TPM pending expected head invalid")
         if (not isinstance(proposed,dict) or set(proposed)!={"sequence","checksum"}
-                or type(proposed["sequence"]) is not int or proposed["sequence"]<=0
+                or type(proposed["sequence"]) is not int
+                or not 0 < proposed["sequence"] < 2**63
                 or not isinstance(proposed["checksum"],str) or not _SHA.fullmatch(proposed["checksum"])
                 or proposed["sequence"]!=(1 if expected is None else expected["sequence"]+1)):
             raise ValueError("TPM pending proposed head invalid")
@@ -943,6 +955,8 @@ class TPMAnchoredSQLiteWitnessAuthority:
                 if proposed["sequence"]!=(1 if current is None else current["sequence"]+1):
                     raise ValueError("witness CAS sequence is not contiguous")
                 old_counter=db.execute(f"SELECT counter_value FROM {self.STATE_TABLE} WHERE singleton=1").fetchone()[0]
+                if old_counter >= _SQLITE_INTEGER_MAX:
+                    raise ValueError("TPM monotonic counter exhausted SQLite INTEGER range")
                 payload={"schema":"graph-checkpoint-tpm-pending.v1","old_counter":old_counter,
                     "new_counter":old_counter+1,"checkpoint_id":key[0],"epoch":key[1],
                     "identity_sha256":key[2],"expected":expected,"proposed":proposed}
