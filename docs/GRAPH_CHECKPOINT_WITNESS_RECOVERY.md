@@ -502,10 +502,12 @@ Outstanding gates:
    execution context is constrained (`NoNewPrivs=1`, `CapEff=0`, LSM
    `unprivileged_userns`). The read-only preflight returned
    `TPM device open denied: Permission denied`; `sudo -n` cannot elevate in
-   this context, and `tpm2-tools` is not installed. No GetCapability command
-   was issued. Do not weaken the no-new-privileges boundary to bypass this
-   result. Run the preflight from an approved host/root context after tooling
-   installation and explicit device-access qualification. Deathstar has
+   this context. `tpm2_getcap`/`tpm2-tools` are unavailable in the Fleet
+   Commander execution context; this does not establish the host's package
+   state. No GetCapability command was issued. Do not weaken the no-new-
+   privileges boundary to bypass this result. Run the preflight from an
+   approved host/root context after checking tooling there and qualifying
+   device access. Deathstar has
    passed, with its full report preserved in the repository.
 2. Review and explicitly execute the two-stage Deathstar owner-auth ceremony
    only after the 32-byte credential has an independently restore-tested
