@@ -212,8 +212,13 @@ authorization.
 
 Read-only host inspection found a TPM 2.0 device (`/dev/tpm0`, `/dev/tpmrm0`,
 `tpm_crb`) and SHA-256 PCR sysfs entries. Sysfs reports ACPI `MSFT0101`, which
-is not a unique physical TPM identity. An `O_RDWR` open of both device nodes
-still fails with `EACCES` under the Fleet Commander process. The system package is not installed. I downloaded the Ubuntu `tpm2-tools`
+is not a unique physical TPM identity. The device nodes are `0660
+nobody:nogroup` with group read/write ACL, and the Fleet Commander process is
+already in `nogroup`, but `O_RDWR` open still fails with `EACCES`. The process
+runs under AppArmor `unprivileged_userns (enforce)` and the
+`openai-mcp-desktop-commander.service` user cgroup; kernel audit showed AppArmor
+capability denials but no TPM-node-specific denial, so the exact cause remains
+unresolved. A udev group change alone is not yet proven sufficient. The system package is not installed. I downloaded the Ubuntu `tpm2-tools`
 5.7 package into a temporary user-owned directory, extracted it without system
 installation, and verified its dynamic dependencies. A real read-only
 `tpm2_nvreadpublic` attempt using `TPM2TOOLS_TCTI=device:/dev/tpmrm0` reached

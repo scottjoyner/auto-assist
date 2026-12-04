@@ -81,9 +81,16 @@ The service account cannot edit this file.
 9. Keep advancement disabled until an explicit operator approval authorizes
    persistent TPM increments/extensions. Production retention remains HOLD.
 
-The current X1-370 device reports `/dev/tpmrm0` as `0660 nobody:nogroup`, but
-an actual `O_RDWR` open of both `/dev/tpm0` and `/dev/tpmrm0` still fails with
-`EACCES` under the Fleet Commander process. Sysfs reports TPM 2.0, `tpm_crb`,
-and ACPI `MSFT0101`; this is not a unique EK identity. No host group membership,
-udev rule, device permission, systemd unit, proxy config, file ownership, TPM
-NV state, or production retention setting was changed by this slice.
+The current X1-370 device reports `/dev/tpmrm0` as `0660 nobody:nogroup`, and
+its ACL grants read/write to that group; the Fleet Commander process is already
+a member of `nogroup`, yet an actual `O_RDWR` open of both `/dev/tpm0` and
+`/dev/tpmrm0` still fails with `EACCES`. The process runs under AppArmor
+`unprivileged_userns (enforce)` and the `openai-mcp-desktop-commander.service`
+user cgroup. Kernel audit output showed AppArmor capability denials but no
+TPM-device-specific denial, so the exact cause is not yet isolated. A udev
+ownership change alone must not be assumed to fix this; the eventual host
+service must pass its own device-open and TPM identity checks. Sysfs reports
+TPM 2.0, `tpm_crb`, and ACPI `MSFT0101`; this is not a unique EK identity. No
+host group membership, udev rule, device permission, systemd unit, proxy
+config, file ownership, TPM NV state, or production retention setting was
+changed by this slice.
