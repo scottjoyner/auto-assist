@@ -99,7 +99,13 @@ def _kill_replication_before_receipt(source_root, replica_root, replica_id):
     )
 
 
-def _kill_restore_after_first_object(replica_root, replica_id, destination):
+def _kill_restore_after_first_object(
+    replica_root,
+    replica_id,
+    destination,
+    expected_manifest_sha256,
+    expected_receipt_sha256,
+):
     original = replica_module._copy_atomic
 
     def terminate_after_copy(*args, **kwargs):
@@ -111,8 +117,8 @@ def _kill_restore_after_first_object(replica_root, replica_id, destination):
         replica_root,
         replica_id,
         destination,
-        expected_manifest_sha256=os.environ["EXPECTED_MANIFEST"],
-        expected_receipt_sha256=os.environ["EXPECTED_RECEIPT"],
+        expected_manifest_sha256=expected_manifest_sha256,
+        expected_receipt_sha256=expected_receipt_sha256,
     )
 
 
@@ -618,25 +624,15 @@ def test_real_process_termination_preserves_replica_and_never_publishes_partial_
     destination = tmp_path / "killed-restore"
     restore_kill = multiprocessing.get_context("fork").Process(
         target=_kill_restore_after_first_object,
-        args=(replica_root, previous.replica_id, destination),
-        kwargs={},
+        args=(
+            replica_root,
+            previous.replica_id,
+            destination,
+            cold.manifest_digest_sha256,
+            previous.receipt_sha256,
+        ),
     )
-    restore_kill.daemon = False
-    original_manifest = os.environ.get("EXPECTED_MANIFEST")
-    original_receipt = os.environ.get("EXPECTED_RECEIPT")
-    os.environ["EXPECTED_MANIFEST"] = cold.manifest_digest_sha256
-    os.environ["EXPECTED_RECEIPT"] = previous.receipt_sha256
-    try:
-        _join_killed_process(restore_kill, 88)
-    finally:
-        if original_manifest is None:
-            os.environ.pop("EXPECTED_MANIFEST", None)
-        else:
-            os.environ["EXPECTED_MANIFEST"] = original_manifest
-        if original_receipt is None:
-            os.environ.pop("EXPECTED_RECEIPT", None)
-        else:
-            os.environ["EXPECTED_RECEIPT"] = original_receipt
+    _join_killed_process(restore_kill, 88)
 
     assert not destination.exists()
     assert len(list(tmp_path.glob(".cold-restore-*"))) == 1
