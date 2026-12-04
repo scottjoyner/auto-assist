@@ -195,7 +195,7 @@ def test_router_accepts_only_matched_signed_owner_and_current_status(signed_api,
     assert module.assert_claim_owner(stamped,status_response(a_client).json()) is None
 
 
-@pytest.mark.parametrize("case", ["valid", "legacy", "missing_owner", "wrong_kind", "wrong_generation", "wrong_artifact", "cloud", "expired", "wrong_handle"])
+@pytest.mark.parametrize("case", ["valid", "legacy", "missing_owner", "wrong_kind", "wrong_generation", "wrong_artifact", "cloud", "expired", "wrong_handle", "changed_prompt", "changed_budget", "missing_wire_digest", "wrong_wire_digest"])
 def test_mobile_claim_is_narrowed_to_current_admitted_artifact(monkeypatch, case):
     from assistx import mobile_agent_routes as mobile
     monkeypatch.setenv("ASSISTX_REQUIRE_OWNER_BINDING", "false" if case == "legacy" else "true")
@@ -220,6 +220,12 @@ def test_mobile_claim_is_narrowed_to_current_admitted_artifact(monkeypatch, case
                   "expires_at_ms": 1 if case == "expired" else int(time.time()*1000)+60000,
                   "providers": [{"models": [{"artifact_fingerprint": fingerprint, "alias": "chosen"}]}]}
     monkeypatch.setattr(mobile, "_current_runtime_projection", lambda: projection)
+    from assistx.mobile_request_digest import WIRE_FIELDS, mobile_request_digest
+    t["mobile_wire_sha256"] = mobile_request_digest({k: payload[k] for k in WIRE_FIELDS})
+    if case == "changed_prompt": payload["messages"][0]["content"] = "modified after creation"
+    if case == "changed_budget": payload["max_tokens"] = 64
+    if case == "missing_wire_digest": t.pop("mobile_wire_sha256")
+    if case == "wrong_wire_digest": t["mobile_wire_sha256"] = "0"*64
     if case == "wrong_artifact": payload["metadata"]["assistx_artifact_fingerprint"] = "sha256:other"
     if case == "wrong_handle": payload["metadata"]["assistx_mobile_model_handle"] = "model:v1:" + "a"*32
     if case == "cloud": payload["allow_cloud"] = True
