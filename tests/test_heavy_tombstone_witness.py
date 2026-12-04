@@ -956,10 +956,18 @@ def test_verified_replica_successor_rejects_growth_that_replaces_old_key(
 def test_replica_successor_binds_to_fully_audited_custodied_archive(
     tmp_path, queue
 ):
-    _, _, source, archive_root = setup_archive(queue)
+    inbox, delivery, source, archive_root = setup_archive(queue)
     archive = open_archive(source, archive_root)
     archive.tick()
+    first_anchor = archive.audit()
+    queue.submit('a', 'archive-boundary-1', 'query')
+    queue.submit('a', 'archive-boundary-2', 'query')
+    inbox.tick(queue)
+    while delivery.pending():
+        delivery.tick(lambda batch, _: source.accept(batch))
+    archive.tick()
     anchor = archive.audit()
+    assert anchor['cursor'] == first_anchor['cursor'] + 2
 
     custody_root = tmp_path / "archive-custody"
     custody_root.mkdir(mode=0o700)
@@ -998,6 +1006,7 @@ def test_replica_successor_binds_to_fully_audited_custodied_archive(
     first_connection, first, first_audit = _build_cold_generation(
         tmp_path, cold_root, "archive-first", [old_key]
     )
+    first_audit = with_retention_boundary(first_audit, cursor=first_anchor['cursor'], head=first_anchor['head'])
     _, pinned, witness, _, current = setup()
     first_payload = build_successor_payload(
         current,
@@ -1005,8 +1014,8 @@ def test_replica_successor_binds_to_fully_audited_custodied_archive(
         binding=BINDING,
         key_epoch=KEY_EPOCH,
         index_audit=first_audit,
-        archive_cursor=anchor["cursor"],
-        archive_head_sha256=anchor["head"],
+        archive_cursor=first_anchor["cursor"],
+        archive_head_sha256=first_anchor["head"],
         replica_receipt_sha256="56" * 32,
     )
     publish_successor(witness, first_payload, pinned_key=pinned)
@@ -1014,6 +1023,7 @@ def test_replica_successor_binds_to_fully_audited_custodied_archive(
     second_connection, second, second_audit = _build_cold_generation(
         tmp_path, cold_root, "archive-second", [old_key, added_key]
     )
+    second_audit = with_retention_boundary(second_audit, cursor=anchor["cursor"], head=anchor["head"])
     replica = _build_replica_for_cold(tmp_path, second, "c" * 32)
     proposed = build_successor_payload_from_verified_replica(
         verify_signed_receipt(witness.latest, pinned_key=pinned),
@@ -1040,5 +1050,45 @@ def test_replica_successor_binds_to_fully_audited_custodied_archive(
     assert verified.continuity.candidate_rows == 2
     assert json.loads(verified.payload_json)["archive_cursor"] == anchor["cursor"]
     assert json.loads(verified.payload_json)["archive_head_sha256"] == anchor["head"]
+    assert json.loads(verified.payload_json)["retention_cursor"] == anchor["cursor"]
+    for cursor, head, error in (
+        (first_anchor["cursor"] + 1, "91" * 32, "not a sealed boundary"),
+        (anchor["cursor"], "92" * 32, "conflicting archive boundary"),
+    ):
+        bad = dict(proposed, retention_cursor=cursor, retention_head_sha256=head)
+        with pytest.raises(QueueUnavailable, match=error):
+            verify_and_build_replica_successor_from_custodied_archive(
+                witness.latest, bad, pinned_key=pinned,
+                previous_partition=first.iter_partition,
+                candidate_partition=second.iter_partition,
+                index_audit=second_audit, archive_reader=archive_reader,
+                replica=replica,
+            )
     first_connection.close()
     second_connection.close()
+
+
+def test_v3_requires_explicit_retention_boundary():
+    _, _, _, _, current = setup()
+    audit = audit_for([])
+    del audit["retention_cursor"]
+    with pytest.raises(QueueUnavailable, match="retention boundary audit required"):
+        build_successor_payload(
+            current, namespace=NAMESPACE, binding=BINDING, key_epoch=KEY_EPOCH,
+            index_audit=audit, archive_cursor=10, archive_head_sha256="34" * 32,
+            replica_receipt_sha256="56" * 32,
+        )
+
+
+def test_v3_rejects_retention_rollback_and_head_substitution():
+    _, pinned, witness, _, current = setup()
+    key = b"\x15" + b"a" * 31
+    committed = publish_successor(witness, candidate(current, [key]), pinned_key=pinned)
+    proposed = candidate(committed, [key, b"\x15" + b"b" * 31], archive_cursor=11)
+    regressed = dict(proposed, retention_cursor=0, retention_head_sha256=ZERO)
+    with pytest.raises(QueueUnavailable, match="retention cursor regressed"):
+        publish_successor(witness, regressed, pinned_key=pinned)
+    changed = dict(proposed, retention_cursor=1, retention_head_sha256="fa" * 32)
+    with pytest.raises(QueueUnavailable, match="retention head changed"):
+        publish_successor(witness, changed, pinned_key=pinned)
+    assert witness.cas_calls == 1
