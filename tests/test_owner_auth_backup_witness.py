@@ -596,3 +596,58 @@ def test_anchor_proves_tpm_auth_and_serializes_remote_cas_under_local_lock(
     assert report["witness_anchor_status"] == "anchored"
     assert report["rollback_protection"] == "TPM_ANCHORED_WITNESS"
     assert events == ["tpm-auth-proof", "lock", "witness-cas", "unlock"]
+
+
+def test_anchor_refuses_removable_backup_change_during_tpm_proof(
+    tmp_path, monkeypatch,
+):
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    secret = b"X" * 32
+    original_blob = b"original-encrypted-owner-auth-backup"
+    changed_blob = b"changed-encrypted-owner-auth-backup"
+    reads = iter((original_blob, changed_blob))
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup,
+        "validate_removable_directory",
+        lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
+    )
+    monkeypatch.setattr(
+        backup, "_read_backup_file", lambda path: next(reads)
+    )
+    monkeypatch.setattr(
+        backup, "decrypt_credential", lambda blob, phrase: secret
+    )
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: secret)
+    monkeypatch.setattr(
+        backup, "read_physical_preflight", lambda device: {"qualified": True}
+    )
+    monkeypatch.setattr(
+        backup,
+        "validate_deathstar_tpm_identity",
+        lambda preflight: {"owner_auth_set": True},
+    )
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works", lambda candidate, env: None
+    )
+    monkeypatch.setattr(backup, "_env", lambda device: {})
+    monkeypatch.setattr(
+        backup,
+        "_open_backup_generation_lock",
+        lambda: pytest.fail("changed removable backup must be rejected before witness CAS"),
+    )
+
+    binding = FakeBinding()
+    witness = make_witness(binding)
+    with pytest.raises(backup.BackupHold, match="changed during TPM proof"):
+        backup.anchor_owner_auth_backup(
+            tmp_path / backup.BACKUP_FILENAME,
+            "serial",
+            "uuid",
+            "test-passphrase",
+            witness=witness,
+        )
+    assert binding.head is None

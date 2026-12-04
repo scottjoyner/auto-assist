@@ -1088,6 +1088,20 @@ def anchor_owner_auth_backup(
             "backup generation was not anchored"
         ) from exc
 
+    # The selected removable-media pathname may have changed while the TPM
+    # proof was running. Re-read the exact encrypted object immediately before
+    # the irreversible remote witness advancement.
+    try:
+        current_blob = _read_backup_file(backup_file)
+    except BackupHold as exc:
+        raise BackupHold(
+            "encrypted backup could not be re-read after TPM proof; witness was not advanced"
+        ) from exc
+    if not hmac.compare_digest(current_blob, blob):
+        raise BackupHold(
+            "encrypted backup changed during TPM proof; witness was not advanced"
+        )
+
     directory_fd, lock_fd = _open_backup_generation_lock()
     try:
         generation_record = _require_current_backup_generation_at(
