@@ -342,9 +342,9 @@ class TPMGuardedMonotonicAnchor:
 
     A successful CAS is acknowledged only after both TPM indices match the
     durable signed anchor history. The extend index binds the exact receipt
-    digest sequence; the numeric counter binds its length. A later read safely
-    completes interrupted extend/increment operations and fails closed on a
-    stale or forked database.
+    digest sequence; the numeric counter binds its length. A separately pinned,
+    nonzero genesis extend value prevents an empty replacement TPM from silently
+    enrolling itself by replaying the local signed history.
     """
 
     def __init__(
@@ -353,12 +353,19 @@ class TPMGuardedMonotonicAnchor:
         *,
         counter: TPMNVMonotonicCounter,
         digest_accumulator: TPMNVExtendAccumulator,
+        genesis_extend_value: bytes,
         max_recovery_gap: int = 4096,
     ) -> None:
         if not isinstance(backend, SQLiteMonotonicAnchorStore):
             raise ValueError("TPM guard requires a local SQLite monotonic anchor backend")
         if type(max_recovery_gap) is not int or not 1 <= max_recovery_gap <= 4096:
             raise ValueError("invalid TPM anchor recovery bound")
+        if (
+            type(genesis_extend_value) is not bytes
+            or len(genesis_extend_value) != 32
+            or genesis_extend_value == bytes(32)
+        ):
+            raise ValueError("TPM anchor requires a nonzero pinned 32-byte genesis extend value")
         counter_index = getattr(counter, "nv_index", None)
         extend_index = getattr(digest_accumulator, "nv_index", None)
         if counter_index is not None and extend_index is not None and counter_index == extend_index:
@@ -370,6 +377,7 @@ class TPMGuardedMonotonicAnchor:
         self.backend = backend
         self.counter = counter
         self.digest_accumulator = digest_accumulator
+        self.genesis_extend_value = genesis_extend_value
         self.max_recovery_gap = max_recovery_gap
         self.anchor_id = backend.anchor_id
         self.pinned_anchor_key: PinnedAnchorKey = backend.pinned_anchor_key
@@ -430,7 +438,10 @@ class TPMGuardedMonotonicAnchor:
         )
         if any(record.sequence != index for index, record in enumerate(records)):
             raise QueueUnavailable("TPM guarded anchor sequence inventory invalid")
-        states = [bytes(32)]
+        # The nonzero genesis digest is pinned outside the rollbackable SQLite
+        # database. A newly provisioned/replaced TPM starts at zero and cannot
+        # silently catch up without the one-time enrollment nonce.
+        states = [self.genesis_extend_value]
         for record in records[1:]:
             states.append(hashlib.sha256(states[-1] + bytes.fromhex(record.digest_sha256)).digest())
         return records, tuple(states)
