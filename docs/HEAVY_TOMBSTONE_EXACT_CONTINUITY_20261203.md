@@ -75,6 +75,25 @@ independent administrator, that the archive contains every required source
 event, or that the remote witness independently checked it. Those remain
 source-owner and witness-service responsibilities.
 
+## 1.01M-key streaming handoff measurement
+
+Deathstar exercised the combined exact-continuity and verified-replica path
+with a 1,000,000-key predecessor and a 1,010,000-key candidate (10,000 new
+keys). All 256 predecessor and candidate partition streams were consumed and
+verified.
+
+- Exact continuity + replica handoff: 1.007 seconds.
+- Peak process RSS: 35.2 MiB.
+- Candidate cold compaction: 4.534 seconds.
+- NAS replication/read-back of both retained generations: 71.222 seconds.
+- OptiPlex independently verified all 514 replica objects and restored
+  1,010,000 rows with an exact content-root match.
+
+The report and cross-host restore evidence are recorded in
+`HEAVY_COLD_TOMBSTONE_REPLICA_20261203.md`. This is a synthetic 1.01M-key
+qualification, not a billion-key SLA. The benchmark receipt is not externally
+witnessed (`freshness_anchored=false`).
+
 ## Integration boundary
 
 This is a pure evidence verifier for a future independently administered
