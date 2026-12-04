@@ -167,12 +167,45 @@ class TPM2ToolsNvCounter:
     def _private_auth_file(value):
         if value is None:
             return None
-        path=Path(value)
-        if not path.is_absolute() or path.is_symlink() or path.parent.resolve(strict=True)!=path.parent:
+        path = Path(value)
+        if (
+            not path.is_absolute()
+            or path == Path("/")
+            or path.is_symlink()
+            or path.parent.resolve(strict=True) != path.parent
+        ):
             raise ValueError("TPM owner authorization path must be absolute and symlink-free")
-        st=path.lstat()
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid()
-                or st.st_mode & 0o077 or st.st_nlink!=1 or not 1<=st.st_size<=4096):
+
+        # The file can be mode 0600 and still be replaceable if a parent is
+        # controlled by another account or is writable without the sticky bit.
+        current = Path("/")
+        trusted_owners = {0, os.geteuid()}
+        for component in path.parent.parts[1:]:
+            current = current / component
+            try:
+                parent = current.lstat()
+            except OSError as exc:
+                raise ValueError("TPM owner authorization parent custody is unsafe") from exc
+            writable = bool(parent.st_mode & 0o022)
+            sticky = bool(parent.st_mode & stat.S_ISVTX)
+            if (
+                not stat.S_ISDIR(parent.st_mode)
+                or parent.st_uid not in trusted_owners
+                or (writable and not sticky)
+            ):
+                raise ValueError("TPM owner authorization parent custody is unsafe")
+
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            raise ValueError("TPM owner authorization file is unavailable") from exc
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or st.st_mode & 0o077
+            or st.st_nlink != 1
+            or not 1 <= st.st_size <= 4096
+        ):
             raise ValueError("TPM owner authorization file must be private and owner-controlled")
         return path
 

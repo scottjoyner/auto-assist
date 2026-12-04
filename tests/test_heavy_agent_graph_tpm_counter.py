@@ -4,6 +4,7 @@ import shutil
 import socket
 import stat
 import subprocess
+from types import SimpleNamespace
 import sys
 import time
 from pathlib import Path
@@ -46,6 +47,56 @@ def test_counter_rejects_unsafe_configuration(tmp_path):
             0x1500016, lock_path=tmp_path / "counter.lock",
             owner_auth_file=secret,
         )
+
+
+
+def test_counter_auth_file_rejects_group_writable_parent(tmp_path):
+    auth_dir = tmp_path / "index-auth"
+    auth_dir.mkdir(mode=0o770)
+    auth_dir.chmod(0o770)
+    auth = auth_dir / "counter.auth"
+    auth.write_bytes(b"private-index-auth")
+    auth.chmod(0o600)
+
+    with pytest.raises(ValueError, match="parent custody"):
+        TPM2ToolsNvCounter._private_auth_file(auth)
+
+
+def test_counter_auth_file_rejects_parent_owned_by_untrusted_account(
+    tmp_path, monkeypatch,
+):
+    auth_dir = tmp_path / "index-auth"
+    auth_dir.mkdir(mode=0o700)
+    auth = auth_dir / "counter.auth"
+    auth.write_bytes(b"private-index-auth")
+    auth.chmod(0o600)
+    original_lstat = Path.lstat
+
+    def fake_lstat(path):
+        info = original_lstat(path)
+        if path == auth_dir:
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=os.geteuid() + 1,
+                st_gid=info.st_gid,
+                st_nlink=info.st_nlink,
+                st_size=info.st_size,
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    with pytest.raises(ValueError, match="parent custody"):
+        TPM2ToolsNvCounter._private_auth_file(auth)
+
+
+def test_counter_auth_file_accepts_root_sticky_tmp_ancestor(tmp_path):
+    auth_dir = tmp_path / "index-auth"
+    auth_dir.mkdir(mode=0o700)
+    auth = auth_dir / "counter.auth"
+    auth.write_bytes(b"private-index-auth")
+    auth.chmod(0o600)
+
+    assert TPM2ToolsNvCounter._private_auth_file(auth) == auth
 
 
 def test_counter_lock_rejects_symlink(tmp_path):
