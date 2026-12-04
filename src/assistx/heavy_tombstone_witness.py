@@ -19,6 +19,7 @@ from typing import Any, Mapping, Protocol
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .heavy_cold_tombstone_replica import VerifiedColdReplica
 from .heavy_task_queue import QueueUnavailable
 
 _RECEIPT_SCHEMA = "heavy-tombstone-witness-receipt.v1"
@@ -241,7 +242,15 @@ class MonotonicCheckpointWitness(Protocol):
         expected_receipt_sha256: str,
         payload: Mapping[str, Any],
     ) -> bytes:
-        """Atomically persist and return the witness-signed successor receipt."""
+        """Atomically persist and return the witness-signed successor receipt.
+
+        A production implementation must independently fetch the replica using
+        witness-owned credentials; verify the receipt digest, every object,
+        manifest ancestry and partition root; run exact-set continuity against
+        its own prior witnessed partition streams; and validate source-owner
+        archive evidence before performing durable CAS and signing. It must not
+        treat client-supplied counts or digests as evidence by themselves.
+        """
 
 
 def verify_signed_receipt(
@@ -366,7 +375,11 @@ def build_successor_payload(
     archive_head_sha256: str,
     replica_receipt_sha256: str,
 ) -> dict[str, Any]:
-    """Bind an exact index audit and verified archive/replica digests to next head."""
+    """Bind an exact index audit and caller-supplied evidence digests to next head.
+
+    The external witness service, not this client-side builder, must fetch and
+    independently validate the archive and replica evidence before signing.
+    """
     previous = current.payload
     if (
         namespace != previous["namespace"]
@@ -437,6 +450,56 @@ def build_successor_payload(
     }
     return _validate_payload(payload)
 
+
+
+def build_successor_payload_from_verified_replica(
+    current: VerifiedWitnessReceipt,
+    *,
+    namespace: str,
+    binding: str,
+    key_epoch: str,
+    index_audit: Mapping[str, Any],
+    archive_cursor: int,
+    archive_head_sha256: str,
+    replica: VerifiedColdReplica,
+) -> dict[str, Any]:
+    """Bind a locally verified replica to the exact cold manifest audit.
+
+    This prevents accidental manifest/receipt mix-ups in the client. It does
+    not attest that the witness has independently fetched the replica; the
+    witness-side CAS implementation must perform that independent validation.
+    """
+    if not isinstance(replica, VerifiedColdReplica):
+        raise QueueUnavailable("verified cold replica result required")
+    if (
+        not _is_digest(replica.receipt_sha256)
+        or not _is_digest(replica.manifest_sha256)
+        or type(replica.manifest_generation) is not int
+        or not 0 <= replica.manifest_generation <= _MAX_COUNTER
+        or not _is_digest(replica.content_root_sha256)
+        or type(replica.object_count) is not int
+        or replica.object_count < 1
+        or type(replica.total_bytes) is not int
+        or replica.total_bytes < 0
+    ):
+        raise QueueUnavailable("verified cold replica metadata invalid")
+    if (
+        not isinstance(index_audit, Mapping)
+        or index_audit.get("manifest_sha256") != replica.manifest_sha256
+        or index_audit.get("manifest_generation") != replica.manifest_generation
+        or index_audit.get("content_root_sha256") != replica.content_root_sha256
+    ):
+        raise QueueUnavailable("verified replica differs from cold manifest audit")
+    return build_successor_payload(
+        current,
+        namespace=namespace,
+        binding=binding,
+        key_epoch=key_epoch,
+        index_audit=index_audit,
+        archive_cursor=archive_cursor,
+        archive_head_sha256=archive_head_sha256,
+        replica_receipt_sha256=replica.receipt_sha256,
+    )
 
 def verify_index_audit_matches_receipt(
     index_audit: Mapping[str, Any],
