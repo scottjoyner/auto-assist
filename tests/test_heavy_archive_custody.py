@@ -57,11 +57,14 @@ def inbox_fixture(queue, bad=None):
         "source_id": "source1",
         "owner": "a",
         "binding": inbox.binding,
+        "key_epoch": "cd" * 32,
     }
     if bad == "wrong_source":
         identity["source_id"] = "other-source"
     elif bad == "owner_case":
         identity["owner"] = "A"
+    elif bad == "wrong_epoch":
+        identity["key_epoch"] = "ef" * 32
     raw = delivery_canonical(identity).encode()
     if bad == "duplicate":
         raw = (
@@ -81,7 +84,8 @@ def inbox_fixture(queue, bad=None):
 def test_open_owner_bound_inbox_identity_from_separate_custody(queue):
     inbox, reader, custody = inbox_fixture(queue)
     identity = open_custodied_inbox_identity(
-        custody, expected_binding=inbox.binding, archive_reader=reader,
+        custody, expected_binding=inbox.binding, expected_key_epoch="cd" * 32,
+        archive_reader=reader,
         authorize=lambda source_id, owner, binding: (
             source_id == "source1" and owner == "a" and binding == inbox.binding
         ),
@@ -95,7 +99,7 @@ def test_open_owner_bound_inbox_identity_from_separate_custody(queue):
 
 @pytest.mark.parametrize(
     "bad",
-    ["permissions", "symlink", "wrong_binding", "same_key", "denied", "duplicate", "wrong_source", "owner_case"],
+    ["permissions", "symlink", "wrong_binding", "same_key", "denied", "duplicate", "wrong_source", "owner_case", "wrong_epoch"],
 )
 def test_open_owner_bound_inbox_identity_rejects_custody_substitution(queue, bad):
     inbox, reader, custody = inbox_fixture(queue, bad)
@@ -107,6 +111,7 @@ def test_open_owner_bound_inbox_identity_rejects_custody_substitution(queue, bad
     )
     with pytest.raises((QueueUnavailable, ValueError)):
         open_custodied_inbox_identity(
-            custody, expected_binding=expected, archive_reader=reader,
+            custody, expected_binding=expected, expected_key_epoch="cd" * 32,
+            archive_reader=reader,
             authorize=authorize,
         )
