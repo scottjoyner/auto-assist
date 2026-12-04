@@ -739,6 +739,9 @@ class Neo4jClient:
         }
 
         if mobile_request:
+            from .mobile_request_digest import WIRE_FIELDS, mobile_request_digest
+            wire = {k: payload[k] for k in WIRE_FIELDS if payload and k in payload}
+            props["mobile_wire_sha256"] = mobile_request_digest(wire)
             # Bind the complete create-time request, not the mutable task status
             # observed later. The owner key is scoped separately by the existing
             # uniqueness constraint. Never print or expose the request digest.
@@ -780,7 +783,8 @@ class Neo4jClient:
                            t.owner_issuer AS owner_issuer,
                            t.owner_subject AS owner_subject,
                            t.kind AS kind,
-                           t.mobile_request_sha256 AS mobile_request_sha256
+                           t.mobile_request_sha256 AS mobile_request_sha256,
+                           t.mobile_wire_sha256 AS mobile_wire_sha256
                     """,
                     {"owner_key":key, "id":task_id, "nonce":creation_nonce,
                      "props":props},
@@ -792,7 +796,8 @@ class Neo4jClient:
                     raise ValueError("owner idempotency key collision: NO_GO")
                 if mobile_request or row.get("kind") == "mobile_model_inference_v1" or row.get("mobile_request_sha256") is not None:
                     if (not mobile_request or row.get("kind") != "mobile_model_inference_v1"
-                        or row.get("mobile_request_sha256") != props.get("mobile_request_sha256")):
+                        or row.get("mobile_request_sha256") != props.get("mobile_request_sha256")
+                        or row.get("mobile_wire_sha256") != props.get("mobile_wire_sha256")):
                         raise ValueError("mobile request id already binds a different request: NO_GO")
                 return {"task_id":row["id"],
                         "created":row.get("creation_nonce")==creation_nonce,
