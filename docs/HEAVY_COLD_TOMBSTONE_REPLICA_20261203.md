@@ -117,6 +117,24 @@ witnessed partition streams, and validate source-owner archive evidence before
 durable CAS and signing. Signing a client-supplied digest without those checks
 would only make the client's claim monotonic, not independently true.
 
+## Exact continuity handoff integration
+
+The replica branch now includes
+`verify_and_build_replica_successor()` in the exact-continuity module. It
+combines the signed predecessor, all 256 old/new key streams, the exact cold
+manifest audit, and the verified replica result into one frozen canonical
+successor payload. The payload rebuilt from the cold audit and replica must
+byte-match the proposal that passed the exact set-inclusion scan.
+
+The integration tests cover both an append-only successor using real cold
+snapshot readers and a net-growth substitution attempt that removes a prior
+key. The latter is rejected before any witness publication.
+
+This is a client-side admission guard, not an independent custodian. The
+external witness must independently repeat the exact set scan from its own
+stable evidence, validate source-owner archive completeness and replica
+custody, and only then commit/sign the exact candidate bytes.
+
 ## Restore
 
 restore_cold_replica() requires both the current manifest digest and the
