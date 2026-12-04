@@ -11,6 +11,7 @@ signing a checkpoint. No retention, deletion, migration or authorization is
 performed here.
 """
 
+import hmac
 import os
 import sqlite3
 import stat
@@ -153,7 +154,7 @@ def audit_staging_tombstone_source_completeness(
         not isinstance(sink, ExecutionGraphStagingSink)
         or not isinstance(reader, GraphArchiveReader)
         or reader.source_binding != sink.binding
-        or reader.source_key != sink.key
+        or not hmac.compare_digest(reader.source_key, sink.key)
     ):
         raise ValueError("archive and staging identity mismatch")
     if not callable(authorize):
@@ -227,7 +228,7 @@ def audit_inbox_tombstone_source_completeness(
         not isinstance(delivery, GraphDelivery)
         or not isinstance(reader, GraphArchiveReader)
         or reader.source_binding != delivery.binding
-        or reader.source_key != delivery.key
+        or not hmac.compare_digest(reader.source_key, delivery.key)
     ):
         raise ValueError("archive and inbox delivery identity mismatch")
     if not callable(authorize):
