@@ -100,8 +100,8 @@ embedded replica ID.
 At the PR #684 review candidate:
 
 - New witness-service integration tests: **6 passed**.
-- Expanded 13-module storage/continuity/custody regression: **186 passed in
-  47.34 s**.
+- Expanded 13-module storage/continuity/custody regression: **187 passed in
+  45.73 s**.
 - Python compilation: PASS.
 - `git diff --check`: PASS.
 
