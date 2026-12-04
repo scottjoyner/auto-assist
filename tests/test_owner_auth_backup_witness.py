@@ -1,6 +1,13 @@
 """Tests for TPM-anchored owner-auth backup-generation witness behavior."""
 
+import sys
+from pathlib import Path
+
 import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "src"))
 
 from assistx.owner_auth_backup_witness import (
     OwnerAuthBackupWitness,
@@ -243,7 +250,6 @@ def test_backup_generation_writer_anchors_only_after_local_durable_publication(
 ):
     import hashlib
     import json
-    import stat
     from types import SimpleNamespace
 
     import backup_graph_checkpoint_tpm_owner_auth as backup
@@ -307,7 +313,6 @@ def test_backup_generation_writer_refuses_local_rollback_before_append(
     tmp_path, monkeypatch,
 ):
     import hashlib
-    import stat
     from types import SimpleNamespace
 
     import backup_graph_checkpoint_tpm_owner_auth as backup
@@ -377,9 +382,10 @@ def test_cli_requires_witness_unless_local_only_is_explicit(monkeypatch, capsys)
     assert rc == 2
     assert "witness config is required" in capsys.readouterr().out
 
-    rc = backup.main(common + ["--allow-local-only"])
+    local_only_wrong_confirmation = common[:-1] + ["not-the-confirmation"]
+    rc = backup.main(local_only_wrong_confirmation + ["--allow-local-only"])
     assert rc == 2
-    assert "controlling terminal" not in capsys.readouterr().out
+    assert "explicit removable-media backup confirmation" in capsys.readouterr().out
 
 
 def test_witness_identity_cli_prints_registration_digest(capsys):
