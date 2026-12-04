@@ -24,6 +24,37 @@ Complexity: O(old + new) key reads and constant additional key working memory,
 excluding reader buffering and fixed 256-partition metadata. This is not a
 Merkle inclusion-proof system or a measured billion-key SLA.
 
+## Combined replica-to-witness client gate
+
+The review branch now provides
+`verify_and_build_replica_successor()` to join exact set continuity with the
+read-back-verified replica handoff:
+
+1. Verify the pinned-key predecessor receipt.
+2. Freeze the exact candidate payload bytes before calling partition readers.
+3. Stream and compare all 256 predecessor and candidate partitions.
+4. Require the supplied exact cold audit to match the verified replica's
+   manifest digest, generation, and content root.
+5. Rebuild the successor payload from that cold audit and replica result.
+6. Require the rebuilt canonical payload bytes to equal the exact candidate
+   bytes that passed the continuity scan.
+
+The function returns the exact canonical bytes and digest that passed both
+checks; callers should hand off those bytes rather than reconstructing a
+mutable payload later.
+
+Two integration cases use actual cold snapshot streams and a real disposable
+replica: the valid append-only successor passes, while a count-increasing
+candidate that substitutes two new keys for a predecessor key is rejected.
+The latter models a compromised/corrupt proposed audit; the underlying cold
+snapshot remains unchanged.
+
+This remains a client-side guard. The independently administered witness must
+repeat the stream comparison using witness-owned readers and independently
+validate source-owner archive completeness and replica custody before its
+durable CAS and signature. The client helper cannot establish independent
+administration or prove that all source events entered the original index.
+
 ## Integration boundary
 
 This is a pure evidence verifier for a future independently administered
