@@ -8,7 +8,14 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
-from assistx.heavy_tombstone_continuity import verify_and_build_replica_successor
+from assistx.heavy_archive_custody import open_custodied_reader
+from assistx.heavy_graph_delivery import _mac
+from test_heavy_graph_archive import setup as setup_archive, open_archive
+from test_heavy_task_queue import ALLOW
+from assistx.heavy_tombstone_continuity import (
+    verify_and_build_replica_successor,
+    verify_and_build_replica_successor_from_custodied_archive,
+)
 from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
 from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
 from assistx.heavy_task_queue import QueueUnavailable
@@ -909,5 +916,97 @@ def test_verified_replica_successor_rejects_growth_that_replaces_old_key(
             archive_head_sha256="34" * 32,
             replica=replica,
         )
+    first_connection.close()
+    second_connection.close()
+
+
+
+def test_replica_successor_binds_to_fully_audited_custodied_archive(
+    tmp_path, queue
+):
+    _, _, source, archive_root = setup_archive(queue)
+    archive = open_archive(source, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+
+    custody_root = tmp_path / "archive-custody"
+    custody_root.mkdir(mode=0o700)
+    archive_key = b"z" * 32
+    anchor_payload = {
+        "schema": "heavy-archive-anchor.v1",
+        "source_binding": source.binding,
+        "cursor": anchor["cursor"],
+        "head": anchor["head"],
+    }
+    anchor_raw = _canonical(
+        {
+            "payload": anchor_payload,
+            "mac": _mac(archive_key, "heavy-archive-anchor.v1", anchor_payload),
+        }
+    ).encode()
+    for name, data in (
+        ("transport.key", source.key),
+        ("archive.key", archive_key),
+        ("anchor.json", anchor_raw),
+    ):
+        path = custody_root / name
+        path.write_bytes(data)
+        path.chmod(0o600)
+    archive_reader = open_custodied_reader(
+        archive_root,
+        custody_root,
+        source_binding=source.binding,
+        expected_anchor_sha256=hashlib.sha256(anchor_raw).hexdigest(),
+        authorize=ALLOW,
+    )
+
+    old_key = b"\x14" + b"o" * 31
+    added_key = b"\x14" + b"a" * 31
+    cold_root = tmp_path / "cold"
+    first_connection, first, first_audit = _build_cold_generation(
+        tmp_path, cold_root, "archive-first", [old_key]
+    )
+    _, pinned, witness, _, current = setup()
+    first_payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=anchor["cursor"],
+        archive_head_sha256=anchor["head"],
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, first_payload, pinned_key=pinned)
+
+    second_connection, second, second_audit = _build_cold_generation(
+        tmp_path, cold_root, "archive-second", [old_key, added_key]
+    )
+    replica = _build_replica_for_cold(tmp_path, second, "c" * 32)
+    proposed = build_successor_payload_from_verified_replica(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=second_audit,
+        archive_cursor=anchor["cursor"],
+        archive_head_sha256=anchor["head"],
+        replica=replica,
+    )
+
+    verified = verify_and_build_replica_successor_from_custodied_archive(
+        witness.latest,
+        proposed,
+        pinned_key=pinned,
+        previous_partition=first.iter_partition,
+        candidate_partition=second.iter_partition,
+        index_audit=second_audit,
+        archive_reader=archive_reader,
+        replica=replica,
+    )
+    assert verified.continuity.previous_rows == 1
+    assert verified.continuity.candidate_rows == 2
+    assert json.loads(verified.payload_json)["archive_cursor"] == anchor["cursor"]
+    assert json.loads(verified.payload_json)["archive_head_sha256"] == anchor["head"]
     first_connection.close()
     second_connection.close()
