@@ -706,6 +706,7 @@ class Neo4jClient:
         preemptible: bool,
         max_migrations: int,
         owner: dict[str, str],
+        notify_dispatch: bool = True,
     ) -> dict[str, Any]:
         """Separate owner-scoped, create-only task writer (strict mode only).
 
@@ -718,6 +719,8 @@ class Neo4jClient:
 
         identity = canonical_identity(owner, origin="verified task owner")
         mobile_request = (kind or task_type) == "mobile_model_inference_v1"
+        if not notify_dispatch and (not mobile_request or status != "PAUSED"):
+            raise ValueError("notification suppression requires a paused mobile task")
         if mobile_request and not idempotency_key:
             raise ValueError("mobile inference requires a stable request id")
         key = scoped_key(identity, idempotency_key or uuid.uuid4().hex)
@@ -803,7 +806,7 @@ class Neo4jClient:
                         "created":row.get("creation_nonce")==creation_nonce,
                         "dispatch_id":None}
             result = session.execute_write(create)
-        if result["created"]:
+        if result["created"] and notify_dispatch:
             notify_task_created(
                 task_id=result["task_id"],
                 correlation_id=(payload or {}).get("correlation_id"),
@@ -812,6 +815,18 @@ class Neo4jClient:
                 kind=kind,
             )
         return result
+
+    def get_owned_mobile_request_status(self, *, owner, request_id):
+        """Return status only; never retrieve prompt or execution credentials."""
+        from .owner_identity import canonical_identity, scoped_key
+        identity = canonical_identity(owner)
+        with self._session() as s:
+            row = s.run("""MATCH (t:Task {owner_idempotency_key:$key, kind:'mobile_model_inference_v1',
+                owner_issuer:$issuer, owner_subject:$subject})
+                WHERE t.mobile_wire_sha256 IS NOT NULL AND t.mobile_request_sha256 IS NOT NULL
+                RETURN t.status AS status""", {"key": scoped_key(identity, request_id),
+                "issuer": identity["owner_issuer"], "subject": identity["owner_subject"]}).single()
+            return row["status"] if row else None
 
     def create_tasks_batch(self, tasks: list[dict]) -> int:
         """Create many READY tasks in a single session.
