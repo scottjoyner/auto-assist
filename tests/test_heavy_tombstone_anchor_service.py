@@ -250,6 +250,7 @@ def test_deployment_templates_enforce_dedicated_tpm_and_proxy_boundaries():
     for expected in (
         "User=assistx-anchor",
         "Group=assistx-anchor",
+        "RefuseManualStart=yes",
         "SupplementaryGroups=assistx-tpm",
         "PrivateDevices=no",
         "DevicePolicy=closed",

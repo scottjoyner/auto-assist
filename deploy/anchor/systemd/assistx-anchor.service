@@ -5,6 +5,7 @@ Requires=dev-tpmrm0.device
 After=dev-tpmrm0.device
 Requires=assistx-anchor.socket
 After=assistx-anchor.socket
+RefuseManualStart=yes
 ConditionPathExists=/etc/assistx-anchor/anchor.json
 ConditionPathExists=/opt/assistx/auto-assist/venv/bin/python
 

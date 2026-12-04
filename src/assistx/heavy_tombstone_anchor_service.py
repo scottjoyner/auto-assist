@@ -212,7 +212,7 @@ def parse_service_config(value: Mapping[str, Any]) -> AnchorServiceConfig:
         raise ValueError("anchor service is pinned to device:/dev/tpmrm0")
     ek_algorithm = value["tpm_ek_algorithm"]
     ek_fingerprint = value["tpm_ek_public_sha256"]
-    if ek_algorithm not in {"rsa", "ecc"}:
+    if not isinstance(ek_algorithm, str) or ek_algorithm not in {"rsa", "ecc"}:
         raise ValueError("TPM EK algorithm must be rsa or ecc")
     if not isinstance(ek_fingerprint, str) or _SHA256.fullmatch(ek_fingerprint) is None:
         raise ValueError("invalid pinned TPM EK public-key fingerprint")
