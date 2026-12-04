@@ -35,11 +35,13 @@ def test_listener_to_real_http_to_owner_scoped_staging(monkeypatch, tmp_path):
     pem.write_bytes(pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
     pem.chmod(0o600)
     config = dict(KIPNERTER_OWNER_ASSERTION_PUBLIC_KEY_FILE=str(pem),
-        KIPNERTER_OWNER_ASSERTION_PUBLIC_KEY_SHA256=hashlib.sha256(pub.public_bytes(serialization.Encoding.Raw,serialization.PublicFormat.Raw)).hexdigest(),
         KIPNERTER_OWNER_ASSERTION_ISSUER='fixture',KIPNERTER_OWNER_ASSERTION_AUDIENCE='fixture-api',
         KIPNERTER_MOBILE_STAGING_ENABLED='true',ASSISTX_REQUIRE_OWNER_BINDING='true',
         TRUSTED_AUTH_HEADER='Tailscale-User-Login',KIPNERTER_TAILNET_ALLOWED_LOGINS=LOGIN,
         KIPNERTER_EVIDENCE_PROXY_PEERS='127.0.0.1',KIPNERTER_MOBILE_MODEL_HANDLE_SECRET='synthetic-only')
+    # Generated public-key fingerprint, not a credential literal.
+    config["KIPNERTER_OWNER_ASSERTION_PUBLIC_KEY_SHA256"] = hashlib.sha256(
+        pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).hexdigest()
     for k,v in config.items(): monkeypatch.setenv(k,v)
     projection = _projection(); projection['expires_at_ms'] = 9_999_999_999_999
     monkeypatch.setattr(mobile,'_current_runtime_projection',lambda:projection)

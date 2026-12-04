@@ -91,3 +91,43 @@ def test_invalid_permits_never_reserve(harness):
     allow[0]=True;now[0]+=10001
     with pytest.raises(MobileAdmissionDenied):consume('preflight',a,proof=proof)
     assert ledger.state(a) is None
+
+@pytest.mark.parametrize('case',['valid','paused','pausing','changed_owner','changed_claim','changed_generation','changed_wire','wrong_kind','expired_lease','expired_projection','slot_denied','slot_error','strict_disabled','stale_read'])
+def test_live_admission_uses_authoritative_claim_and_slot(harness,monkeypatch,case):
+    from assistx.mobile_broker_admission import MobileLiveAdmissionCheck
+    issue,token,payload,target,permit,consume,allow,now,ledger,verifier=harness
+    claims=verifier.decode(token,audience='auto-router')
+    ident=identity_from_claim(token=token,verifier=verifier,payload=payload,target=target,now_ms=now[0])
+    current=int(time.time()*1000)
+    row={'status':'RUNNING','agent_id':claims['agent_id'],'claim_id':claims['claim_id'],
+        'owner_issuer':claims['owner_issuer'],'owner_subject':claims['owner_subject'],
+        'lease_expires_at_ts':current+120000,'projection_generation':claims['projection_generation'],
+        'projection_status':'approved','projection_expires_at_ts':current+120000,
+        'kind':'mobile_model_inference_v1','mobile_wire_sha256':mobile_request_digest(payload)}
+    changes={'paused':{'status':'PAUSED'},'pausing':{'status':'PAUSING'},'changed_owner':{'owner_subject':'other'},
+        'changed_claim':{'claim_id':'other'},'changed_generation':{'projection_generation':82},
+        'changed_wire':{'mobile_wire_sha256':'0'*64},'wrong_kind':{'kind':'other'},
+        'expired_lease':{'lease_expires_at_ts':current-1},'expired_projection':{'projection_expires_at_ts':current-1}}
+    row.update(changes.get(case,{}));reads=[];slots=[]
+    class Fake:
+        def _session(self):return self
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def close(self):pass
+        def run(self,query,params):
+            assert params=={'task_id':claims['task_id']}
+            assert 't.mobile_wire_sha256 AS mobile_wire_sha256' in query and 't.kind AS kind' in query
+            reads.append(params)
+            return self
+        def single(self):return row
+    def slot_check(t,g,i,phase):
+        assert (t,g,i,phase)==(target,claims['projection_generation'],ident,'dispatch')
+        slots.append(phase)
+        if case=='slot_error':raise RuntimeError('unavailable')
+        return case!='slot_denied'
+    if case=='strict_disabled':monkeypatch.setenv('ASSISTX_REQUIRE_OWNER_BINDING','false')
+    check=MobileLiveAdmissionCheck(verifier=verifier,neo_factory=Fake,slot_check=slot_check,
+        clock_ms=(lambda:current+10000) if case=='stale_read' else (lambda:int(time.time()*1000)))
+    assert check(token,ident,target,'dispatch') is (case=='valid')
+    assert bool(slots) is (case in {'valid','slot_denied','slot_error'})
+    assert bool(reads) is (case!='strict_disabled')
