@@ -1,7 +1,9 @@
 """Tests for TPM-anchored owner-auth backup-generation witness behavior."""
 
+import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +20,41 @@ from assistx.owner_auth_backup_witness import (
 
 
 IDENTITY = "a" * 64
+
+
+def _pretend_root_owned_directory_chain(monkeypatch):
+    original_lstat = Path.lstat
+
+    def root_owned_lstat(path):
+        info = original_lstat(path)
+        if stat.S_ISDIR(info.st_mode):
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_uid=0,
+                st_gid=0,
+                st_nlink=info.st_nlink,
+                st_size=info.st_size,
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", root_owned_lstat)
+
+
+def _pretend_root_owned_files(monkeypatch, module):
+    original_fstat = module.os.fstat
+
+    def root_owned_fstat(fd):
+        info = original_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode,
+            st_uid=0,
+            st_gid=0,
+            st_nlink=info.st_nlink,
+            st_size=info.st_size,
+        )
+
+    monkeypatch.setattr(module.os, "fstat", root_owned_fstat)
+
 
 
 class FakeBinding:
@@ -188,9 +225,12 @@ def test_witness_read_failure_is_fail_closed():
         witness.require_head(None)
 
 
-def test_root_file_reader_rejects_symlink_and_group_writable_file(tmp_path):
+def test_root_file_reader_rejects_symlink_and_group_writable_file(tmp_path, monkeypatch):
+    import assistx.owner_auth_backup_witness as witness_module
     from assistx.owner_auth_backup_witness import _read_root_file
 
+    _pretend_root_owned_directory_chain(monkeypatch)
+    _pretend_root_owned_files(monkeypatch, witness_module)
     target = tmp_path / "target"
     target.write_bytes(b"trusted")
     link = tmp_path / "link"
@@ -200,6 +240,26 @@ def test_root_file_reader_rejects_symlink_and_group_writable_file(tmp_path):
 
     target.chmod(0o620)
     with pytest.raises(OwnerAuthBackupWitnessHold, match="metadata is unsafe"):
+        _read_root_file(target, label="test", maximum_bytes=32)
+
+
+
+def test_root_file_reader_rejects_group_writable_parent_directory(
+    tmp_path, monkeypatch,
+):
+    import assistx.owner_auth_backup_witness as witness_module
+    from assistx.owner_auth_backup_witness import _read_root_file
+
+    _pretend_root_owned_directory_chain(monkeypatch)
+    _pretend_root_owned_files(monkeypatch, witness_module)
+    untrusted = tmp_path / "untrusted"
+    untrusted.mkdir(mode=0o770)
+    untrusted.chmod(0o770)
+    target = untrusted / "config.json"
+    target.write_text("{}")
+    target.chmod(0o600)
+
+    with pytest.raises(OwnerAuthBackupWitnessHold, match="parent directory custody"):
         _read_root_file(target, label="test", maximum_bytes=32)
 
 
@@ -222,19 +282,8 @@ def test_witness_config_rejects_non_tpm_anchor_before_client_setup(tmp_path, mon
         "tpm_anchor": False,
     }))
     config_path.chmod(0o600)
-    original_fstat = witness_module.os.fstat
-
-    def root_fstat(fd):
-        info = original_fstat(fd)
-        return SimpleNamespace(
-            st_mode=info.st_mode,
-            st_uid=0,
-            st_gid=0,
-            st_nlink=info.st_nlink,
-            st_size=info.st_size,
-        )
-
-    monkeypatch.setattr(witness_module.os, "fstat", root_fstat)
+    _pretend_root_owned_directory_chain(monkeypatch)
+    _pretend_root_owned_files(monkeypatch, witness_module)
     with pytest.raises(OwnerAuthBackupWitnessHold, match="TPM-anchored"):
         witness_module.load_owner_auth_backup_witness(
             config_path,

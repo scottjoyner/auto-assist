@@ -76,6 +76,35 @@ def build_identity_sha256(
     return hashlib.sha256(_canonical(identity)).hexdigest()
 
 
+def _validate_root_directory_chain(parent: Path, *, label: str) -> None:
+    """Require a root-controlled path from / to the containing directory.
+
+    Sticky world-writable ancestors such as /tmp are acceptable: the sticky
+    bit prevents an unprivileged user from replacing a root-owned child.
+    Group/world-writable non-sticky directories are never trusted.
+    """
+    current = Path("/")
+    for component in parent.parts[1:]:
+        current = current / component
+        try:
+            info = current.lstat()
+        except OSError as exc:
+            raise OwnerAuthBackupWitnessHold(
+                f"{label} parent directory cannot be inspected safely"
+            ) from exc
+        writable = bool(info.st_mode & 0o022)
+        sticky = bool(info.st_mode & stat.S_ISVTX)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != 0
+            or info.st_gid != 0
+            or (writable and not sticky)
+        ):
+            raise OwnerAuthBackupWitnessHold(
+                f"{label} parent directory custody is unsafe"
+            )
+
+
 def _read_root_file(
     path: Path,
     *,
@@ -89,6 +118,7 @@ def _read_root_file(
     try:
         if path.parent.resolve(strict=True) != path.parent:
             raise OwnerAuthBackupWitnessHold(f"{label} parent path is not canonical")
+        _validate_root_directory_chain(path.parent, label=label)
         fd = os.open(
             path,
             os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
