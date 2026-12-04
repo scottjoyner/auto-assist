@@ -409,8 +409,9 @@ If local generation publication succeeds but the remote CAS is interrupted,
 the local record remains intact and the backup command returns HOLD. The
 explicit `anchor` subcommand can reconcile exactly one unanchored generation:
 it requires the selected backup, the passphrase, a matching current local
-owner credential, exact removable-media identity, and an exact confirmation
-token. It never writes to removable media or modifies the TPM. A lost CAS
+owner credential, a successful non-provisioning TPM owner-auth proof, exact
+removable-media identity, and an exact confirmation token. It never writes to
+removable media or modifies TPM NV state. A lost CAS
 response is resolved only by a fresh signed witness read; uncertain outcomes
 remain HOLD. A multi-generation gap or any non-matching predecessor requires
 manual review rather than automatic catch-up.
