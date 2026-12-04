@@ -400,3 +400,16 @@ Independent key custody, source completeness, external witness CAS, physical
 NAS interruption/restart qualification, and production retention remain
 outstanding. The existing 1.01M-key result is specifically a v2 continuity
 benchmark and must not be extrapolated to the new inbox projection path.
+
+
+### Protected inbox key custody entry point
+
+The integrated inbox replica verifier now has a custody-loading entry point.
+It reads the 32-byte inbox key and canonical source/owner/binding record from a
+separate owner-protected directory, validates the binding against the signed
+predecessor, checks key separation from the archive transport identity, and
+applies a separate source authorization callback. The handoff caller no
+longer supplies raw inbox key bytes or source/owner strings. This remains
+same-UID filesystem custody, not independent administration or an external
+witness. The 12-module focused component suite now passes 178 tests in 48.86
+seconds at `d8ab6f0f2ef2c65af94bf53ee80bb4d11e77b6ca`.
