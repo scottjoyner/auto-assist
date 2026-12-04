@@ -1050,6 +1050,29 @@ def anchor_owner_auth_backup(
         raise BackupHold(
             "backup plaintext does not match the current root-only owner credential"
         )
+
+    # The initial bootstrap backup is local-only because the TPM owner auth is
+    # still empty. Before anchoring that generation, prove that the credential
+    # being pinned is now the actual Deathstar TPM owner authorization.
+    try:
+        preflight = read_physical_preflight(TPM_DEVICE)
+        hierarchy = validate_deathstar_tpm_identity(preflight)
+    except CeremonyHold as exc:
+        raise BackupHold(
+            "qualified Deathstar TPM preflight failed; backup generation was not anchored"
+        ) from exc
+    if not hierarchy["owner_auth_set"]:
+        raise BackupHold(
+            "ownerAuthSet is unset; refusing to anchor an owner-auth backup generation"
+        )
+    try:
+        verify_owner_auth_bytes_works(secret, _env(TPM_DEVICE))
+    except CeremonyHold as exc:
+        raise BackupHold(
+            "current owner credential was not proven against the Deathstar TPM; "
+            "backup generation was not anchored"
+        ) from exc
+
     directory_fd, lock_fd = _open_backup_generation_lock()
     try:
         generation_record = _require_current_backup_generation_at(

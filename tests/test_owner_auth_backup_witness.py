@@ -487,3 +487,43 @@ def test_unanchored_sqlite_authority_rejects_backup_witness_scope(tmp_path):
     )
     with pytest.raises(OwnerAuthBackupWitnessHold, match="read failed"):
         witness.read_head()
+
+
+def test_anchor_refuses_unset_tpm_owner_auth_before_advancing_witness(
+    tmp_path, monkeypatch,
+):
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup,
+        "validate_removable_directory",
+        lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
+    )
+    monkeypatch.setattr(backup, "_read_backup_file", lambda path: b"encrypted")
+    monkeypatch.setattr(backup, "decrypt_credential", lambda blob, phrase: b"X" * 32)
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: b"X" * 32)
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: {"read_only": True})
+    monkeypatch.setattr(
+        backup,
+        "validate_deathstar_tpm_identity",
+        lambda preflight: {"owner_auth_set": False},
+    )
+    monkeypatch.setattr(
+        backup,
+        "verify_owner_auth_bytes_works",
+        lambda *args: pytest.fail("must not attempt credential proof when ownerAuthSet is unset"),
+    )
+
+    binding = FakeBinding()
+    witness = make_witness(binding)
+    with pytest.raises(backup.BackupHold, match="ownerAuthSet is unset"):
+        backup.anchor_owner_auth_backup(
+            tmp_path / backup.BACKUP_FILENAME,
+            "serial",
+            "uuid",
+            "passphrase-is-not-used",
+            witness=witness,
+        )
+    assert binding.head is None
