@@ -1041,3 +1041,143 @@ def test_replica_successor_binds_to_fully_audited_custodied_archive(
     assert json.loads(verified.payload_json)["archive_head_sha256"] == anchor["head"]
     first_connection.close()
     second_connection.close()
+
+
+
+def test_replica_successor_rejects_alternate_manifest_lineage(tmp_path):
+    old = b"\x16" + b"a" * 31
+    extra = b"\x16" + b"b" * 31
+    added = b"\x16" + b"c" * 31
+    first_conn, first, first_audit = _build_cold_generation(
+        tmp_path, tmp_path / "original", "original", [old]
+    )
+    _, pinned, witness, _, current = setup()
+    previous = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, previous, pinned_key=pinned)
+
+    fork_conn, fork, _ = _build_cold_generation(
+        tmp_path, tmp_path / "fork", "fork", [old, extra]
+    )
+    next_conn, successor, audit = _build_cold_generation(
+        tmp_path, tmp_path / "fork", "fork-next", [added]
+    )
+    replica = _build_replica_for_cold(tmp_path, successor, "d" * 32)
+    assert replica.previous_manifest_sha256 == fork.manifest_digest_sha256
+    assert replica.previous_manifest_sha256 != first.manifest_digest_sha256
+    proposed = build_successor_payload_from_verified_replica(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+    _validate_successor(
+        verify_signed_receipt(witness.latest, pinned_key=pinned), proposed
+    )
+    assert successor.contains(old)
+    with pytest.raises(QueueUnavailable, match="does not extend witnessed manifest"):
+        verify_and_build_replica_successor(
+            witness.latest,
+            proposed,
+            pinned_key=pinned,
+            previous_partition=first.iter_partition,
+            candidate_partition=successor.iter_partition,
+            index_audit=audit,
+            archive_cursor=10,
+            archive_head_sha256="34" * 32,
+            replica=replica,
+        )
+    for conn in (first_conn, fork_conn, next_conn):
+        conn.close()
+
+
+@pytest.mark.parametrize("forked", [False, True])
+def test_custodied_archive_must_extend_signed_predecessor(
+    tmp_path, queue, forked
+):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+
+    inbox, delivery, source, archive_root = setup_archive(queue)
+    archive = open_archive(source, archive_root)
+    archive.tick()
+    first_anchor = archive.audit()
+    queue.submit("a", "next", "query")
+    inbox.tick(queue)
+    delivery.tick(lambda batch, _: source.accept(batch))
+    archive.tick()
+    anchor = archive.audit()
+    assert anchor["cursor"] > first_anchor["cursor"]
+    reader = GraphArchiveReader(
+        archive_root,
+        source_binding=source.binding,
+        source_key=source.key,
+        key=b"z" * 32,
+        authorize=ALLOW,
+        expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    old = b"\x17" + b"a" * 31
+    added = b"\x17" + b"b" * 31
+    cold_root = tmp_path / "cold"
+    first_conn, first, first_audit = _build_cold_generation(
+        tmp_path, cold_root, "first", [old]
+    )
+    _, pinned, witness, _, current = setup()
+    previous = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=first_anchor["cursor"],
+        archive_head_sha256=(
+            "f" * 64 if forked else first_anchor["head"]
+        ),
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, previous, pinned_key=pinned)
+    next_conn, successor, audit = _build_cold_generation(
+        tmp_path, cold_root, "next", [added]
+    )
+    replica = _build_replica_for_cold(tmp_path, successor, "e" * 32)
+    proposed = build_successor_payload_from_verified_replica(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=audit,
+        archive_cursor=anchor["cursor"],
+        archive_head_sha256=anchor["head"],
+        replica=replica,
+    )
+    def verify():
+        return verify_and_build_replica_successor_from_custodied_archive(
+            witness.latest,
+            proposed,
+            pinned_key=pinned,
+            previous_partition=first.iter_partition,
+            candidate_partition=successor.iter_partition,
+            index_audit=audit,
+            archive_reader=reader,
+            replica=replica,
+        )
+
+    if forked:
+        with pytest.raises(QueueUnavailable, match="does not extend witnessed head"):
+            verify()
+    else:
+        assert verify().payload_json == _canonical(proposed)
+    first_conn.close()
+    next_conn.close()
