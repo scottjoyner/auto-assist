@@ -275,3 +275,27 @@ seconds** across 12 related modules. This includes ten custody-loader cases
 reuse, denied authorization, duplicate JSON, wrong source ID and
 non-normalized owner). Python compilation and `git diff --check` passed. No production keys, source
 records, schemas or retention settings were modified.
+
+
+## Latest inbox-v3 scale and real-NAS qualification
+
+The inbox-specific v3 path now has its own bounded benchmark and evidence
+record in `HEAVY_INBOX_V3_QUALIFICATION_20261203.md`.
+
+At review code head `2382fc90803ce22dfcc636441954eb36554d086f`:
+
+- The expanded 12-module component suite passed **180 tests in 45.93 s**.
+- A 1,000,000-event local run projected 1,000,000 event tombstones and
+  333,333 terminal-task tombstones. Both archive projections, exact
+  continuity checks, local replica read-backs, restores, SQLite integrity
+  checks, and WAL checkpoints passed. Peak RSS was 64.83 MiB.
+- A separate 100,000-event CIFS run published both namespaces to the actual
+  NAS, read back all candidate replica objects, and completed both handoffs.
+- X1-370 independently hashed all 518 NAS object blobs and restored both
+  candidate snapshots from the NAS, verifying 100,000 and 33,333 rows across
+  all 256 partitions with matching content roots.
+
+The million-event run is local-replica qualification. The NAS and cross-host
+qualification is at 100k. Neither run supplies an external monotonic witness,
+proves source-owner completeness for production data, qualifies physical
+power-loss durability, or authorizes production retention/deletion.
