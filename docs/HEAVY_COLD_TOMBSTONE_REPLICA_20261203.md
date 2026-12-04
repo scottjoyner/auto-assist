@@ -94,6 +94,29 @@ and candidate partition streams, and separately validate archive/source-owner
 completeness before signing the replica receipt digest. This replica module
 does not replace either proof.
 
+## Witness checkpoint handoff
+
+The client now exposes
+`build_successor_payload_from_verified_replica()`. It accepts the actual
+`VerifiedColdReplica` result and rejects a mismatch between its receipt
+digest, manifest digest, manifest generation, and the exact cold-manifest
+audit before constructing the witness checkpoint payload. The checkpoint
+therefore carries the replica receipt digest and the matching cold manifest
+identity together.
+
+The focused integration test creates a synthetic exact index, compacts it,
+publishes a real local replica, verifies that replica, and then checks that the
+witness payload contains the matching receipt digest, manifest digest,
+generation, and content root.
+
+This is a client-side binding guard only. The witness implementation is still
+not deployed. Its production `compare_and_swap()` must use witness-owned
+credentials to fetch and independently verify every replica object, validate
+the manifest chain and exact-set continuity against its own previously
+witnessed partition streams, and validate source-owner archive evidence before
+durable CAS and signing. Signing a client-supplied digest without those checks
+would only make the client's claim monotonic, not independently true.
+
 ## Restore
 
 restore_cold_replica() requires both the current manifest digest and the
