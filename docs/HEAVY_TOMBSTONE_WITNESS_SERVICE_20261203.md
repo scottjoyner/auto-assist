@@ -101,7 +101,7 @@ At the PR #684 review candidate:
 
 - New witness-service integration tests: **6 passed**.
 - Expanded 13-module storage/continuity/custody regression: **186 passed in
-  44.89 s**.
+  47.34 s**.
 - Python compilation: PASS.
 - `git diff --check`: PASS.
 
