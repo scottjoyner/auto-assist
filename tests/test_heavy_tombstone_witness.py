@@ -11,7 +11,7 @@ from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
 from assistx.heavy_archive_custody import open_custodied_reader
 from assistx.heavy_graph_delivery import _mac
 from test_heavy_graph_archive import setup as setup_archive, open_archive
-from test_heavy_task_queue import ALLOW
+from test_heavy_task_queue import ALLOW, queue
 from assistx.heavy_tombstone_continuity import (
     verify_and_build_replica_successor,
     verify_and_build_replica_successor_from_custodied_archive,
