@@ -12,6 +12,8 @@ the expected current manifest digest from that external authority.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import os
 import re
@@ -141,6 +143,36 @@ def _fsync_directory(path: Path) -> None:
         raise QueueUnavailable("replica directory fsync failed") from exc
     finally:
         os.close(fd)
+
+
+def _rename_noreplace(source: Path, destination: Path) -> None:
+    """Atomically publish a local restore directory without replacing any path."""
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise QueueUnavailable(
+            "atomic no-replace restore publication is unavailable"
+        ) from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        -100, os.fsencode(source), -100, os.fsencode(destination), 1
+    )
+    if result == 0:
+        return
+    error_number = ctypes.get_errno()
+    if error_number == errno.EEXIST:
+        raise QueueUnavailable("restore destination already exists")
+    cause = OSError(error_number, os.strerror(error_number), str(destination))
+    raise QueueUnavailable(
+        "atomic no-replace restore publication failed"
+    ) from cause
 
 
 def _copy_atomic(
@@ -786,7 +818,7 @@ def restore_cold_replica(
         )
         if destination.exists() or destination.is_symlink():
             raise QueueUnavailable("restore destination appeared during publication")
-        os.rename(stage, destination)
+        _rename_noreplace(stage, destination)
         published = True
         _fsync_directory(parent)
         restored = ColdTombstoneSnapshot.open(
