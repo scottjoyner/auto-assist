@@ -634,10 +634,22 @@ def test_anchor_refuses_removable_backup_change_during_tpm_proof(
         backup, "verify_owner_auth_bytes_works", lambda candidate, env: None
     )
     monkeypatch.setattr(backup, "_env", lambda device: {})
+    events = []
+    record = generation(1, ZERO_DIGEST, "c" * 64)
     monkeypatch.setattr(
         backup,
         "_open_backup_generation_lock",
-        lambda: pytest.fail("changed removable backup must be rejected before witness CAS"),
+        lambda: (events.append("lock") or 10, 11),
+    )
+    monkeypatch.setattr(
+        backup,
+        "_close_backup_generation_lock",
+        lambda directory_fd, lock_fd: events.append("unlock"),
+    )
+    monkeypatch.setattr(
+        backup,
+        "_require_current_backup_generation_at",
+        lambda directory_fd, value, serial, uuid: events.append("local-head") or record,
     )
 
     binding = FakeBinding()
@@ -650,4 +662,5 @@ def test_anchor_refuses_removable_backup_change_during_tpm_proof(
             "test-passphrase",
             witness=witness,
         )
+    assert events == ["lock", "local-head", "unlock"]
     assert binding.head is None
