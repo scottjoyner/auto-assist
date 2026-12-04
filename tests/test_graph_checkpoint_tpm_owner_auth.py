@@ -186,6 +186,12 @@ def test_set_owner_auth_refuses_direct_tpm_device_before_any_operation(monkeypat
         ceremony.set_owner_auth("/dev/tpm0", Path("/unused"))
 
 
+def test_tpm_identity_validation_allows_recovery_after_nv_range_is_occupied():
+    state = report(owner=True, range_clear=False)
+    hierarchy = ceremony.validate_deathstar_tpm_identity(state)
+    assert hierarchy["owner_auth_set"] is True
+
+
 def test_set_owner_auth_refuses_if_owner_auth_is_already_set(tmp_path, monkeypatch):
     auth_file = tmp_path / "owner.auth"
     monkeypatch.setattr(ceremony, "validate_owner_auth_file", lambda path: path)
@@ -313,6 +319,91 @@ def test_set_owner_auth_uses_file_auth_and_verifies_with_transient_primary(
     assert result["lockout_auth_modified"] is False
     assert result["nv_index_modified"] is False
     assert result["secret_contents_recorded"] is False
+
+
+def test_verify_owner_auth_bytes_uses_anonymous_memfd_and_releases_transient(
+    tmp_path, monkeypatch,
+):
+    secret = b"M" * ceremony.AUTH_BYTES
+
+    class TempDirectory:
+        def __init__(self, **kwargs):
+            self.path = tmp_path / "memfd-proof"
+            self.path.mkdir(exist_ok=True)
+
+        def __enter__(self):
+            return str(self.path)
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(ceremony.tempfile, "TemporaryDirectory", TempDirectory)
+    calls = []
+
+    def fake_run(tool, args, env, *, timeout=20, pass_fds=()):
+        calls.append((tool, list(args), tuple(pass_fds)))
+        if tool == "tpm2_createprimary":
+            assert len(pass_fds) == 1
+            fd = pass_fds[0]
+            assert args[args.index("-P") + 1] == f"file:/proc/self/fd/{fd}"
+            with open(f"/proc/self/fd/{fd}", "rb") as credential:
+                assert credential.read() == secret
+            Path(args[args.index("-c") + 1]).write_text("synthetic context")
+        elif tool == "tpm2_getcap":
+            assert args == ["handles-transient"]
+            return b""
+        return b""
+
+    monkeypatch.setattr(ceremony, "_run", fake_run)
+    ceremony.verify_owner_auth_bytes_works(secret, {"TPM2TOOLS_TCTI": "device:/dev/tpmrm0"})
+    assert [call[0] for call in calls] == [
+        "tpm2_getcap", "tpm2_createprimary", "tpm2_getcap"
+    ]
+    fd = calls[1][2][0]
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_tpm_tool_runner_inherits_anonymous_auth_fd(monkeypatch):
+    fd = os.memfd_create("assistx-test-auth", getattr(os, "MFD_CLOEXEC", 0))
+    try:
+        os.write(fd, b"synthetic-auth-fixture")
+        os.lseek(fd, 0, os.SEEK_SET)
+        monkeypatch.setattr(ceremony, "resolve_tpm_tool", lambda *args, **kwargs: sys.executable)
+        script = (
+            "import sys; "
+            "value = open('/proc/self/fd/' + sys.argv[1], 'rb').read(); "
+            "sys.stdout.buffer.write(value)"
+        )
+        output = ceremony._run(
+            "tpm2_createprimary", ["-c", script, str(fd)],
+            {"PATH": os.defpath, "LANG": "C", "LC_ALL": "C"},
+            pass_fds=(fd,),
+        )
+        assert output == b"synthetic-auth-fixture"
+    finally:
+        os.close(fd)
+
+
+def test_verify_owner_auth_bytes_closes_memfd_if_staging_fails(monkeypatch):
+    created = []
+    original_create = os.memfd_create
+
+    def tracked_create(*args, **kwargs):
+        fd = original_create(*args, **kwargs)
+        created.append(fd)
+        return fd
+
+    monkeypatch.setattr(ceremony.os, "memfd_create", tracked_create)
+    monkeypatch.setattr(
+        ceremony.os, "fchmod",
+        lambda *_: (_ for _ in ()).throw(OSError("synthetic fchmod failure")),
+    )
+    with pytest.raises(ceremony.CeremonyHold, match="cannot stage owner authorization"):
+        ceremony.verify_owner_auth_bytes_works(b"M" * ceremony.AUTH_BYTES, {})
+    assert len(created) == 1
+    with pytest.raises(OSError):
+        os.fstat(created[0])
 
 
 def test_verify_owner_auth_refuses_preexisting_transient_objects(tmp_path, monkeypatch):

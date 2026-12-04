@@ -32,7 +32,11 @@ from set_graph_checkpoint_tpm_owner_auth import (  # noqa: E402
     _check_credential_directory,
     _check_host,
     _check_root,
+    _env,
+    read_physical_preflight,
+    validate_deathstar_tpm_identity,
     validate_owner_auth_stat,
+    verify_owner_auth_bytes_works,
 )
 
 MAGIC = b"ASSTX-TPM-OWNER-AUTH-GPG\x01"
@@ -41,6 +45,7 @@ MIN_PASSPHRASE_CHARS = 20
 MAX_PASSPHRASE_BYTES = 1024
 ENCRYPTION_DESCRIPTION = "OpenPGP symmetric AES-256; SHA-512 S2K; MDC integrity"
 BACKUP_FILENAME = "deathstar-owner-auth.gpg"
+TPM_DEVICE = "/dev/tpmrm0"
 BACKUP_CONFIRMATION = "ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB"
 RESTORE_CONFIRMATION = "RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP"
 
@@ -503,7 +508,31 @@ def restore_owner_auth_backup(
     )
     blob = _read_backup_file(backup_file)
     secret = decrypt_credential(blob, passphrase)
-    _write_owner_auth_file(secret)
+
+    file_created = not DEFAULT_AUTH_FILE.exists()
+    if not file_created:
+        existing = _read_owner_auth()
+        if not hmac.compare_digest(secret, existing):
+            raise BackupHold("owner authorization file already exists; refusing overwrite because contents differ")
+
+    try:
+        preflight = read_physical_preflight(TPM_DEVICE)
+        hierarchy = validate_deathstar_tpm_identity(preflight)
+    except CeremonyHold as exc:
+        raise BackupHold("qualified Deathstar TPM preflight failed; owner authorization was not restored") from exc
+    if not hierarchy["owner_auth_set"]:
+        raise BackupHold("ownerAuthSet is unset; this restore path is reserved for post-ceremony credential recovery")
+
+    try:
+        verify_owner_auth_bytes_works(secret, _env(TPM_DEVICE))
+    except CeremonyHold as exc:
+        raise BackupHold(
+            "decrypted credential was not proven against the Deathstar TPM; "
+            "no owner authorization file was created or overwritten"
+        ) from exc
+
+    if file_created:
+        _write_owner_auth_file(secret)
     restored = _read_owner_auth()
     if not hmac.compare_digest(secret, restored):
         raise BackupHold("restored owner authorization failed its in-memory readback check")
@@ -517,6 +546,9 @@ def restore_owner_auth_backup(
         "credential_bytes": AUTH_BYTES,
         "credential_owner": "root:root",
         "credential_mode": "0600",
+        "credential_file_created": file_created,
+        "owner_auth_set": True,
+        "tpm_authentication": "PASS",
         "restore_test": "PASS",
         "secret_contents_recorded": False,
         "media": media,

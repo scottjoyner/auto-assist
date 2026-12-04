@@ -199,7 +199,10 @@ def _env(device: str) -> dict[str, str]:
     }
 
 
-def _run(tool: str, args: list[str], env: dict[str, str], *, timeout: int = 20) -> bytes:
+def _run(
+    tool: str, args: list[str], env: dict[str, str], *, timeout: int = 20,
+    pass_fds: tuple[int, ...] = (),
+) -> bytes:
     try:
         executable = resolve_tpm_tool(tool, label=tool)
     except TPMToolCustodyError as exc:
@@ -212,6 +215,7 @@ def _run(tool: str, args: list[str], env: dict[str, str], *, timeout: int = 20) 
             timeout=timeout,
             check=False,
             close_fds=True,
+            pass_fds=pass_fds,
             env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -245,10 +249,9 @@ def read_physical_preflight(device: str) -> dict:
     }
 
 
-def validate_deathstar_tpm(report: dict, *, expect_owner_auth_set: bool) -> None:
+def validate_deathstar_tpm_identity(report: dict) -> dict:
+    """Validate the qualified Deathstar TPM without requiring an empty NV range."""
     tpm = report["tpm"]
-    if report["status"] != "PASS":
-        raise CeremonyHold("reserved NV application range is not clear")
     if (tpm["family"] != "2.0"
             or tpm["manufacturer"] != EXPECTED_MANUFACTURER
             or tpm["firmware_version_1"] != EXPECTED_FIRMWARE_1
@@ -260,13 +263,20 @@ def validate_deathstar_tpm(report: dict, *, expect_owner_auth_set: bool) -> None
     hierarchy = tpm["hierarchy_auth"]
     if hierarchy is None:
         raise CeremonyHold("TPM hierarchy authorization state is unavailable")
-    if hierarchy["owner_auth_set"] is not expect_owner_auth_set:
-        expected = "set" if expect_owner_auth_set else "unset"
-        raise CeremonyHold(f"ownerAuthSet must be {expected}; refusing an unexpected hierarchy state")
     if not hierarchy["lockout_auth_set"]:
         raise CeremonyHold("lockoutAuthSet is false; refusing owner-auth ceremony")
     if hierarchy["in_lockout"]:
         raise CeremonyHold("TPM is in dictionary-attack lockout; refusing owner-auth ceremony")
+    return hierarchy
+
+
+def validate_deathstar_tpm(report: dict, *, expect_owner_auth_set: bool) -> None:
+    if report["status"] != "PASS":
+        raise CeremonyHold("reserved NV application range is not clear")
+    hierarchy = validate_deathstar_tpm_identity(report)
+    if hierarchy["owner_auth_set"] is not expect_owner_auth_set:
+        expected = "set" if expect_owner_auth_set else "unset"
+        raise CeremonyHold(f"ownerAuthSet must be {expected}; refusing an unexpected hierarchy state")
 
 
 def parse_transient_handles(output: bytes) -> list[str]:
@@ -326,6 +336,62 @@ def verify_owner_auth_works(auth_file: Path, env: dict[str, str]) -> None:
             raise CeremonyHold(
                 "resource manager did not release the transient primary; preserving all TPM handles and holding"
             )
+
+
+def verify_owner_auth_bytes_works(auth: bytes, env: dict[str, str]) -> None:
+    """Prove a candidate auth value with a memory-only fd, before publishing it."""
+    if len(auth) != AUTH_BYTES:
+        raise CeremonyHold("owner authorization proof requires exactly 32 bytes")
+    memfd_create = getattr(os, "memfd_create", None)
+    if memfd_create is None:
+        raise CeremonyHold("anonymous memory-file support is required for safe credential proof")
+    fd = None
+    try:
+        fd = memfd_create("assistx-owner-auth-proof", getattr(os, "MFD_CLOEXEC", 0))
+        os.fchmod(fd, 0o600)
+        view = memoryview(auth)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise CeremonyHold("short write staging owner authorization in anonymous memory")
+            view = view[written:]
+        os.lseek(fd, 0, os.SEEK_SET)
+    except (OSError, CeremonyHold) as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if isinstance(exc, CeremonyHold):
+            raise
+        raise CeremonyHold("cannot stage owner authorization in anonymous memory") from exc
+
+    try:
+        before = read_transient_handles(env)
+        if before:
+            raise CeremonyHold(
+                "TPM already has visible transient objects; refusing to disturb another client"
+            )
+        with tempfile.TemporaryDirectory(
+            prefix="assistx-owner-auth-proof-", dir="/run"
+        ) as directory:
+            context = Path(directory) / "owner-primary.ctx"
+            _run("tpm2_createprimary", [
+                "-C", "owner",
+                "-P", f"file:/proc/self/fd/{fd}",
+                "-G", "ecc",
+                "-g", "sha256",
+                "-c", str(context),
+            ], env, pass_fds=(fd,))
+            if not context.is_file():
+                raise CeremonyHold("owner authorization was accepted but primary context was not created")
+            after = read_transient_handles(env)
+            if after:
+                raise CeremonyHold(
+                    "resource manager did not release the transient primary; preserving all TPM handles and holding"
+                )
+    finally:
+        os.close(fd)
 
 
 def set_owner_auth(device: str, auth_file: Path) -> dict:

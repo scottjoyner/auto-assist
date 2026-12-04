@@ -184,6 +184,27 @@ def test_verify_backup_rejects_different_live_credential(
         backup.verify_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
 
 
+def deathstar_preflight(*, owner=True):
+    return {
+        "status": "HOLD",  # NV application indexes may already be provisioned.
+        "tpm": {
+            "family": "2.0",
+            "manufacturer": "INTC",
+            "firmware_version_1": "0xB0008",
+            "firmware_version_2": "0x320D62",
+            "sha256_supported": True,
+            "required_commands_supported": True,
+            "nv_extend_digest_size_supported": True,
+            "application_range_clear": False,
+            "hierarchy_auth": {
+                "owner_auth_set": owner,
+                "lockout_auth_set": True,
+                "in_lockout": False,
+            },
+        },
+    }
+
+
 def test_restore_backup_creates_missing_root_only_owner_file(
     tmp_path, monkeypatch, root_owned_file_metadata,
 ):
@@ -205,6 +226,12 @@ def test_restore_backup_creates_missing_root_only_owner_file(
         assert stat.S_IMODE(auth_file.parent.stat().st_mode) == 0o700
 
     monkeypatch.setattr(backup, "_check_credential_directory", check_directory)
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
+    proof_calls = []
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works",
+        lambda secret, env: proof_calls.append((secret, env)),
+    )
     monkeypatch.setattr(
         backup, "validate_removable_directory",
         lambda path, serial, uuid, create: {"filesystem": "ext4", "device_bus": "usb"},
@@ -212,9 +239,112 @@ def test_restore_backup_creates_missing_root_only_owner_file(
     report = backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
     assert report["status"] == "PASS"
     assert report["restore_test"] == "PASS"
+    assert report["owner_auth_set"] is True
+    assert report["tpm_authentication"] == "PASS"
+    assert report["credential_file_created"] is True
+    assert proof_calls[0][0] == SOURCE_CREDENTIAL
+    assert proof_calls[0][1]["TPM2TOOLS_TCTI"] == "device:/dev/tpmrm0"
     assert report["secret_contents_recorded"] is False
     assert auth_file.read_bytes() == SOURCE_CREDENTIAL
     assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
+
+
+def test_restore_backup_refuses_when_tpm_owner_auth_is_unset(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
+    auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
+    monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(backup, "validate_removable_directory", lambda *args, **kwargs: {"filesystem": "ext4"})
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight(owner=False))
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works",
+        lambda *args: pytest.fail("must not test or publish a credential when ownerAuthSet is false"),
+    )
+    with pytest.raises(backup.BackupHold, match="ownerAuthSet is unset"):
+        backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
+    assert not auth_file.exists()
+
+
+def test_restore_backup_proves_tpm_acceptance_before_writing_credential(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
+    auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
+    monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(backup, "validate_removable_directory", lambda *args, **kwargs: {"filesystem": "ext4"})
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works",
+        lambda *args: (_ for _ in ()).throw(backup.CeremonyHold("synthetic TPM rejection")),
+    )
+    with pytest.raises(backup.BackupHold, match="no owner authorization file was created"):
+        backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
+    assert not auth_file.exists()
+
+
+def test_restore_backup_rejects_unqualified_tpm_before_writing_credential(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
+    auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
+    monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(backup, "validate_removable_directory", lambda *args, **kwargs: {"filesystem": "ext4"})
+    bad_tpm = deathstar_preflight()
+    bad_tpm["tpm"]["manufacturer"] = "SWTP"
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: bad_tpm)
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works",
+        lambda *args: pytest.fail("must not prove a credential against an unqualified TPM"),
+    )
+    with pytest.raises(backup.BackupHold, match="qualified Deathstar TPM preflight failed"):
+        backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
+    assert not auth_file.exists()
+
+
+def test_restore_backup_is_idempotent_for_matching_existing_credential(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
+    auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
+    auth_file.parent.mkdir(parents=True, mode=0o700)
+    auth_file.write_bytes(SOURCE_CREDENTIAL)
+    auth_file.chmod(0o600)
+    monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(backup, "_check_credential_directory", lambda **kwargs: None)
+    monkeypatch.setattr(backup, "validate_removable_directory", lambda *args, **kwargs: {"filesystem": "ext4"})
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
+    proof_calls = []
+    monkeypatch.setattr(backup, "verify_owner_auth_bytes_works", lambda secret, env: proof_calls.append(secret))
+    report = backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
+    assert report["status"] == "PASS"
+    assert report["credential_file_created"] is False
+    assert proof_calls == [SOURCE_CREDENTIAL]
+    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
 
 
 def test_restore_backup_refuses_to_overwrite_existing_owner_file(
@@ -227,7 +357,7 @@ def test_restore_backup_refuses_to_overwrite_existing_owner_file(
     backup._write_backup_file(target, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
     auth_file = tmp_path / "etc" / "assistx-witness" / "owner.auth"
     auth_file.parent.mkdir(parents=True, mode=0o700)
-    auth_file.write_bytes(bytes(reversed(SOURCE_CREDENTIAL)))
+    auth_file.write_bytes(b"Y" * backup.AUTH_BYTES)
     auth_file.chmod(0o600)
     monkeypatch.setattr(backup, "DEFAULT_AUTH_FILE", auth_file)
     monkeypatch.setattr(backup, "_check_root", lambda: None)
@@ -239,7 +369,7 @@ def test_restore_backup_refuses_to_overwrite_existing_owner_file(
     )
     with pytest.raises(backup.BackupHold, match="already exists; refusing overwrite"):
         backup.restore_owner_auth_backup(target, "serial", "uuid", TEST_PHRASE)
-    assert auth_file.read_bytes() == SOURCE_CREDENTIAL
+    assert auth_file.read_bytes() == b"Y" * backup.AUTH_BYTES
 
 
 def test_restore_backup_rejects_wrong_passphrase_before_creating_owner_file(

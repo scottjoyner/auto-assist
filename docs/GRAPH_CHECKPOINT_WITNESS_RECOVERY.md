@@ -315,9 +315,15 @@ file and directory, then decrypts the bytes read back from the media in memory
 and compares them to the source credential. No plaintext temp file is created.
 The `verify` command performs the same in-memory restore test from a read-only
 mount after the drive has been unmounted and reconnected. The `restore` command
-can recreate a missing owner-auth file from the encrypted backup, but only
-with an exact explicit confirmation; it never overwrites an existing owner
-credential. Keep the backup passphrase in a separate password manager or other
+is reserved for post-ceremony recovery: it requires the qualified Deathstar TPM
+to report `ownerAuthSet=1`, validates TPM identity and lockout state without
+requiring an empty NV application range, and proves the decrypted credential
+against the TPM before publishing it. The proof uses an anonymous memory-backed
+file descriptor passed only to `tpm2_createprimary`; no plaintext credential
+temporary path is created. A matching existing credential is a no-op, while a
+different existing credential is never overwritten. If TPM proof fails, no
+credential file is created. Keep the backup passphrase in a separate password
+manager or other
 independent custody system. Losing both the original credential and this
 passphrase would make the backup unusable.
 
