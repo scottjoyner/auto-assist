@@ -208,8 +208,12 @@ def test_mobile_claim_is_narrowed_to_current_admitted_artifact(monkeypatch, case
     fingerprint = "sha256:chosen"
     handle = mobile._mobile_model_handle({"artifact_fingerprint": fingerprint})
     payload = {"model": "auto/local", "local_only": True, "allow_cloud": False,
+               "messages": [{"role": "user", "content": "synthetic"}], "max_tokens": 32,
+               "temperature": 0.2, "stream": False,
                "allowed_tools": ["terminal"], "allowed_model_aliases": ["auto/local", "auto/code"],
-               "metadata": {"assistx_mobile_model_handle": handle, "assistx_artifact_fingerprint": fingerprint}}
+               "metadata": {"assistx_mobile_model_handle": handle, "assistx_artifact_fingerprint": fingerprint,
+                            "assistx_source": True, "privacy": "local_only", "local_only": True,
+                            "assistx_mobile_request_id": "kmr:" + "b"*32}}
     t = task(None if case == "missing_owner" else OWNER_A)
     t["kind"] = "other" if case == "wrong_kind" else "mobile_model_inference_v1"
     projection = {"generation": 80 if case == "wrong_generation" else 81,
@@ -226,7 +230,9 @@ def test_mobile_claim_is_narrowed_to_current_admitted_artifact(monkeypatch, case
     assert response.status_code == (200 if case == "valid" else 409)
     if case == "valid":
         c = codec.decode(response.json()["token"], audience="auto-router")
-        assert c["mobile_artifact_scope"] == {"model_handle": handle, "artifact_fingerprint": fingerprint}
+        from assistx.mobile_request_digest import WIRE_FIELDS, mobile_request_digest
+        assert c["mobile_artifact_scope"] == {"model_handle": handle, "artifact_fingerprint": fingerprint,
+            "request_sha256": mobile_request_digest({k: payload[k] for k in WIRE_FIELDS})}
         assert c["allowed_model_aliases"] == ["auto/local"]
         assert c["allowed_tools"] == [] and c["allowed_paths"] == []
         assert c["max_attempts"] == 1 and "context" not in c["scopes"]
