@@ -99,6 +99,15 @@ def test_tls_material_rejects_group_writable_parent_and_non_private_key(
         )
 
 
+
+def test_witness_tls_custody_and_handshake_are_validated_before_tpm_authority_open():
+    source = inspect.getsource(witness_service.main)
+    tls_custody = source.index("tls_cert_path = validate_tls_material")
+    tls_handshake = source.index("context.load_cert_chain")
+    authority_open = source.index("authority = SQLiteWitnessAuthority")
+    assert tls_custody < tls_handshake < authority_open
+
+
 def test_witness_systemd_unit_is_tpm_scoped_and_fail_closed():
     text = UNIT.read_text(encoding="utf-8")
     assert "User=graph-witness" in text

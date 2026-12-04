@@ -231,6 +231,11 @@ def main():
         )
     except ValueError as exc:
         parser.error(str(exc))
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(str(tls_cert_path), str(tls_key_path))
+    context.load_verify_locations(cafile=str(client_ca_path))
+    context.verify_mode = ssl.CERT_REQUIRED
+
     authority = SQLiteWitnessAuthority(
         args.directory, allow_tpm_guard=args.tpm_index is not None
     )
@@ -250,10 +255,6 @@ def main():
     server.daemon_threads = True
     server.authority = authority
     server.allowed_clients = fingerprints
-    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    context.load_cert_chain(str(tls_cert_path), str(tls_key_path))
-    context.load_verify_locations(cafile=str(client_ca_path))
-    context.verify_mode = ssl.CERT_REQUIRED
     server.socket = context.wrap_socket(server.socket, server_side=True)
     try:
         server.serve_forever(poll_interval=0.25)
