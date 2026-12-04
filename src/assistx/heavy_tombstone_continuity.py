@@ -201,3 +201,54 @@ def verify_and_build_replica_successor(
         payload_json=rebuilt_json,
         payload_sha256=hashlib.sha256(rebuilt_json).hexdigest(),
     )
+
+
+def verify_and_build_replica_successor_from_custodied_archive(
+    previous_receipt_raw: bytes,
+    candidate_payload: Mapping[str, Any],
+    *,
+    pinned_key: PinnedWitnessKey,
+    previous_partition: PartitionReader,
+    candidate_partition: PartitionReader,
+    index_audit: Mapping[str, Any],
+    archive_reader,
+    replica: VerifiedColdReplica,
+) -> VerifiedReplicaSuccessor:
+    """Bind replica continuity to a fully audited, separately anchored archive.
+
+    archive_reader must be a GraphArchiveReader opened from independently
+    pinned archive custody (for example, open_custodied_reader()). Its complete
+    trusted prefix is audited before and after the key/replica handoff. The
+    witness service must still independently fetch and validate this evidence;
+    this client wrapper does not prove source-owner completeness or admin
+    separation.
+    """
+    from .heavy_graph_restore import GraphArchiveReader
+
+    if not isinstance(archive_reader, GraphArchiveReader):
+        raise QueueUnavailable("custodied graph archive reader required")
+    before = archive_reader.audit()
+    if (
+        not isinstance(before, Mapping)
+        or before.get("status") != "verified"
+        or type(before.get("cursor")) is not int
+        or not isinstance(before.get("head"), str)
+        or before["cursor"] != archive_reader.cursor
+        or before["head"] != archive_reader.head
+    ):
+        raise QueueUnavailable("custodied archive audit identity invalid")
+    verified = verify_and_build_replica_successor(
+        previous_receipt_raw,
+        candidate_payload,
+        pinned_key=pinned_key,
+        previous_partition=previous_partition,
+        candidate_partition=candidate_partition,
+        index_audit=index_audit,
+        archive_cursor=before["cursor"],
+        archive_head_sha256=before["head"],
+        replica=replica,
+    )
+    after = archive_reader.audit()
+    if dict(after) != dict(before):
+        raise QueueUnavailable("custodied archive changed during checkpoint handoff")
+    return verified
