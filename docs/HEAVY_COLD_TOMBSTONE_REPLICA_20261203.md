@@ -413,3 +413,14 @@ longer supplies raw inbox key bytes or source/owner strings. This remains
 same-UID filesystem custody, not independent administration or an external
 witness. The 12-module focused component suite now passes 178 tests in 48.86
 seconds at `d8ab6f0f2ef2c65af94bf53ee80bb4d11e77b6ca`.
+
+
+### Signed key-epoch pinning
+
+The canonical inbox custody identity now also records the key epoch. The
+loader compares source ID, normalized owner, binding, and epoch to the
+verified signed predecessor before returning the key to the handoff. A
+mismatched epoch is rejected; actual key rotation remains a separately
+reviewed migration and is not inferred from a changed file. The refreshed
+12-module component suite passed 179 tests in 41.96 seconds on X1-370 at
+`aa256bb4e7abb61662b1e233c91daf7fab6f8814`.
