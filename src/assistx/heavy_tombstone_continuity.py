@@ -1017,6 +1017,7 @@ def verify_inbox_replica_handoff_from_custody(
     identity = open_custodied_inbox_identity(
         inbox_custody_root,
         expected_binding=current.payload["binding"],
+        expected_key_epoch=current.payload["key_epoch"],
         archive_reader=archive_reader,
         authorize=authorize_inbox,
     )
