@@ -19,10 +19,12 @@ from typing import Any, Mapping, Protocol
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .heavy_cold_tombstone_replica import VerifiedColdReplica
 from .heavy_task_queue import QueueUnavailable
 
 _RECEIPT_SCHEMA = "heavy-tombstone-witness-receipt.v1"
-_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v2"
+_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v3"
+_ZERO = "0" * 64
 _PARTITIONS = 256
 _MAX_COUNTER = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -43,6 +45,8 @@ _PAYLOAD_FIELDS = frozenset(
         "content_root_sha256",
         "archive_cursor",
         "archive_head_sha256",
+        "retention_cursor",
+        "retention_head_sha256",
         "replica_receipt_sha256",
         "cold_manifest_generation",
         "cold_manifest_sha256",
@@ -133,6 +137,10 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
         or payload["archive_cursor"] < 0
         or payload["archive_cursor"] > _MAX_COUNTER
         or not _is_digest(payload["archive_head_sha256"])
+        or type(payload["retention_cursor"]) is not int
+        or not 0 <= payload["retention_cursor"] <= payload["archive_cursor"]
+        or not _is_digest(payload["retention_head_sha256"])
+        or ((payload["retention_cursor"] == 0) != (payload["retention_head_sha256"] == _ZERO))
         or not _is_digest(payload["replica_receipt_sha256"])
         or not _is_digest(payload["content_root_sha256"])
     ):
@@ -241,7 +249,15 @@ class MonotonicCheckpointWitness(Protocol):
         expected_receipt_sha256: str,
         payload: Mapping[str, Any],
     ) -> bytes:
-        """Atomically persist and return the witness-signed successor receipt."""
+        """Atomically persist and return the witness-signed successor receipt.
+
+        A production implementation must independently fetch the replica using
+        witness-owned credentials; verify the receipt digest, every object,
+        manifest ancestry and partition root; run exact-set continuity against
+        its own prior witnessed partition streams; and validate source-owner
+        archive evidence before performing durable CAS and signing. It must not
+        treat client-supplied counts or digests as evidence by themselves.
+        """
 
 
 def verify_signed_receipt(
@@ -315,6 +331,17 @@ def _validate_successor(
             "archive advancement lacks a new head or replica receipt"
         )
 
+    if candidate["retention_cursor"] < previous["retention_cursor"]:
+        raise QueueUnavailable("retention cursor regressed")
+    if candidate["retention_cursor"] == previous["retention_cursor"] and (
+        candidate["retention_head_sha256"] != previous["retention_head_sha256"]
+    ):
+        raise QueueUnavailable("retention head changed without cursor advancement")
+    if candidate["retention_cursor"] > previous["retention_cursor"] and (
+        candidate["retention_head_sha256"] == previous["retention_head_sha256"]
+    ):
+        raise QueueUnavailable("retention cursor advanced without boundary change")
+
     old_counts = previous["partition_counts"]
     new_counts = candidate["partition_counts"]
     old_roots = previous["partition_roots_sha256"]
@@ -366,7 +393,11 @@ def build_successor_payload(
     archive_head_sha256: str,
     replica_receipt_sha256: str,
 ) -> dict[str, Any]:
-    """Bind an exact index audit and verified archive/replica digests to next head."""
+    """Bind an exact index audit and caller-supplied evidence digests to next head.
+
+    The external witness service, not this client-side builder, must fetch and
+    independently validate the archive and replica evidence before signing.
+    """
     previous = current.payload
     if (
         namespace != previous["namespace"]
@@ -403,6 +434,15 @@ def build_successor_payload(
         or index_audit["rows"] > _MAX_COUNTER
     ):
         raise QueueUnavailable("partition audit row count invalid")
+    retention_cursor = index_audit.get("retention_cursor")
+    retention_head_sha256 = index_audit.get("retention_head_sha256")
+    if (
+        type(retention_cursor) is not int
+        or not 0 <= retention_cursor <= archive_cursor
+        or not _is_digest(retention_head_sha256)
+        or ((retention_cursor == 0) != (retention_head_sha256 == _ZERO))
+    ):
+        raise QueueUnavailable("exact retention boundary audit required")
     cold_manifest_digest = index_audit.get("manifest_sha256")
     cold_manifest_generation = index_audit.get("manifest_generation")
     if (
@@ -431,12 +471,64 @@ def build_successor_payload(
         "content_root_sha256": index_audit.get("content_root_sha256"),
         "archive_cursor": archive_cursor,
         "archive_head_sha256": archive_head_sha256,
+        "retention_cursor": retention_cursor,
+        "retention_head_sha256": retention_head_sha256,
         "replica_receipt_sha256": replica_receipt_sha256,
         "cold_manifest_generation": cold_manifest_generation,
         "cold_manifest_sha256": cold_manifest_digest,
     }
     return _validate_payload(payload)
 
+
+
+def build_successor_payload_from_verified_replica(
+    current: VerifiedWitnessReceipt,
+    *,
+    namespace: str,
+    binding: str,
+    key_epoch: str,
+    index_audit: Mapping[str, Any],
+    archive_cursor: int,
+    archive_head_sha256: str,
+    replica: VerifiedColdReplica,
+) -> dict[str, Any]:
+    """Bind a locally verified replica to the exact cold manifest audit.
+
+    This prevents accidental manifest/receipt mix-ups in the client. It does
+    not attest that the witness has independently fetched the replica; the
+    witness-side CAS implementation must perform that independent validation.
+    """
+    if not isinstance(replica, VerifiedColdReplica):
+        raise QueueUnavailable("verified cold replica result required")
+    if (
+        not _is_digest(replica.receipt_sha256)
+        or not _is_digest(replica.manifest_sha256)
+        or type(replica.manifest_generation) is not int
+        or not 0 <= replica.manifest_generation <= _MAX_COUNTER
+        or not _is_digest(replica.content_root_sha256)
+        or type(replica.object_count) is not int
+        or replica.object_count < 1
+        or type(replica.total_bytes) is not int
+        or replica.total_bytes < 0
+    ):
+        raise QueueUnavailable("verified cold replica metadata invalid")
+    if (
+        not isinstance(index_audit, Mapping)
+        or index_audit.get("manifest_sha256") != replica.manifest_sha256
+        or index_audit.get("manifest_generation") != replica.manifest_generation
+        or index_audit.get("content_root_sha256") != replica.content_root_sha256
+    ):
+        raise QueueUnavailable("verified replica differs from cold manifest audit")
+    return build_successor_payload(
+        current,
+        namespace=namespace,
+        binding=binding,
+        key_epoch=key_epoch,
+        index_audit=index_audit,
+        archive_cursor=archive_cursor,
+        archive_head_sha256=archive_head_sha256,
+        replica_receipt_sha256=replica.receipt_sha256,
+    )
 
 def verify_index_audit_matches_receipt(
     index_audit: Mapping[str, Any],
@@ -484,6 +576,8 @@ def verify_index_audit_matches_receipt(
         or counts != payload["partition_counts"]
         or dict(roots) != payload["partition_roots_sha256"]
         or index_audit.get("content_root_sha256") != payload["content_root_sha256"]
+        or index_audit.get("retention_cursor") != payload["retention_cursor"]
+        or index_audit.get("retention_head_sha256") != payload["retention_head_sha256"]
         or manifest_digest != payload["cold_manifest_sha256"]
         or manifest_generation != payload["cold_manifest_generation"]
     ):

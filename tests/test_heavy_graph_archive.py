@@ -65,3 +65,27 @@ def test_archive_segment_bound_and_exact_replay(queue):
     while d.pending(limit=1):d.tick(lambda b,_:s.accept(b),limit=1)
     a=open_archive(s,root);assert a.tick()['cursor']==16;assert a.tick()['cursor']==32;assert a.tick()['cursor']==43
     assert a.tick()['status']=='idle' and a.audit()['segments']==3 and s.health()['events']==43
+
+
+def test_reader_segments_with_evidence_matches_verified_chain(queue):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+
+    i, d, s, root = setup(queue)
+    archive = open_archive(s, root)
+    assert archive.tick()["cursor"] == 3
+    queue.submit("a", "next", "query")
+    i.tick(queue)
+    d.tick(lambda batch, _: s.accept(batch))
+    assert archive.tick()["cursor"] == 4
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        root, source_binding=s.binding, source_key=s.key,
+        key=b"z" * 32, authorize=ALLOW,
+        expected_cursor=anchor["cursor"], expected_head=anchor["head"],
+    )
+    evidence = list(reader.segments_with_evidence())
+    replay = list(reader.segments())
+    assert [item[0] for item in evidence] == replay
+    assert [(item[1], item[2]) for item in evidence] == [(0, 3), (3, 4)]
+    assert evidence[-1][3] == anchor["head"]
+    assert reader.audit()["cursor"] == anchor["cursor"]

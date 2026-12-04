@@ -50,8 +50,8 @@ class GraphArchiveReader:
             yield c;self._check();c.commit()
         except BaseException:c.rollback();raise
         finally:c.close()
-    def segments(self,*,after=0,previous=ZERO):
-        """Stream a pinned prefix or suffix from an independently trusted boundary."""
+    def segments_with_evidence(self,*,after=0,previous=ZERO):
+        """Stream verified segments with their authenticated sealed boundaries."""
         if type(after) is not int or not 0<=after<=self.cursor or not isinstance(previous,str) or not _HEX.fullmatch(previous) or (after==0)!=(previous==ZERO):raise ValueError('invalid archive boundary')
         with self._snapshot() as c:
             if after:
@@ -70,8 +70,14 @@ class GraphArchiveReader:
                     if len({e['event_id'] for e in q['events']})!=len(q['events']):raise QueueUnavailable('duplicate archived event')
                     cursor=q['through']
                 if cursor>self.cursor or p!=self._payload(start,previous,batches) or (row['start_after'],row['through'],row['previous'],row['digest'])!=(start,cursor,previous,digest):raise QueueUnavailable('archive segment chain mismatch')
-                previous=digest;self._check();yield batches
+                previous=digest;self._check();yield batches,start,cursor,digest
             if (cursor,previous)!=(self.cursor,self.head):raise QueueUnavailable('archive trusted prefix incomplete')
+
+    def segments(self,*,after=0,previous=ZERO):
+        """Stream a pinned prefix or suffix from an independently trusted boundary."""
+        for batches,_,_,_ in self.segments_with_evidence(after=after,previous=previous):
+            yield batches
+
     def audit(self):
         n=0;count=0
         for batches in self.segments():n+=1;count+=len(batches)

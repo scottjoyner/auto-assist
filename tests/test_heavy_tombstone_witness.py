@@ -8,6 +8,17 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from assistx.heavy_partitioned_tombstone import PartitionedExactTombstoneIndex
+from assistx.heavy_archive_custody import open_custodied_reader
+from assistx.heavy_graph_delivery import _mac
+from test_heavy_graph_archive import setup as setup_archive, open_archive
+from test_heavy_task_queue import ALLOW, queue
+from assistx.heavy_tombstone_continuity import (
+    verify_and_build_replica_successor,
+    verify_and_build_replica_successor_from_custodied_archive,
+    verify_staging_archive_projection,
+)
+from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
+from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
 from assistx.heavy_task_queue import QueueUnavailable
 from assistx.heavy_tombstone_witness import (
     PinnedWitnessKey,
@@ -15,6 +26,7 @@ from assistx.heavy_tombstone_witness import (
     _content_root_sha256,
     _validate_successor,
     build_successor_payload,
+    build_successor_payload_from_verified_replica,
     publish_successor,
     verify_index_audit_matches_receipt,
     verify_local_checkpoint_is_latest,
@@ -26,6 +38,7 @@ BINDING = "ab" * 32
 KEY_EPOCH = "cd" * 32
 ARCHIVE_HEAD = "ef" * 32
 REPLICA_RECEIPT = "12" * 32
+ZERO = "0" * 64
 
 
 def audit_for(keys):
@@ -61,12 +74,40 @@ def audit_for(keys):
         "external_monotonic_anchor": False,
         "exact": True,
         "false_positive_possible": False,
+        "retention_cursor": len(keys),
+        "retention_head_sha256": (
+            ZERO
+            if not keys
+            else hashlib.sha256(
+                b"synthetic-retention-head.v1\\0" + b"".join(sorted(keys))
+            ).hexdigest()
+        ),
     }
 
 
-def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
+def with_retention_boundary(audit, *, cursor=None, head=None):
+    if cursor is None:
+        cursor = audit["rows"]
+    if head is None:
+        head = (
+            ZERO
+            if cursor == 0
+            else hashlib.sha256(
+                b"synthetic-retention-head.v1\\0"
+                + str(cursor).encode("ascii")
+                + bytes.fromhex(audit["content_root_sha256"])
+            ).hexdigest()
+        )
+    audit["retention_cursor"] = cursor
+    audit["retention_head_sha256"] = head
+    return audit
+
+
+def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=None):
+    if archive_cursor is None:
+        archive_cursor = audit["retention_cursor"]
     return {
-        "schema": "heavy-tombstone-checkpoint.v2",
+        "schema": "heavy-tombstone-checkpoint.v3",
         "namespace": NAMESPACE,
         "binding": BINDING,
         "key_epoch": KEY_EPOCH,
@@ -80,7 +121,9 @@ def payload_from_audit(audit, *, sequence=0, previous=None, archive_cursor=0):
         "partition_roots_sha256": audit["partition_roots_sha256"],
         "content_root_sha256": audit["content_root_sha256"],
         "archive_cursor": archive_cursor,
-        "archive_head_sha256": ARCHIVE_HEAD,
+        "archive_head_sha256": ZERO if archive_cursor == 0 else ARCHIVE_HEAD,
+        "retention_cursor": audit["retention_cursor"],
+        "retention_head_sha256": audit["retention_head_sha256"],
         "replica_receipt_sha256": REPLICA_RECEIPT,
         "cold_manifest_generation": None,
         "cold_manifest_sha256": None,
@@ -262,7 +305,7 @@ def mutate_partition_counts(payload):
         (lambda p: p.update(key_epoch="02" * 32), "successor"),
         (
             lambda p: p.update(archive_cursor=0, archive_head_sha256="03" * 32),
-            "archive head",
+            "payload fields invalid",
         ),
         (mutate_partition_counts, "partition content changed"),
     ],
@@ -287,6 +330,7 @@ def test_rejects_partition_count_decrease_and_same_count_set_change():
         publish_successor(witness, lower, pinned_key=key)
 
     replacement = candidate(committed, [b"\x04" + b"f" * 31], archive_cursor=11)
+    replacement["retention_head_sha256"] = committed.payload["retention_head_sha256"]
     with pytest.raises(QueueUnavailable, match="partition content changed"):
         publish_successor(witness, replacement, pinned_key=key)
 
@@ -384,7 +428,7 @@ def test_builder_consumes_partitioned_index_audit_shape():
     index.bind(connection, binding=BINDING)
     index.insert_many(connection, [b"\x0a" + b"m" * 31, b"\xf0" + b"n" * 31])
     connection.commit()
-    audit = index.audit(connection)
+    audit = with_retention_boundary(index.audit(connection))
     _, key, witness, _, current = setup()
     payload = build_successor_payload(
         current,
@@ -464,7 +508,7 @@ def test_witness_receipt_binds_cold_manifest_and_detects_local_manifest_rollback
         tmp_path / "cold", index, connection, key_epoch=KEY_EPOCH
     )
     connection.commit()
-    audit = cold.audit()
+    audit = with_retention_boundary(cold.audit())
 
     _, key, witness, _, current = setup()
     payload = build_successor_payload(
@@ -504,7 +548,7 @@ def test_witness_rejects_cold_manifest_generation_rollback(tmp_path):
         tmp_path / "cold", first_index, first_connection, key_epoch=KEY_EPOCH
     )
     first_connection.commit()
-    first_audit = first_cold.audit()
+    first_audit = with_retention_boundary(first_cold.audit())
 
     _, key, witness, _, current = setup()
     first_payload = build_successor_payload(
@@ -527,7 +571,7 @@ def test_witness_rejects_cold_manifest_generation_rollback(tmp_path):
         tmp_path / "cold", delta_index, delta_connection, key_epoch=KEY_EPOCH
     )
     delta_connection.commit()
-    second_audit = second_cold.audit()
+    second_audit = with_retention_boundary(second_cold.audit())
     second_payload = build_successor_payload(
         first_receipt,
         namespace=NAMESPACE,
@@ -691,3 +735,909 @@ def test_exact_continuity_reads_real_cold_snapshots(tmp_path):
     assert proof.added_rows == 1
     first_conn.close()
     second_conn.close()
+
+
+def test_builder_binds_actual_verified_replica_receipt_to_witness_payload(
+    tmp_path,
+):
+    keys = [b"\x11" + b"r" * 31, b"\x21" + b"s" * 31]
+    connection, index = make_cold_source(tmp_path / "source.db", keys)
+    connection.execute("BEGIN")
+    cold = compact_partitioned_index_to_cold(
+        tmp_path / "cold", index, connection, key_epoch=KEY_EPOCH
+    )
+    connection.commit()
+    audit = with_retention_boundary(cold.audit())
+    connection.close()
+
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    replica = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="6" * 32,
+    )
+    _, key, witness, _, current = setup()
+    payload = build_successor_payload_from_verified_replica(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+
+    assert payload["replica_receipt_sha256"] == replica.receipt_sha256
+    assert payload["cold_manifest_sha256"] == replica.manifest_sha256
+    assert payload["cold_manifest_generation"] == replica.manifest_generation
+    assert payload["content_root_sha256"] == replica.content_root_sha256
+
+    committed = publish_successor(witness, payload, pinned_key=key)
+    assert committed.payload["replica_receipt_sha256"] == replica.receipt_sha256
+
+    mismatched_audit = dict(audit)
+    mismatched_audit["manifest_sha256"] = "ff" * 32
+    with pytest.raises(QueueUnavailable, match="differs from cold manifest audit"):
+        build_successor_payload_from_verified_replica(
+            committed,
+            namespace=NAMESPACE,
+            binding=BINDING,
+            key_epoch=KEY_EPOCH,
+            index_audit=mismatched_audit,
+            archive_cursor=10,
+            archive_head_sha256="34" * 32,
+            replica=replica,
+        )
+
+
+
+def _build_cold_generation(tmp_path, cold_root, name, keys):
+    connection, index = make_cold_source(tmp_path / f"{name}.db", keys)
+    connection.execute("BEGIN")
+    cold = compact_partitioned_index_to_cold(
+        cold_root, index, connection, key_epoch=KEY_EPOCH
+    )
+    connection.commit()
+    return connection, cold, with_retention_boundary(cold.audit())
+
+
+def _build_replica_for_cold(tmp_path, cold, replica_id):
+    replica_root = tmp_path / f"nas-{replica_id}"
+    replica_root.mkdir()
+    return replicate_cold_snapshot(
+        cold.root,
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id=replica_id,
+    )
+
+
+def test_verified_replica_successor_combines_real_cold_stream_continuity(
+    tmp_path,
+):
+    old_key = b"\x12" + b"o" * 31
+    added_key = b"\x12" + b"a" * 31
+    cold_root = tmp_path / "cold"
+    first_connection, first, first_audit = _build_cold_generation(
+        tmp_path, cold_root, "first", [old_key]
+    )
+
+    _, pinned, witness, _, current = setup()
+    first_payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, first_payload, pinned_key=pinned)
+
+    second_connection, second, second_audit = _build_cold_generation(
+        tmp_path, cold_root, "second", [old_key, added_key]
+    )
+    replica = _build_replica_for_cold(
+        tmp_path, second, "a" * 32
+    )
+    proposed = build_successor_payload_from_verified_replica(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=second_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+
+    verified = verify_and_build_replica_successor(
+        witness.latest,
+        proposed,
+        pinned_key=pinned,
+        previous_partition=first.iter_partition,
+        candidate_partition=second.iter_partition,
+        index_audit=second_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+    assert verified.continuity.previous_rows == 1
+    assert verified.continuity.candidate_rows == 2
+    assert verified.continuity.added_rows == 1
+    assert verified.payload_json == _canonical(proposed)
+    assert verified.payload_sha256 == hashlib.sha256(
+        verified.payload_json
+    ).hexdigest()
+    first_connection.close()
+    second_connection.close()
+
+
+def test_verified_replica_successor_rejects_growth_that_replaces_old_key(
+    tmp_path,
+):
+    old_key = b"\x13" + b"o" * 31
+    replacement_a = b"\x13" + b"a" * 31
+    replacement_b = b"\x13" + b"b" * 31
+    cold_root = tmp_path / "cold"
+    first_connection, first, first_audit = _build_cold_generation(
+        tmp_path, cold_root, "first", [old_key]
+    )
+
+    _, pinned, witness, _, current = setup()
+    first_payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, first_payload, pinned_key=pinned)
+
+    second_connection, second, second_audit = _build_cold_generation(
+        tmp_path,
+        cold_root,
+        "replacement",
+        [old_key, replacement_a, replacement_b],
+    )
+    replica = _build_replica_for_cold(
+        tmp_path, second, "b" * 32
+    )
+
+    # Model a compromised/corrupt candidate audit that substitutes two new
+    # keys for the old key while claiming the real replica receipt and the
+    # real next manifest generation. The cold snapshot itself remains intact.
+    substituted_audit = audit_for([replacement_a, replacement_b])
+    substituted_audit["manifest_generation"] = second_audit["manifest_generation"]
+    substituted_audit["manifest_sha256"] = second_audit["manifest_sha256"]
+    proposed = build_successor_payload(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=substituted_audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica_receipt_sha256=replica.receipt_sha256,
+    )
+
+    # The ordinary monotonic builder accepts net growth; the combined handoff
+    # must reject it because the predecessor's exact key disappeared.
+    assert proposed["tombstone_count"] == 2
+    with pytest.raises(QueueUnavailable, match="removed a prior tombstone"):
+        verify_and_build_replica_successor(
+            witness.latest,
+            proposed,
+            pinned_key=pinned,
+            previous_partition=first.iter_partition,
+            candidate_partition=partition_reader(
+                [replacement_a, replacement_b]
+            ),
+            index_audit=second_audit,
+            archive_cursor=10,
+            archive_head_sha256="34" * 32,
+            replica=replica,
+        )
+    first_connection.close()
+    second_connection.close()
+
+
+
+def test_replica_successor_binds_to_fully_audited_custodied_archive(
+    tmp_path, queue
+):
+    inbox, delivery, source, archive_root = setup_archive(queue)
+    archive = open_archive(source, archive_root)
+    archive.tick()
+    first_anchor = archive.audit()
+    queue.submit('a', 'archive-boundary-1', 'query')
+    queue.submit('a', 'archive-boundary-2', 'query')
+    inbox.tick(queue)
+    while delivery.pending():
+        delivery.tick(lambda batch, _: source.accept(batch))
+    archive.tick()
+    anchor = archive.audit()
+    assert anchor['cursor'] == first_anchor['cursor'] + 2
+
+    custody_root = tmp_path / "archive-custody"
+    custody_root.mkdir(mode=0o700)
+    archive_key = b"z" * 32
+    anchor_payload = {
+        "schema": "heavy-archive-anchor.v1",
+        "source_binding": source.binding,
+        "cursor": anchor["cursor"],
+        "head": anchor["head"],
+    }
+    anchor_raw = _canonical(
+        {
+            "payload": anchor_payload,
+            "mac": _mac(archive_key, "heavy-archive-anchor.v1", anchor_payload),
+        }
+    )
+    for name, data in (
+        ("transport.key", source.key),
+        ("archive.key", archive_key),
+        ("anchor.json", anchor_raw),
+    ):
+        path = custody_root / name
+        path.write_bytes(data)
+        path.chmod(0o600)
+    archive_reader = open_custodied_reader(
+        archive_root,
+        custody_root,
+        source_binding=source.binding,
+        expected_anchor_sha256=hashlib.sha256(anchor_raw).hexdigest(),
+        authorize=ALLOW,
+    )
+
+    old_key = b"\x14" + b"o" * 31
+    added_key = b"\x14" + b"a" * 31
+    cold_root = tmp_path / "cold"
+    first_connection, first, first_audit = _build_cold_generation(
+        tmp_path, cold_root, "archive-first", [old_key]
+    )
+    first_audit = with_retention_boundary(first_audit, cursor=first_anchor['cursor'], head=first_anchor['head'])
+    _, pinned, witness, _, current = setup()
+    first_payload = build_successor_payload(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=first_audit,
+        archive_cursor=first_anchor["cursor"],
+        archive_head_sha256=first_anchor["head"],
+        replica_receipt_sha256="56" * 32,
+    )
+    publish_successor(witness, first_payload, pinned_key=pinned)
+
+    second_connection, second, second_audit = _build_cold_generation(
+        tmp_path, cold_root, "archive-second", [old_key, added_key]
+    )
+    second_audit = with_retention_boundary(second_audit, cursor=anchor["cursor"], head=anchor["head"])
+    replica = _build_replica_for_cold(tmp_path, second, "c" * 32)
+    proposed = build_successor_payload_from_verified_replica(
+        verify_signed_receipt(witness.latest, pinned_key=pinned),
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=second_audit,
+        archive_cursor=anchor["cursor"],
+        archive_head_sha256=anchor["head"],
+        replica=replica,
+    )
+
+    verified = verify_and_build_replica_successor_from_custodied_archive(
+        witness.latest,
+        proposed,
+        pinned_key=pinned,
+        previous_partition=first.iter_partition,
+        candidate_partition=second.iter_partition,
+        index_audit=second_audit,
+        archive_reader=archive_reader,
+        replica=replica,
+    )
+    assert verified.continuity.previous_rows == 1
+    assert verified.continuity.candidate_rows == 2
+    assert json.loads(verified.payload_json)["archive_cursor"] == anchor["cursor"]
+    assert json.loads(verified.payload_json)["archive_head_sha256"] == anchor["head"]
+    assert json.loads(verified.payload_json)["retention_cursor"] == anchor["cursor"]
+    for cursor, head, error in (
+        (first_anchor["cursor"] + 1, "91" * 32, "not a sealed boundary"),
+        (anchor["cursor"], "92" * 32, "conflicting archive boundary"),
+    ):
+        bad = dict(proposed, retention_cursor=cursor, retention_head_sha256=head)
+        with pytest.raises(QueueUnavailable, match=error):
+            verify_and_build_replica_successor_from_custodied_archive(
+                witness.latest, bad, pinned_key=pinned,
+                previous_partition=first.iter_partition,
+                candidate_partition=second.iter_partition,
+                index_audit=second_audit, archive_reader=archive_reader,
+                replica=replica,
+            )
+    first_connection.close()
+    second_connection.close()
+
+
+def test_v3_requires_explicit_retention_boundary():
+    _, _, _, _, current = setup()
+    audit = audit_for([])
+    del audit["retention_cursor"]
+    with pytest.raises(QueueUnavailable, match="retention boundary audit required"):
+        build_successor_payload(
+            current, namespace=NAMESPACE, binding=BINDING, key_epoch=KEY_EPOCH,
+            index_audit=audit, archive_cursor=10, archive_head_sha256="34" * 32,
+            replica_receipt_sha256="56" * 32,
+        )
+
+
+def test_v3_rejects_retention_rollback_and_head_substitution():
+    _, pinned, witness, _, current = setup()
+    key = b"\x15" + b"a" * 31
+    committed = publish_successor(witness, candidate(current, [key]), pinned_key=pinned)
+    proposed = candidate(committed, [key, b"\x15" + b"b" * 31], archive_cursor=11)
+    regressed = dict(proposed, retention_cursor=0, retention_head_sha256=ZERO)
+    with pytest.raises(QueueUnavailable, match="retention cursor regressed"):
+        publish_successor(witness, regressed, pinned_key=pinned)
+    changed = dict(proposed, retention_cursor=1, retention_head_sha256="fa" * 32)
+    with pytest.raises(QueueUnavailable, match="retention head changed"):
+        publish_successor(witness, changed, pinned_key=pinned)
+    assert witness.cas_calls == 1
+
+
+
+def test_staging_archive_projection_exact_keys_and_rejects_substitution(tmp_path, queue):
+    _, _, source, archive_root = setup_archive(queue)
+    archive = open_archive(source, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    reader = GraphArchiveReader(
+        archive_root, source_binding=source.binding, source_key=source.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    keys = []
+    for batches in reader.segments():
+        for batch in batches:
+            for event in batch["payload"]["events"]:
+                keys.append(source._retired_node_key("transition:" + event["event_id"]))
+                if "artifact_ref" in event:
+                    keys.append(source._retired_node_key("artifact:" + event["artifact_ref"]))
+
+    def proposal(items):
+        index = PartitionedExactTombstoneIndex("staging_retired_node")
+        with sqlite3.connect(":memory:") as db:
+            db.execute("BEGIN")
+            index.bind(db, binding=source.binding)
+            index.insert_many(db, items)
+            audit = index.audit(db)
+        return {
+            "schema": "heavy-tombstone-checkpoint.v3",
+            "namespace": "staging_retired_node",
+            "binding": source.binding,
+            "key_epoch": KEY_EPOCH,
+            "sequence": 0,
+            "previous_receipt_sha256": None,
+            "partition_count": 256,
+            "tombstone_count": audit["rows"],
+            "partition_counts": {
+                f"{i:02x}": audit["partition_rows"].get(i, 0) for i in range(256)
+            },
+            "partition_roots_sha256": audit["partition_roots_sha256"],
+            "content_root_sha256": audit["content_root_sha256"],
+            "archive_cursor": anchor["cursor"],
+            "archive_head_sha256": anchor["head"],
+            "retention_cursor": anchor["cursor"],
+            "retention_head_sha256": anchor["head"],
+            "replica_receipt_sha256": REPLICA_RECEIPT,
+            "cold_manifest_generation": None,
+            "cold_manifest_sha256": None,
+        }
+
+    candidate_payload = proposal(keys)
+    evidence = verify_staging_archive_projection(
+        reader, candidate_payload, scratch_root=tmp_path, max_keys=len(keys)
+    )
+    assert evidence.projected_keys == len(keys)
+    assert evidence.retention_cursor == anchor["cursor"]
+    assert evidence.payload_sha256 == hashlib.sha256(_canonical(candidate_payload)).hexdigest()
+
+    forged = bytes([keys[0][0]]) + hashlib.sha256(b"substitution").digest()[1:]
+    with pytest.raises(QueueUnavailable, match="root mismatch"):
+        verify_staging_archive_projection(
+            reader, proposal([forged, *keys[1:]]), scratch_root=tmp_path,
+            max_keys=len(keys),
+        )
+    with pytest.raises(QueueUnavailable, match="key limit"):
+        verify_staging_archive_projection(
+            reader, candidate_payload, scratch_root=tmp_path, max_keys=len(keys)-1
+        )
+    assert not list(tmp_path.glob("assistx-archive-proof-*"))
+
+
+@pytest.mark.parametrize("case", ["valid", "substitution", "fork", "byte_limit", "receipt_tamper"])
+def test_staging_replica_handoff_checks_actual_restored_objects(tmp_path, queue, case):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_tombstone_continuity import verify_staging_replica_handoff
+
+    _, _, source, archive_root = setup_archive(queue)
+    archive = open_archive(source, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=source.binding, source_key=source.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    namespace = "staging_retired_node"
+    keys = []
+    for batches in reader.segments():
+        for batch in batches:
+            for event in batch["payload"]["events"]:
+                keys.append(source._retired_node_key("transition:" + event["event_id"]))
+                if "artifact_ref" in event:
+                    keys.append(source._retired_node_key("artifact:" + event["artifact_ref"]))
+
+    def snapshot(root, name, items):
+        db = sqlite3.connect(tmp_path / (name + ".sqlite"))
+        try:
+            index = PartitionedExactTombstoneIndex(namespace)
+            db.execute("BEGIN")
+            index.bind(db, binding=source.binding)
+            index.insert_many(db, items)
+            cold = compact_partitioned_index_to_cold(root, index, db, key_epoch=KEY_EPOCH)
+            db.commit()
+            return cold
+        finally:
+            db.close()
+
+    cold_root = tmp_path / "cold-handoff"
+    old = snapshot(cold_root, "genesis", [])
+    if case == "fork":
+        old = snapshot(tmp_path / "fork", "fork-genesis", [keys[0]])
+    private, pinned, _, _, _ = setup()
+    old_audit = with_retention_boundary(old.audit(), cursor=0, head=ZERO)
+    genesis = payload_from_audit(old_audit, archive_cursor=0)
+    genesis.update(
+        namespace=namespace, binding=source.binding,
+        cold_manifest_generation=old_audit["manifest_generation"],
+        cold_manifest_sha256=old_audit["manifest_sha256"],
+    )
+    previous_raw = signed_receipt(private, pinned.key_id, genesis)
+    current = verify_signed_receipt(previous_raw, pinned_key=pinned)
+
+    items = keys
+    if case == "substitution":
+        items = [
+            bytes([keys[0][0]]) + hashlib.sha256(b"forged-staging-node").digest()[1:],
+            *keys[1:],
+        ]
+    new = snapshot(cold_root, "successor", items)
+    replica_root = tmp_path / "nas-handoff"
+    replica_root.mkdir()
+    replica = replicate_cold_snapshot(
+        cold_root, replica_root, namespace=namespace, binding=source.binding,
+        key_epoch=KEY_EPOCH, replica_id="a" * 32,
+    )
+    audit = with_retention_boundary(
+        new.audit(), cursor=anchor["cursor"], head=anchor["head"]
+    )
+    proposed = build_successor_payload_from_verified_replica(
+        current, namespace=namespace, binding=source.binding, key_epoch=KEY_EPOCH,
+        index_audit=audit, archive_cursor=anchor["cursor"],
+        archive_head_sha256=anchor["head"], replica=replica,
+    )
+    if case == "receipt_tamper":
+        proposed["replica_receipt_sha256"] = "f" * 64
+
+    def verify():
+        return verify_staging_replica_handoff(
+            previous_raw, proposed, pinned_key=pinned,
+            archive_reader=reader, replica_root=replica_root,
+            replica_id=replica.replica_id, scratch_root=tmp_path,
+            max_keys=100, max_replica_bytes=1 if case == "byte_limit" else 10_000_000,
+        )
+
+    if case == "valid":
+        result = verify()
+        assert result.continuity.candidate_rows == len(keys)
+        assert result.projection.projected_keys == len(keys)
+        assert result.projection.payload_sha256 == result.continuity.candidate_payload_sha256
+        assert result.replica_receipt_sha256 == replica.receipt_sha256
+    else:
+        error = {
+            "substitution": "root mismatch",
+            "fork": "predecessor manifest mismatch",
+            "byte_limit": "byte limit",
+            "receipt_tamper": "replica commitment",
+        }[case]
+        with pytest.raises(QueueUnavailable, match=error):
+            verify()
+    assert not list(tmp_path.glob("assistx-staging-handoff-*"))
+
+
+@pytest.mark.parametrize("namespace", ["inbox_retired_event", "inbox_retired_task"])
+def test_inbox_archive_projection_derives_both_private_index_domains(tmp_path, queue, namespace):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_graph_inbox import _FINAL_STATUSES
+    from assistx.heavy_tombstone_continuity import verify_inbox_archive_projection
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    events = [
+        event
+        for batches in reader.segments()
+        for batch in batches
+        for event in batch["payload"]["events"]
+    ]
+    if namespace == "inbox_retired_event":
+        keys = [inbox_source._retired_event_key(event["event_id"]) for event in events]
+    else:
+        keys = [
+            inbox_source._task_key(event["task_ref"])
+            for event in events if event["status"] in _FINAL_STATUSES
+        ]
+    index = PartitionedExactTombstoneIndex(namespace)
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("BEGIN")
+        index.bind(db, binding=inbox_source.binding)
+        index.insert_many(db, keys)
+        audit = index.audit(db)
+    finally:
+        db.close()
+    payload = {
+        "schema": "heavy-tombstone-checkpoint.v3",
+        "namespace": namespace,
+        "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
+        "sequence": 0,
+        "previous_receipt_sha256": None,
+        "partition_count": 256,
+        "tombstone_count": audit["rows"],
+        "partition_counts": {
+            f"{partition:02x}": audit["partition_rows"].get(partition, 0)
+            for partition in range(256)
+        },
+        "partition_roots_sha256": audit["partition_roots_sha256"],
+        "content_root_sha256": audit["content_root_sha256"],
+        "archive_cursor": anchor["cursor"],
+        "archive_head_sha256": anchor["head"],
+        "retention_cursor": anchor["cursor"],
+        "retention_head_sha256": anchor["head"],
+        "replica_receipt_sha256": REPLICA_RECEIPT,
+        "cold_manifest_generation": None,
+        "cold_manifest_sha256": None,
+    }
+    evidence = verify_inbox_archive_projection(
+        reader, payload, inbox_binding=inbox_source.binding, inbox_key=inbox_source.key,
+        inbox_source_id="source1", inbox_owner="a",
+        delivery_destination=delivery.destination,
+        scratch_root=tmp_path, max_keys=len(keys),
+    )
+    assert evidence.projected_keys == len(keys)
+    assert evidence.namespace == namespace
+    assert evidence.payload_sha256 == hashlib.sha256(_canonical(payload)).hexdigest()
+    assert not list(tmp_path.glob("assistx-inbox-archive-proof-*"))
+
+
+def test_inbox_archive_projection_rejects_wrong_identity_key_destination_and_boundary(tmp_path, queue):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_graph_inbox import _FINAL_STATUSES
+    from assistx.heavy_tombstone_continuity import verify_inbox_archive_projection
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    event_keys = [
+        inbox_source._retired_event_key(event["event_id"])
+        for batches in reader.segments()
+        for batch in batches
+        for event in batch["payload"]["events"]
+    ]
+    index = PartitionedExactTombstoneIndex("inbox_retired_event")
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("BEGIN")
+        index.bind(db, binding=inbox_source.binding)
+        index.insert_many(db, event_keys)
+        audit = index.audit(db)
+    finally:
+        db.close()
+    payload = {
+        "schema": "heavy-tombstone-checkpoint.v3",
+        "namespace": "inbox_retired_event",
+        "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
+        "sequence": 0,
+        "previous_receipt_sha256": None,
+        "partition_count": 256,
+        "tombstone_count": audit["rows"],
+        "partition_counts": {
+            f"{partition:02x}": audit["partition_rows"].get(partition, 0)
+            for partition in range(256)
+        },
+        "partition_roots_sha256": audit["partition_roots_sha256"],
+        "content_root_sha256": audit["content_root_sha256"],
+        "archive_cursor": anchor["cursor"],
+        "archive_head_sha256": anchor["head"],
+        "retention_cursor": anchor["cursor"],
+        "retention_head_sha256": anchor["head"],
+        "replica_receipt_sha256": REPLICA_RECEIPT,
+        "cold_manifest_generation": None,
+        "cold_manifest_sha256": None,
+    }
+    args = dict(
+        inbox_binding=inbox_source.binding, inbox_key=inbox_source.key,
+        inbox_source_id="source1", inbox_owner="a",
+        delivery_destination=delivery.destination, scratch_root=tmp_path,
+        max_keys=len(event_keys),
+    )
+    previous = dict(payload, retention_cursor=0, retention_head_sha256=ZERO)
+    evidence = verify_inbox_archive_projection(
+        reader, payload, **args, previous_payload=previous
+    )
+    assert evidence.archive_cursor == anchor["cursor"]
+    assert evidence.archive_head_sha256 == anchor["head"]
+    assert evidence.archive_segments == 1
+    unsealed_previous = dict(
+        previous, archive_cursor=1, archive_head_sha256="ab" * 32
+    )
+    with pytest.raises(QueueUnavailable, match="sealed archive boundary"):
+        verify_inbox_archive_projection(
+            reader, payload, **args, previous_payload=unsealed_previous
+        )
+    conflicting_previous = dict(
+        previous, archive_head_sha256="ab" * 32
+    )
+    with pytest.raises(QueueUnavailable, match="conflicting archive boundary"):
+        verify_inbox_archive_projection(
+            reader, payload, **args, previous_payload=conflicting_previous
+        )
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "delivery_destination": "wrong-destination"})
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "inbox_key": b"q" * 32})
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "inbox_source_id": "other-source"})
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "inbox_owner": "other-owner"})
+    with pytest.raises(QueueUnavailable, match="key limit"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "max_keys": len(event_keys) - 1})
+    forged = dict(payload)
+    forged["partition_roots_sha256"] = dict(payload["partition_roots_sha256"])
+    forged_key = bytes([event_keys[0][0]]) + hashlib.sha256(b"coherent-inbox-substitution").digest()[1:]
+    forged_index = PartitionedExactTombstoneIndex("inbox_retired_event")
+    forged_db = sqlite3.connect(":memory:")
+    try:
+        forged_db.execute("BEGIN")
+        forged_index.bind(forged_db, binding=inbox_source.binding)
+        forged_index.insert_many(forged_db, [forged_key, *event_keys[1:]])
+        forged_audit = forged_index.audit(forged_db)
+    finally:
+        forged_db.close()
+    forged["partition_roots_sha256"] = forged_audit["partition_roots_sha256"]
+    forged["content_root_sha256"] = forged_audit["content_root_sha256"]
+    with pytest.raises(QueueUnavailable, match="root mismatch"):
+        verify_inbox_archive_projection(reader, forged, **args)
+    inside = dict(payload, retention_cursor=1, retention_head_sha256="ab" * 32)
+    with pytest.raises(QueueUnavailable, match="sealed archive boundary"):
+        verify_inbox_archive_projection(reader, inside, **args)
+    assert not list(tmp_path.glob("assistx-inbox-archive-proof-*"))
+
+
+def test_inbox_archive_projection_supports_empty_retention_prefix(tmp_path, queue):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_tombstone_continuity import verify_inbox_archive_projection
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    index = PartitionedExactTombstoneIndex("inbox_retired_event")
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("BEGIN")
+        index.bind(db, binding=inbox_source.binding)
+        audit = index.audit(db)
+    finally:
+        db.close()
+    payload = {
+        "schema": "heavy-tombstone-checkpoint.v3",
+        "namespace": "inbox_retired_event",
+        "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
+        "sequence": 0,
+        "previous_receipt_sha256": None,
+        "partition_count": 256,
+        "tombstone_count": 0,
+        "partition_counts": {f"{partition:02x}": 0 for partition in range(256)},
+        "partition_roots_sha256": audit["partition_roots_sha256"],
+        "content_root_sha256": audit["content_root_sha256"],
+        "archive_cursor": anchor["cursor"],
+        "archive_head_sha256": anchor["head"],
+        "retention_cursor": 0,
+        "retention_head_sha256": ZERO,
+        "replica_receipt_sha256": REPLICA_RECEIPT,
+        "cold_manifest_generation": None,
+        "cold_manifest_sha256": None,
+    }
+    evidence = verify_inbox_archive_projection(
+        reader, payload, inbox_binding=inbox_source.binding,
+        inbox_key=inbox_source.key, inbox_source_id="source1", inbox_owner="a",
+        delivery_destination=delivery.destination, scratch_root=tmp_path, max_keys=0,
+    )
+    assert evidence.projected_keys == 0
+
+
+@pytest.mark.parametrize("namespace", ["inbox_retired_event", "inbox_retired_task"])
+@pytest.mark.parametrize("case", ["valid", "substitution", "fork", "wrong_key", "wrong_destination", "byte_limit"])
+def test_inbox_replica_handoff_restores_and_rederives_archive_projection(
+    tmp_path, queue, namespace, case
+):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_graph_inbox import _FINAL_STATUSES
+    from assistx.heavy_tombstone_continuity import verify_inbox_replica_handoff_from_custody
+    from assistx.heavy_graph_delivery import _canonical as delivery_canonical
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    events = [
+        event
+        for batches in reader.segments()
+        for batch in batches
+        for event in batch["payload"]["events"]
+    ]
+    if namespace == "inbox_retired_event":
+        keys = [inbox_source._retired_event_key(event["event_id"]) for event in events]
+    else:
+        keys = [
+            inbox_source._task_key(event["task_ref"])
+            for event in events if event["status"] in _FINAL_STATUSES
+        ]
+
+    def snapshot(root, name, items):
+        db = sqlite3.connect(tmp_path / (name + ".sqlite"))
+        try:
+            index = PartitionedExactTombstoneIndex(namespace)
+            db.execute("BEGIN")
+            index.bind(db, binding=inbox_source.binding)
+            index.insert_many(db, items)
+            cold = compact_partitioned_index_to_cold(
+                root, index, db, key_epoch=KEY_EPOCH
+            )
+            db.commit()
+            return cold
+        finally:
+            db.close()
+
+    cold_root = tmp_path / "inbox-cold"
+    old = snapshot(cold_root, "inbox-genesis", [])
+    private, pinned, _, _, _ = setup()
+    old_audit = with_retention_boundary(old.audit(), cursor=0, head=ZERO)
+    genesis = payload_from_audit(old_audit, archive_cursor=0)
+    genesis.update(
+        namespace=namespace,
+        binding=inbox_source.binding,
+        cold_manifest_generation=old_audit["manifest_generation"],
+        cold_manifest_sha256=old_audit["manifest_sha256"],
+    )
+    previous_raw = signed_receipt(private, pinned.key_id, genesis)
+    current = verify_signed_receipt(previous_raw, pinned_key=pinned)
+
+    items = keys
+    if case == "substitution":
+        items = [
+            bytes([keys[0][0]]) + hashlib.sha256(b"forged-inbox-tombstone").digest()[1:],
+            *keys[1:],
+        ]
+    candidate_root = (
+        tmp_path / "forked-inbox-cold" if case == "fork" else cold_root
+    )
+    new = snapshot(candidate_root, "inbox-successor", items)
+    replica_root = tmp_path / "inbox-nas-replica"
+    replica_root.mkdir()
+    replica = replicate_cold_snapshot(
+        candidate_root, replica_root, namespace=namespace,
+        binding=inbox_source.binding, key_epoch=KEY_EPOCH,
+        replica_id="b" * 32,
+    )
+    audit = with_retention_boundary(
+        new.audit(), cursor=anchor["cursor"], head=anchor["head"]
+    )
+    proposed = build_successor_payload_from_verified_replica(
+        current, namespace=namespace, binding=inbox_source.binding,
+        key_epoch=KEY_EPOCH, index_audit=audit,
+        archive_cursor=anchor["cursor"], archive_head_sha256=anchor["head"],
+        replica=replica,
+    )
+
+    custody_root = tmp_path / "inbox-source-custody"
+    custody_root.mkdir(mode=0o700)
+    custody_key = b"q" * 32 if case == "wrong_key" else inbox_source.key
+    (custody_root / "inbox.key").write_bytes(custody_key)
+    (custody_root / "inbox.key").chmod(0o600)
+    identity = {
+        "schema": "heavy-inbox-custody.v1",
+        "source_id": "source1",
+        "owner": "a",
+        "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
+    }
+    (custody_root / "inbox.identity.json").write_bytes(
+        delivery_canonical(identity).encode()
+    )
+    (custody_root / "inbox.identity.json").chmod(0o600)
+
+    def verify():
+        return verify_inbox_replica_handoff_from_custody(
+            previous_raw, proposed, pinned_key=pinned,
+            archive_reader=reader, inbox_custody_root=custody_root,
+            authorize_inbox=lambda source_id, owner, binding: (
+                source_id == "source1" and owner == "a"
+                and binding == inbox_source.binding
+            ),
+            delivery_destination=(
+                "wrong-destination" if case == "wrong_destination"
+                else delivery.destination
+            ),
+            replica_root=replica_root, replica_id=replica.replica_id,
+            scratch_root=tmp_path, max_keys=100,
+            max_replica_bytes=1 if case == "byte_limit" else 10_000_000,
+        )
+
+    if case == "valid":
+        result = verify()
+        assert result.continuity.previous_rows == 0
+        assert result.continuity.candidate_rows == len(keys)
+        assert result.projection.projected_keys == len(keys)
+        assert result.projection.namespace == namespace
+        assert result.projection.payload_sha256 == result.continuity.candidate_payload_sha256
+        assert result.replica_receipt_sha256 == replica.receipt_sha256
+    else:
+        error = {
+            "substitution": "root mismatch",
+            "fork": "cold manifest generation or digest regressed",
+            "wrong_key": "identity differs from signed predecessor",
+            "wrong_destination": "identity mismatch",
+            "byte_limit": "byte limit",
+        }[case]
+        with pytest.raises(QueueUnavailable, match=error):
+            verify()
+    assert not list(tmp_path.glob("assistx-inbox-handoff-*"))
