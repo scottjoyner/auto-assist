@@ -783,11 +783,31 @@ class TPMAnchoredSQLiteWitnessAuthority:
     def _verify_guard_schema(self,db):
         state=db.execute(f"PRAGMA table_info({self.STATE_TABLE})").fetchall()
         pending=db.execute(f"PRAGMA table_info({self.PENDING_TABLE})").fetchall()
-        if ([row[1] for row in state]!=["singleton","counter_value"]
-                or [row[1] for row in pending]!=["singleton","payload","signature"]):
+        state_shape=[
+            (row[1],str(row[2]).upper(),row[3],row[4],row[5]) for row in state
+        ]
+        pending_shape=[
+            (row[1],str(row[2]).upper(),row[3],row[4],row[5]) for row in pending
+        ]
+        if (state_shape != [
+                ("singleton","INTEGER",0,None,1),
+                ("counter_value","INTEGER",1,None,0),
+        ] or pending_shape != [
+                ("singleton","INTEGER",0,None,1),
+                ("payload","BLOB",1,None,0),
+                ("signature","BLOB",1,None,0),
+        ]):
             raise ValueError("TPM witness guard schema mismatch")
-        if db.execute(f"SELECT COUNT(*) FROM {self.STATE_TABLE}").fetchone()[0]!=1:
+        state_rows=db.execute(
+            f"SELECT singleton,counter_value FROM {self.STATE_TABLE}"
+        ).fetchall()
+        if len(state_rows)!=1 or state_rows[0][0]!=1:
             raise ValueError("TPM witness counter state missing or duplicated")
+        pending_rows=db.execute(
+            f"SELECT singleton FROM {self.PENDING_TABLE}"
+        ).fetchall()
+        if len(pending_rows)>1 or any(row[0]!=1 for row in pending_rows):
+            raise ValueError("TPM witness pending intent row cardinality or singleton invalid")
 
     def _counter_read(self):
         try:
@@ -805,14 +825,23 @@ class TPMAnchoredSQLiteWitnessAuthority:
         return None if row is None else {"sequence":row[0],"checksum":row[1]}
 
     def _recover(self,db):
-        state_row=db.execute(f"SELECT counter_value FROM {self.STATE_TABLE} WHERE singleton=1").fetchone()
-        if state_row is None:
+        state_rows=db.execute(
+            f"SELECT singleton,counter_value FROM {self.STATE_TABLE}"
+        ).fetchall()
+        if not state_rows:
             raise ValueError("TPM witness counter state missing")
-        old_counter=state_row[0]
+        if len(state_rows)!=1 or state_rows[0][0]!=1:
+            raise ValueError("TPM witness counter state row cardinality or singleton invalid")
+        old_counter=state_rows[0][1]
         if (type(old_counter) is not int
                 or not 0 <= old_counter <= _SQLITE_INTEGER_MAX):
             raise ValueError("TPM witness counter state outside SQLite INTEGER range")
-        pending=db.execute(f"SELECT payload,signature FROM {self.PENDING_TABLE} WHERE singleton=1").fetchone()
+        pending_rows=db.execute(
+            f"SELECT singleton,payload,signature FROM {self.PENDING_TABLE}"
+        ).fetchall()
+        if len(pending_rows)>1 or any(row[0]!=1 for row in pending_rows):
+            raise ValueError("TPM witness pending intent row cardinality or singleton invalid")
+        pending=None if not pending_rows else (pending_rows[0][1],pending_rows[0][2])
         actual=self._counter_read()
         if pending is None:
             if actual!=old_counter:

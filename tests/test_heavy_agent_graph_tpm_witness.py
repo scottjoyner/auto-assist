@@ -517,6 +517,61 @@ def test_tpm_guard_does_not_trust_increment_adapter_return_value(tmp_path):
     assert state == 1
     assert heads == 0
 
+
+
+def test_tpm_guard_holds_on_extra_counter_state_row(tmp_path):
+    _, base, counter, _, binding, identity = make(tmp_path)
+    db = sqlite3.connect(base.db_path)
+    try:
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "INSERT INTO witness_tpm_counter_state VALUES(2,1)"
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    with pytest.raises(
+        ValueError, match="counter state row cardinality or singleton invalid"
+    ):
+        binding.read(identity)
+    assert counter.value == 1
+
+
+def test_tpm_guard_holds_on_unrecognized_pending_singleton(tmp_path):
+    _, base, counter, _, binding, identity = make(tmp_path)
+    db = sqlite3.connect(base.db_path)
+    try:
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "INSERT INTO witness_tpm_counter_pending VALUES(2,?,?)",
+            (b"not-a-signed-intent", b"x" * 64),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    with pytest.raises(
+        ValueError, match="pending intent row cardinality or singleton invalid"
+    ):
+        binding.read(identity)
+    assert counter.value == 1
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        pending_rows = db.execute(
+            "SELECT singleton FROM witness_tpm_counter_pending"
+        ).fetchall()
+        state = db.execute(
+            "SELECT counter_value FROM witness_tpm_counter_state WHERE singleton=1"
+        ).fetchone()[0]
+        heads = db.execute("SELECT COUNT(*) FROM witness_heads").fetchone()[0]
+    finally:
+        db.close()
+    assert pending_rows == [(2,)]
+    assert state == 1
+    assert heads == 0
+
 def test_tpm_counter_ahead_without_pending_intent_is_rollback_hold(tmp_path):
     _,_,counter,authority,binding,identity=make(tmp_path)
     counter.value+=1
