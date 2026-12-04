@@ -13,7 +13,7 @@ import re
 import sqlite3
 import stat
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -136,7 +136,6 @@ class DurableAttemptLedger:
                 now = int(time.time()*1000)
                 if row is None or row[0] != self.authority_id or type(row[1]) is not int or row[1] > now:
                     raise AttemptDenied("authority_identity_or_clock_hold")
-                conn.execute("UPDATE authority SET highwater_ms=? WHERE id=1", (now,))
                 return conn
             except BaseException:
                 conn.close()
@@ -144,13 +143,27 @@ class DurableAttemptLedger:
         except (OSError, sqlite3.Error) as exc:
             raise AttemptDenied("ledger_unavailable") from exc
 
+    @contextmanager
+    def _transaction(self):
+        with closing(self._connect()) as conn, conn:
+            self._advance_clock(conn)
+            yield conn
+
+    @staticmethod
+    def _advance_clock(conn: sqlite3.Connection) -> None:
+        now = int(time.time()*1000)
+        row = conn.execute("SELECT highwater_ms FROM authority WHERE id=1").fetchone()
+        if row is None or type(row[0]) is not int or row[0] > now:
+            raise AttemptDenied("authority_clock_hold")
+        conn.execute("UPDATE authority SET highwater_ms=? WHERE id=1", (now,))
+
     def provision(self, grant: ClaimGrant) -> None:
         """Operator-only explicit provisioning; never called by reserve()."""
         try:
             binding = grant.binding
             maximum = _integer(grant.max_attempts, 1, 100_000)
             expires = _integer(grant.expires_at_ms, 1, 2**63-1)
-            with closing(self._connect()) as conn, conn:
+            with self._transaction() as conn:
                 if expires <= int(time.time()*1000):
                     raise AttemptDenied("grant_expired")
                 conn.execute("INSERT INTO grants(claim_key,binding,expires_ms,maximum) VALUES(?,?,?,?)",
@@ -159,7 +172,7 @@ class DurableAttemptLedger:
             raise AttemptDenied("grant_provision_denied") from exc
 
     def revoke(self, grant: ClaimGrant) -> None:
-        with closing(self._connect()) as conn, conn:
+        with self._transaction() as conn:
             changed = conn.execute("UPDATE grants SET revoked=1 WHERE claim_key=? AND binding=?",
                                    (grant.claim_key, grant.binding)).rowcount
             if changed != 1:
@@ -197,7 +210,7 @@ class DurableAttemptLedger:
                 self._verified_request(token, request_id, model, input_tokens, output_tokens)
             )
             binding_digest = dispatch.digest if dispatch is not None else None
-            with closing(self._connect()) as conn, conn:
+            with self._transaction() as conn:
                 now = int(time.time()*1000)
                 row = conn.execute("SELECT binding,expires_ms,maximum,spent,revoked FROM grants WHERE claim_key=?",
                                    (grant.claim_key,)).fetchone()
@@ -238,7 +251,7 @@ class DurableAttemptLedger:
                 self._verified_request(token, request_id, model, input_tokens, output_tokens)
             )
             digest = dispatch.digest
-            with closing(self._connect()) as conn, conn:
+            with self._transaction() as conn:
                 now = int(time.time()*1000)
                 row = conn.execute(
                     "SELECT r.claim_key,r.jti_key,r.attempt,r.request_digest,"
