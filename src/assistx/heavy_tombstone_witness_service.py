@@ -460,7 +460,8 @@ class SQLiteInboxCheckpointWitness:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
-                SELECT h.sequence, h.receipt_sha256, r.receipt
+                SELECT h.sequence, h.receipt_sha256,
+                       r.receipt_sha256 AS stored_receipt_sha256, r.receipt
                 FROM witness_head AS h
                 JOIN witness_receipt AS r ON r.sequence = h.sequence
                 WHERE h.singleton = 1
@@ -486,6 +487,7 @@ class SQLiteInboxCheckpointWitness:
                 )
                 if (
                     current.digest_sha256 != expected_receipt_sha256
+                    or row["stored_receipt_sha256"] != expected_receipt_sha256
                     or current.payload["sequence"] != expected_sequence
                 ):
                     raise QueueUnavailable("witness stored predecessor receipt invalid")
