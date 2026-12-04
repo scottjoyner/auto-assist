@@ -91,7 +91,9 @@ itself is never placed in process arguments. The example auth file lives in a
 service-owned `0700` directory with an owner-only `0600` file; run the preflight
 as the eventual anchor service identity so the custody check evaluates the same
 UID that will execute the service. The command runner has an explicit
-allowlist, never invokes a shell, and pins both adapters to the same device TCTI.
+allowlist, resolves installed tools only from a fixed system PATH (not the
+calling process PATH), never invokes a shell, and pins both adapters to the
+same device TCTI.
 The code never defines, undefines, writes, or clears an NV index.
 
 The service wiring is (the genesis digest is loaded from root-managed service
