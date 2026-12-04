@@ -70,7 +70,7 @@ def reclaim_archived_staging_segment(sink,reader,*,authorize,verify_before_commi
         return {'status':'reclaimed','through':through,'removed_events':events,'removed_artifacts':artifacts,'retired_tasks':retired_tasks,'archive_segment_sha256':digest,'production_graph':False}
 
 
-def audit_staging_retention(sink,reader,*,authorize):
+def audit_staging_retention(sink,reader,*,authorize,_connection=None):
     """Verify exact archive-to-tombstone identity after keyed-index compaction."""
     import os
     import sqlite3
@@ -80,9 +80,16 @@ def audit_staging_retention(sink,reader,*,authorize):
         sink._check();reader._check();sink._parent()
         p=sink.path.lstat()
         if not stat.S_ISREG(p.st_mode) or p.st_uid!=os.geteuid() or p.st_mode&0o077 or p.st_nlink!=1 or authorize(sink.binding,str(sink.path),reader.binding,reader.cursor,reader.head) is not True:raise QueueUnavailable('staging retention audit custody or authority')
-    check();c=sqlite3.connect(sink.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
+    check()
+    owns_connection = _connection is None
+    if owns_connection:
+        c=sqlite3.connect(sink.path.as_uri()+'?mode=ro',uri=True,timeout=3,isolation_level=None);c.row_factory=sqlite3.Row
+        c.execute('PRAGMA query_only=ON');c.execute('BEGIN')
+    else:
+        c=_connection
+        if not c.in_transaction:raise QueueUnavailable('staging retention audit requires a stable read snapshot')
     try:
-        c.execute('PRAGMA query_only=ON');c.execute('BEGIN');cp=sink._checkpoint(c);r=sink._retention(c);total=cp['event_count'];retired=r['through']
+        cp=sink._checkpoint(c);r=sink._retention(c);total=cp['event_count'];retired=r['through']
         if type(total) is not int or not 0<=retired<=total or retired>reader.cursor or reader.cursor>total or r['archive_binding'] not in (None,reader.binding):raise QueueUnavailable('staging retention archive coverage mismatch')
         sink._counts(c);expected_nodes=expected_batches=expected_retired_tasks=events=artifacts=0;cursor=0;previous=ZERO;boundary=retired==0
         for batches in reader.segments():
@@ -126,8 +133,16 @@ def audit_staging_retention(sink,reader,*,authorize):
             previous=digest
         if cursor!=reader.cursor or not boundary:raise QueueUnavailable('staging retention archive boundary missing')
         if c.execute('SELECT count(*) FROM staging_retired_node').fetchone()[0]!=expected_nodes or c.execute('SELECT count(*) FROM staging_retired_batch').fetchone()[0]!=expected_batches or c.execute('SELECT count(*) FROM staging_retired_task').fetchone()[0]!=expected_retired_tasks:raise QueueUnavailable('staging replay index cardinality mismatch')
-        check();c.commit()
-        live=sink.audit_counts()
-        return {'status':'verified','retired_events':retired,'retired_nodes':expected_nodes,'retired_artifacts':artifacts,'retired_batches':expected_batches,'retired_tasks':expected_retired_tasks,'hot_events':total-retired,'total_events':total,'staging_counts':live['counts'],'production_graph':False}
-    except BaseException:c.rollback();raise
-    finally:c.close()
+        check()
+        if owns_connection:
+            c.commit()
+            live=sink.audit_counts()
+            staging_counts=live['counts']
+        else:
+            staging_counts=sink._counts(c)
+        return {'status':'verified','retired_events':retired,'retired_nodes':expected_nodes,'retired_artifacts':artifacts,'retired_batches':expected_batches,'retired_tasks':expected_retired_tasks,'hot_events':total-retired,'total_events':total,'staging_counts':staging_counts,'production_graph':False}
+    except BaseException:
+        if owns_connection:c.rollback()
+        raise
+    finally:
+        if owns_connection:c.close()
