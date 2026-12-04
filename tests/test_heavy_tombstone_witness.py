@@ -1472,3 +1472,127 @@ def test_inbox_archive_projection_supports_empty_retention_prefix(tmp_path, queu
         delivery_destination=delivery.destination, scratch_root=tmp_path, max_keys=0,
     )
     assert evidence.projected_keys == 0
+
+
+@pytest.mark.parametrize("namespace", ["inbox_retired_event", "inbox_retired_task"])
+@pytest.mark.parametrize("case", ["valid", "substitution", "fork", "wrong_key", "wrong_destination", "byte_limit"])
+def test_inbox_replica_handoff_restores_and_rederives_archive_projection(
+    tmp_path, queue, namespace, case
+):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_graph_inbox import _FINAL_STATUSES
+    from assistx.heavy_tombstone_continuity import verify_inbox_replica_handoff
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    events = [
+        event
+        for batches in reader.segments()
+        for batch in batches
+        for event in batch["payload"]["events"]
+    ]
+    if namespace == "inbox_retired_event":
+        keys = [inbox_source._retired_event_key(event["event_id"]) for event in events]
+    else:
+        keys = [
+            inbox_source._task_key(event["task_ref"])
+            for event in events if event["status"] in _FINAL_STATUSES
+        ]
+
+    def snapshot(root, name, items):
+        db = sqlite3.connect(tmp_path / (name + ".sqlite"))
+        try:
+            index = PartitionedExactTombstoneIndex(namespace)
+            db.execute("BEGIN")
+            index.bind(db, binding=inbox_source.binding)
+            index.insert_many(db, items)
+            cold = compact_partitioned_index_to_cold(
+                root, index, db, key_epoch=KEY_EPOCH
+            )
+            db.commit()
+            return cold
+        finally:
+            db.close()
+
+    cold_root = tmp_path / "inbox-cold"
+    old = snapshot(cold_root, "inbox-genesis", [])
+    private, pinned, _, _, _ = setup()
+    old_audit = with_retention_boundary(old.audit(), cursor=0, head=ZERO)
+    genesis = payload_from_audit(old_audit, archive_cursor=0)
+    genesis.update(
+        namespace=namespace,
+        binding=inbox_source.binding,
+        cold_manifest_generation=old_audit["manifest_generation"],
+        cold_manifest_sha256=old_audit["manifest_sha256"],
+    )
+    previous_raw = signed_receipt(private, pinned.key_id, genesis)
+    current = verify_signed_receipt(previous_raw, pinned_key=pinned)
+
+    items = keys
+    if case == "substitution":
+        items = [
+            bytes([keys[0][0]]) + hashlib.sha256(b"forged-inbox-tombstone").digest()[1:],
+            *keys[1:],
+        ]
+    candidate_root = (
+        tmp_path / "forked-inbox-cold" if case == "fork" else cold_root
+    )
+    new = snapshot(candidate_root, "inbox-successor", items)
+    replica_root = tmp_path / "inbox-nas-replica"
+    replica_root.mkdir()
+    replica = replicate_cold_snapshot(
+        candidate_root, replica_root, namespace=namespace,
+        binding=inbox_source.binding, key_epoch=KEY_EPOCH,
+        replica_id="b" * 32,
+    )
+    audit = with_retention_boundary(
+        new.audit(), cursor=anchor["cursor"], head=anchor["head"]
+    )
+    proposed = build_successor_payload_from_verified_replica(
+        current, namespace=namespace, binding=inbox_source.binding,
+        key_epoch=KEY_EPOCH, index_audit=audit,
+        archive_cursor=anchor["cursor"], archive_head_sha256=anchor["head"],
+        replica=replica,
+    )
+
+    def verify():
+        return verify_inbox_replica_handoff(
+            previous_raw, proposed, pinned_key=pinned,
+            archive_reader=reader, inbox_binding=inbox_source.binding,
+            inbox_key=b"q" * 32 if case == "wrong_key" else inbox_source.key,
+            inbox_source_id="source1", inbox_owner="a",
+            delivery_destination=(
+                "wrong-destination" if case == "wrong_destination"
+                else delivery.destination
+            ),
+            replica_root=replica_root, replica_id=replica.replica_id,
+            scratch_root=tmp_path, max_keys=100,
+            max_replica_bytes=1 if case == "byte_limit" else 10_000_000,
+        )
+
+    if case == "valid":
+        result = verify()
+        assert result.continuity.previous_rows == 0
+        assert result.continuity.candidate_rows == len(keys)
+        assert result.projection.projected_keys == len(keys)
+        assert result.projection.namespace == namespace
+        assert result.projection.payload_sha256 == result.continuity.candidate_payload_sha256
+        assert result.replica_receipt_sha256 == replica.receipt_sha256
+    else:
+        error = {
+            "substitution": "root mismatch",
+            "fork": "predecessor manifest mismatch",
+            "wrong_key": "identity mismatch",
+            "wrong_destination": "identity mismatch",
+            "byte_limit": "byte limit",
+        }[case]
+        with pytest.raises(QueueUnavailable, match=error):
+            verify()
+    assert not list(tmp_path.glob("assistx-inbox-handoff-*"))
