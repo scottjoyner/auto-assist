@@ -28,12 +28,13 @@ has been copied into `/etc`, `/usr/lib`, `/run`, or `/var/lib` on the live host.
 - The service refuses to create an anchor DB, define NV indices, clear TPM
   state, or auto-enroll a replacement TPM. The anchor DB and all key material
   must already be independently provisioned.
-- The nonzero NV genesis digest is a continuity pin, not an Endorsement Key
-  (EK) public-key fingerprint. This service slice does not yet derive or verify
-  the TPM EK. Before physical provisioning, obtain the EK public key/certificate
-  through the platform's approved TPM tooling, verify it against independent
-  hardware inventory, and preserve that evidence separately. Do not infer a
-  unique TPM identity from the generic sysfs description or ACPI device ID.
+- The service derives the standard transient TPM Endorsement Key (EK) public
+  key at startup and compares its SubjectPublicKeyInfo SHA-256 with a
+  root-managed pin. The EK object is transient and the command runner enables
+  tpm2-tools auto-flush; it does not create a persistent handle or touch NV.
+  The initial fingerprint still must be independently verified against the
+  platform's EK certificate/hardware inventory before it is pinned. The
+  nonzero NV genesis digest remains a separate rollback-continuity pin.
 
 ## Advancement authorization
 
@@ -61,8 +62,10 @@ The service account cannot edit this file.
    proxy. Install and review the Nginx server block, TLS server certificate and
    a dedicated client CA that issues only the intended witness client identity.
 5. Create `/etc/assistx-anchor/anchor.json` as `root:assistx-anchor` mode `0640`.
-   Replace every placeholder with independently verified values. Keep
-   `tpm_advancement_authorized` false.
+   Run the preflight in `identify` mode, verify its EK SPKI SHA-256 against the
+   manufacturer EK certificate or independent hardware inventory, then pin
+   that value in config. Replace every other placeholder with independently
+   verified values. Keep `tpm_advancement_authorized` false.
 6. Provision the service-owned private key and owner-auth files in
    `/var/lib/assistx-anchor/private` with mode `0600`; verify the parent is
    `assistx-anchor:assistx-anchor` mode `0700`. Do not put the TPM owner auth in

@@ -1,18 +1,22 @@
 """Read-only TPM NV enrollment preflight for the external tombstone anchor.
 
-This module inventories public NV metadata only. It never defines, undefines,
-clears, writes, increments, or extends an NV index. A successful report is not
-provisioning authorization or proof of authenticated NV readback.
+This module derives a transient standard EK public key and inventories public
+NV metadata. It never defines, undefines, clears, writes, increments, or extends
+an NV index. A successful report is not provisioning authorization or proof of
+physical EK-certificate authenticity; the fingerprint must be independently
+verified and pinned out of band.
 """
 
 from __future__ import annotations
 
+import hmac
 import re
 from dataclasses import asdict, dataclass
 from typing import Literal
 
 from assistx.heavy_task_queue import QueueUnavailable
 from assistx.heavy_tombstone_tpm_nv_anchor import (
+    TPM2ToolsEKIdentityReader,
     TPMCommandRunner,
     TPMNVExtendAccumulator,
     TPMNVMonotonicCounter,
@@ -142,6 +146,27 @@ def _entry_report(entry: TPMNVPublicEntry | None) -> dict[str, object]:
     }
 
 
+def inspect_tpm_ek_identity(
+    runner: TPMCommandRunner,
+    *,
+    algorithm: Literal["rsa", "ecc"] = "rsa",
+) -> dict[str, object]:
+    """Derive the transient EK public key; return a fingerprint for out-of-band pin review."""
+    fingerprint = TPM2ToolsEKIdentityReader(runner=runner, algorithm=algorithm).read_public_key_sha256()
+    return {
+        "schema": "assistx-tpm-ek-identity-preflight/v1",
+        "decision": "EK_PUBLIC_KEY_DERIVED_REQUIRES_INDEPENDENT_PIN_REVIEW",
+        "algorithm": algorithm,
+        "ek_public_spki_sha256": fingerprint,
+        "persistent_tpm_state_modified": False,
+        "persistent_handles_modified": False,
+        "nv_indices_modified": False,
+        "transient_object_created": True,
+        "transient_object_autoflush_enabled": True,
+        "production_enablement_authorized": False,
+    }
+
+
 def inspect_enrollment_plan(
     runner: TPMCommandRunner,
     *,
@@ -150,12 +175,21 @@ def inspect_enrollment_plan(
     mode: Literal["reserve", "verify"] = "reserve",
     owner_auth_file: str | None = None,
     expected_extend_genesis_sha256: str | None = None,
+    expected_ek_public_sha256: str | None = None,
+    ek_algorithm: Literal["rsa", "ecc"] = "rsa",
 ) -> dict[str, object]:
     """Inspect proposed NV handles; always returns a non-authorizing report."""
     _validate_handles(counter_index, extend_index)
     if mode not in {"reserve", "verify"}:
         raise TPMPreflightInputError("mode_must_be_reserve_or_verify")
 
+    ek_fingerprint = TPM2ToolsEKIdentityReader(runner=runner, algorithm=ek_algorithm).read_public_key_sha256()
+    ek_pin_valid = (
+        isinstance(expected_ek_public_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", expected_ek_public_sha256) is not None
+        and expected_ek_public_sha256 != "0" * 64
+        and hmac.compare_digest(ek_fingerprint, expected_ek_public_sha256)
+    )
     inventory_raw = runner.run("tpm2_nvreadpublic", [])
     inventory = parse_nv_public_inventory(inventory_raw)
     by_handle = {entry.handle: entry for entry in inventory}
@@ -178,7 +212,14 @@ def inspect_enrollment_plan(
             auth_file_valid = True
             auth_file_reason = "owner_auth_file_custody_valid"
 
-    if mode == "reserve" and (counter is not None or extend is not None):
+    if not ek_pin_valid:
+        decision = "HOLD"
+        reason = (
+            "pinned_tpm_ek_fingerprint_required"
+            if expected_ek_public_sha256 is None
+            else "tpm_ek_public_key_fingerprint_mismatch"
+        )
+    elif mode == "reserve" and (counter is not None or extend is not None):
         decision = "HOLD"
         reason = "candidate_handle_already_defined_never_overwrite_or_redefine"
     elif mode == "reserve" and expected_extend_genesis_sha256 is not None:
@@ -262,10 +303,20 @@ def inspect_enrollment_plan(
         "decision": decision,
         "reason": reason,
         "mode": mode,
-        "read_only": True,
+        "persistent_tpm_state_modified": False,
+        "persistent_handles_modified": False,
+        "transient_ek_object_created": True,
+        "transient_ek_object_autoflush_enabled": True,
         "provisioning_performed": False,
         "nv_indices_modified": False,
         "production_enablement_authorized": False,
+        "tpm_identity": {
+            "ek_algorithm": ek_algorithm,
+            "ek_public_spki_sha256": ek_fingerprint,
+            "matches_independent_pin": ek_pin_valid,
+            "transient_object_created": True,
+            "transient_object_autoflush_enabled": True,
+        },
         "authenticated_nv_readback_performed": authenticated_readback_performed,
         "authenticated_nv_readback": {
             "counter_initial_value_zero": counter_initial_value_zero,

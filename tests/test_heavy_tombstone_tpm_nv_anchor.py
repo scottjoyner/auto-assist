@@ -4,6 +4,8 @@ import shutil
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from test_heavy_tombstone_monotonic_anchor import stores
 from test_heavy_tombstone_witness import candidate
 
@@ -15,6 +17,7 @@ from assistx.heavy_tombstone_monotonic_anchor import (
 )
 from assistx.heavy_tombstone_tpm_nv_anchor import (
     TPM2ToolsCommandRunner,
+    TPM2ToolsEKIdentityReader,
     TPMGuardedMonotonicAnchor,
     TPMNVExtendAccumulator,
     TPMNVMonotonicCounter,
@@ -24,6 +27,26 @@ NV_INDEX = 0x01500042
 NV_EXTEND_INDEX = 0x01500043
 GENESIS_NONCE = b"assistx-tpm-genesis-nonce-2026-12-04".ljust(32, b"\x00")
 GENESIS_EXTEND_VALUE = hashlib.sha256(bytes(32) + GENESIS_NONCE).digest()
+_EK_RSA_PRIVATE = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_EK_RSA_PEM = _EK_RSA_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+_EK_RSA_DER = _EK_RSA_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.DER,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+_EK_RSA_SHA256 = hashlib.sha256(_EK_RSA_DER).hexdigest()
+_EK_ECC_PRIVATE = ec.generate_private_key(ec.SECP256R1())
+_EK_ECC_PEM = _EK_ECC_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+_EK_ECC_DER = _EK_ECC_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.DER,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+_EK_ECC_SHA256 = hashlib.sha256(_EK_ECC_DER).hexdigest()
 
 
 class FakeTPMTools:
@@ -301,6 +324,32 @@ def test_tpm_nv_adapter_rejects_invalid_index_and_non_device_tcti(tmp_path):
         TPM2ToolsCommandRunner(tcti="swtpm:host=127.0.0.1,port=2321")
 
 
+def test_tpm_tools_runner_pins_transient_ek_command_and_autoflush(monkeypatch, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+
+    output_dir = tmp_path / "private"
+    output_dir.mkdir(mode=0o700)
+    output_dir.chmod(0o700)
+    output_path = output_dir / "ek-public.pem"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        output_path.write_bytes(_EK_RSA_PEM)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0", executable_dir=tmp_path)
+    result = runner.run("tpm2_createek", ["-G", "rsa", "-u", str(output_path), "-f", "pem"])
+    assert result == b""
+    assert captured["argv"] == [str(tmp_path / "tpm2_createek"), "-G", "rsa", "-u", str(output_path), "-f", "pem"]
+    assert captured["env"]["TPM2TOOLS_AUTOFLUSH"] == "yes"
+    assert captured["stdin"] == subprocess.DEVNULL
+    assert "shell" not in captured
+
+
 def test_tpm_tools_runner_never_uses_shell_or_exposes_auth_contents(monkeypatch):
     import subprocess
     from types import SimpleNamespace
@@ -329,8 +378,72 @@ def test_tpm_tools_runner_never_uses_shell_or_exposes_auth_contents(monkeypatch)
     assert captured["stdin"] == subprocess.DEVNULL
     assert captured["env"]["TPM2TOOLS_TCTI"] == "device:/dev/tpmrm0"
     assert captured["env"]["PATH"] == "/usr/sbin:/usr/bin:/sbin:/bin"
+    assert captured["env"]["TPM2TOOLS_AUTOFLUSH"] == "yes"
     assert lookup["path"] == "/usr/sbin:/usr/bin:/sbin:/bin"
     assert "shell" not in captured
+
+
+class FakeEKRunner:
+    def __init__(self, pem=_EK_RSA_PEM):
+        self.pem = pem
+        self.calls = []
+
+    def run(self, executable, arguments):
+        self.calls.append((executable, list(arguments)))
+        if executable != "tpm2_createek":
+            raise AssertionError("unexpected TPM identity command")
+        output_path = Path(arguments[arguments.index("-u") + 1])
+        output_path.write_bytes(self.pem)
+        return b""
+
+
+def test_tpm_ek_identity_reader_returns_spki_fingerprint_and_uses_transient_profile():
+    runner = FakeEKRunner()
+    assert TPM2ToolsEKIdentityReader(runner=runner, algorithm="rsa").read_public_key_sha256() == _EK_RSA_SHA256
+    executable, arguments = runner.calls[0]
+    assert executable == "tpm2_createek"
+    assert arguments[:2] == ["-G", "rsa"]
+    assert arguments[2] == "-u"
+    assert arguments[4:] == ["-f", "pem"]
+    assert "-c" not in arguments
+
+
+def test_tpm_ek_identity_reader_supports_ecc_and_rejects_profile_mismatch():
+    assert (
+        TPM2ToolsEKIdentityReader(runner=FakeEKRunner(_EK_ECC_PEM), algorithm="ecc").read_public_key_sha256()
+        == _EK_ECC_SHA256
+    )
+    with pytest.raises(QueueUnavailable, match="RSA EK public key profile"):
+        TPM2ToolsEKIdentityReader(runner=FakeEKRunner(_EK_ECC_PEM), algorithm="rsa").read_public_key_sha256()
+    with pytest.raises(ValueError, match="algorithm must be rsa or ecc"):
+        TPM2ToolsEKIdentityReader(runner=FakeEKRunner(), algorithm="ed25519")
+
+
+def test_tpm_ek_identity_reader_rejects_invalid_or_missing_public_output():
+    class MissingOutput:
+        def run(self, executable, arguments):
+            return b""
+
+    class InvalidPem:
+        def run(self, executable, arguments):
+            Path(arguments[arguments.index("-u") + 1]).write_bytes(b"not a public key")
+            return b""
+
+    with pytest.raises(QueueUnavailable, match="output unavailable"):
+        TPM2ToolsEKIdentityReader(runner=MissingOutput()).read_public_key_sha256()
+    with pytest.raises(QueueUnavailable, match="PEM invalid"):
+        TPM2ToolsEKIdentityReader(runner=InvalidPem()).read_public_key_sha256()
+
+
+def test_tpm_tools_runner_rejects_persistent_ek_handles_and_unsafe_output_paths(tmp_path):
+    runner = TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0", executable_dir=tmp_path)
+    with pytest.raises(ValueError, match="arguments are not allowlisted"):
+        runner.run("tpm2_createek", ["-G", "rsa", "-c", "0x81010001", "-u", str(tmp_path / "ek.pem"), "-f", "pem"])
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o755)
+    with pytest.raises(ValueError, match="output path custody invalid"):
+        runner.run("tpm2_createek", ["-G", "rsa", "-u", str(unsafe / "ek.pem"), "-f", "pem"])
 
 
 def test_tpm_guarded_anchor_advances_counter_before_acknowledging_cas(tmp_path):

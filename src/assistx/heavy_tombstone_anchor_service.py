@@ -30,6 +30,7 @@ from assistx.heavy_tombstone_monotonic_anchor import (
 )
 from assistx.heavy_tombstone_tpm_nv_anchor import (
     TPM2ToolsCommandRunner,
+    TPM2ToolsEKIdentityReader,
     TPMGuardedMonotonicAnchor,
     TPMNVExtendAccumulator,
     TPMNVMonotonicCounter,
@@ -58,6 +59,8 @@ _EXPECTED_CONFIG_KEYS = {
     "extend_nv_index",
     "genesis_extend_sha256",
     "tpm_tcti",
+    "tpm_ek_algorithm",
+    "tpm_ek_public_sha256",
     "authorized_client_cert_sha256",
     "tpm_advancement_authorized",
 }
@@ -75,6 +78,8 @@ class AnchorServiceConfig:
     extend_nv_index: int
     genesis_extend_value: bytes
     tpm_tcti: str
+    tpm_ek_algorithm: str
+    tpm_ek_public_sha256: str
     authorized_client_cert_sha256: str
     tpm_advancement_authorized: bool
 
@@ -205,6 +210,12 @@ def parse_service_config(value: Mapping[str, Any]) -> AnchorServiceConfig:
     tcti = value["tpm_tcti"]
     if tcti != "device:/dev/tpmrm0":
         raise ValueError("anchor service is pinned to device:/dev/tpmrm0")
+    ek_algorithm = value["tpm_ek_algorithm"]
+    ek_fingerprint = value["tpm_ek_public_sha256"]
+    if ek_algorithm not in {"rsa", "ecc"}:
+        raise ValueError("TPM EK algorithm must be rsa or ecc")
+    if not isinstance(ek_fingerprint, str) or _SHA256.fullmatch(ek_fingerprint) is None:
+        raise ValueError("invalid pinned TPM EK public-key fingerprint")
     client_fingerprint = value["authorized_client_cert_sha256"]
     if not isinstance(client_fingerprint, str) or _SHA256.fullmatch(client_fingerprint) is None:
         raise ValueError("invalid authorized client certificate fingerprint")
@@ -222,6 +233,8 @@ def parse_service_config(value: Mapping[str, Any]) -> AnchorServiceConfig:
         extend_nv_index=extend_index,
         genesis_extend_value=bytes.fromhex(genesis_hex),
         tpm_tcti=tcti,
+        tpm_ek_algorithm=ek_algorithm,
+        tpm_ek_public_sha256=ek_fingerprint,
         authorized_client_cert_sha256=client_fingerprint,
         tpm_advancement_authorized=value["tpm_advancement_authorized"],
     )
@@ -284,6 +297,12 @@ def make_mtls_authorizer(expected_fingerprint_sha256: str):
 def build_anchor_app(config: AnchorServiceConfig, *, runner: Any | None = None):
     """Build the guarded app from pre-existing state; never enroll or provision."""
     command_runner = runner or TPM2ToolsCommandRunner(tcti=config.tpm_tcti)
+    actual_ek_fingerprint = TPM2ToolsEKIdentityReader(
+        runner=command_runner,
+        algorithm=config.tpm_ek_algorithm,
+    ).read_public_key_sha256()
+    if not hmac.compare_digest(actual_ek_fingerprint, config.tpm_ek_public_sha256):
+        raise QueueUnavailable("TPM EK public-key fingerprint does not match the independently pinned device identity")
     store = SQLiteMonotonicAnchorStore.from_private_key_file(
         config.database_path,
         anchor_id=config.anchor_id,

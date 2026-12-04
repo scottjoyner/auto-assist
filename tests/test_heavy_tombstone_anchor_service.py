@@ -40,6 +40,8 @@ def service_config_mapping():
         "extend_nv_index": "0x01500043",
         "genesis_extend_sha256": hashlib.sha256(b"pinned-nonzero-genesis").hexdigest(),
         "tpm_tcti": "device:/dev/tpmrm0",
+        "tpm_ek_algorithm": "rsa",
+        "tpm_ek_public_sha256": "b" * 64,
         "authorized_client_cert_sha256": "a" * 64,
         "tpm_advancement_authorized": False,
     }
@@ -95,6 +97,8 @@ def test_service_config_parses_exact_pins_and_defaults_advancement_off():
         (lambda value: value.update(extra="unexpected"), "schema mismatch"),
         (lambda value: value.update(counter_nv_index=value["extend_nv_index"]), "distinct"),
         (lambda value: value.update(tpm_tcti="device:/dev/tpm0"), "pinned to device:/dev/tpmrm0"),
+        (lambda value: value.update(tpm_ek_algorithm="ed25519"), "TPM EK algorithm"),
+        (lambda value: value.update(tpm_ek_public_sha256="bad"), "pinned TPM EK"),
         (lambda value: value.update(genesis_extend_sha256="0" * 64), "nonzero TPM genesis"),
         (lambda value: value.update(tpm_advancement_authorized=1), "explicit boolean"),
         (lambda value: value.update(witness_fingerprint_sha256="f" * 64), "fingerprint mismatch"),
@@ -179,6 +183,13 @@ def test_build_app_wires_same_tpm_runner_and_configured_advancement_gate(monkeyp
         captured["store_args"] = (args, kwargs)
         return fake_store
 
+    class FakeEKReader:
+        def __init__(self, **kwargs):
+            captured["ek_reader"] = kwargs
+
+        def read_public_key_sha256(self):
+            return config.tpm_ek_public_sha256
+
     class FakeCounter:
         def __init__(self, **kwargs):
             captured["counter"] = kwargs
@@ -201,6 +212,7 @@ def test_build_app_wires_same_tpm_runner_and_configured_advancement_gate(monkeyp
         "from_private_key_file",
         classmethod(fake_from_private_key_file),
     )
+    monkeypatch.setattr(service, "TPM2ToolsEKIdentityReader", FakeEKReader)
     monkeypatch.setattr(service, "TPMNVMonotonicCounter", FakeCounter)
     monkeypatch.setattr(service, "TPMNVExtendAccumulator", FakeAccumulator)
     monkeypatch.setattr(service, "TPMGuardedMonotonicAnchor", FakeGuard)
@@ -208,6 +220,8 @@ def test_build_app_wires_same_tpm_runner_and_configured_advancement_gate(monkeyp
     runner = object()
     result = service.build_anchor_app(config, runner=runner)
     assert result[0] is sentinel
+    assert captured["ek_reader"]["runner"] is runner
+    assert captured["ek_reader"]["algorithm"] == "rsa"
     assert captured["counter"]["runner"] is runner
     assert captured["accumulator"]["runner"] is runner
     guarded_kwargs = captured["guard"][1]
@@ -326,3 +340,28 @@ def test_main_uses_only_systemd_fd3_and_disables_proxy_header_trust(monkeypatch)
     assert captured["proxy_headers"] is False
     assert captured["access_log"] is False
     assert captured["server_header"] is False
+
+
+def test_build_app_fails_before_opening_anchor_database_on_wrong_ek_identity(monkeypatch):
+    config = service.parse_service_config(service_config_mapping())
+    calls = []
+
+    class WrongEKReader:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+        def read_public_key_sha256(self):
+            return "f" * 64
+
+    def forbidden_store_open(*_args, **_kwargs):
+        raise AssertionError("anchor database must not open before EK identity is verified")
+
+    monkeypatch.setattr(service, "TPM2ToolsEKIdentityReader", WrongEKReader)
+    monkeypatch.setattr(
+        service.SQLiteMonotonicAnchorStore,
+        "from_private_key_file",
+        forbidden_store_open,
+    )
+    with pytest.raises(Exception, match="TPM EK public-key fingerprint"):
+        service.build_anchor_app(config)
+    assert calls[0]["algorithm"] == "rsa"

@@ -239,11 +239,8 @@ before enabling the guard. Do not use world-writable device permissions.
 The TPM indices protect against rollback of the anchor database after an
 acknowledged commit and bind the exact signed history. The one-time nonzero
 extend genesis prevents an empty replacement TPM from silently replaying the
-local database. It is an enrollment-state pin, not a unique EK public-key
-fingerprint. It depends on destroying the one-time nonce and protecting the
-root-managed genesis digest; a privileged attacker who can replace that pin,
-access the owner authorization and obtain the discarded nonce can still
-re-enroll hardware. The TPM indices do not by themselves protect against a
+local database. It is a rollback-continuity pin, separate from the TPM's unique
+Endorsement Key (EK) public-key identity. The TPM indices do not by themselves protect against a
 compromised service that can authorize arbitrary new anchor signatures and
 advance both TPM indices. Keep the anchor signing key,
 service authorization, TPM owner authorization, and database backup custody in
@@ -263,7 +260,10 @@ with `tpm_inventory_or_configuration_unavailable`, exit code 2,
 `nv_indices_modified=false`, and `production_enablement_authorized=false`. The
 underlying device remains inaccessible to the current Fleet Commander identity.
 The temporary auth-custody marker was non-secret and was removed after the
-probe. No TPM write command was invoked.
+probe. No TPM write command was invoked. This hardware probe predates the EK
+identity mode added below; the updated `tpm2_createek` identity derivation has
+not been executed against the physical TPM because the device still returns
+`EACCES` to Fleet Commander.
 
 
 ## Explicit advancement authorization and service boundary — 2026-12-04
@@ -295,3 +295,51 @@ These deployment files are templates only. No host group, udev rule, systemd
 unit, proxy config, file ownership, device permission, TPM NV state, or
 production retention setting was changed. The live device currently reports
 `0660 nobody:nogroup`, and its existing permissions were left untouched.
+
+
+## Independent TPM EK identity pin
+
+The anchor service now derives the standard transient EK public key at startup
+and compares the DER SubjectPublicKeyInfo SHA-256 with a root-managed
+`tpm_ek_public_sha256` pin. The supported TCG-profile algorithms are RSA-2048
+and ECC P-256. The runner invokes only `tpm2_createek -G <rsa|ecc> -u <private-temp-path>
+-f pem`; it does not pass `-c` or any persistent handle. The command runner sets
+`TPM2TOOLS_AUTOFLUSH=yes`, so the transient primary object is flushed when the
+utility exits. No NV index or persistent handle is changed by identity
+derivation.
+
+First derive a candidate fingerprint for independent review:
+
+```sh
+python3 scripts/heavy-tombstone-tpm-enrollment-preflight.py \
+  --mode identify --ek-algorithm rsa
+```
+
+The result is explicitly `EK_PUBLIC_KEY_DERIVED_REQUIRES_INDEPENDENT_PIN_REVIEW`;
+it is not an enrollment approval. Verify the public key/fingerprint against
+the platform's manufacturer EK certificate or another independent hardware
+inventory record before placing the value in root-managed service config.
+Then pass the reviewed pin to both reservation and verification preflights:
+
+```sh
+python3 scripts/heavy-tombstone-tpm-enrollment-preflight.py \
+  --mode reserve \
+  --counter-index 0x01500042 --extend-index 0x01500043 \
+  --owner-auth-file /var/lib/assistx-anchor/private/tpm-owner.auth \
+  --ek-algorithm rsa --expected-ek-public-sha256 "$EK_PUBLIC_SHA256"
+
+python3 scripts/heavy-tombstone-tpm-enrollment-preflight.py \
+  --mode verify \
+  --counter-index 0x01500042 --extend-index 0x01500043 \
+  --owner-auth-file /var/lib/assistx-anchor/private/tpm-owner.auth \
+  --ek-algorithm rsa --expected-ek-public-sha256 "$EK_PUBLIC_SHA256" \
+  --expected-extend-genesis-sha256 "$GENESIS_SHA256"
+```
+
+The service config stores `tpm_ek_algorithm` and `tpm_ek_public_sha256`; startup
+checks the EK fingerprint before opening the anchor database or reading NV.
+The EK fingerprint is not a substitute for validating the manufacturer
+certificate chain during initial enrollment. The TPM endorsement primary seed
+is unique to each TPM, and a standard EK public key is reproducibly derived
+from it; see the [TCG EK Credential Profile](https://trustedcomputinggroup.org/resource/tcg-credential-profile-ek/)
+and [`tpm2_createek` manual](https://tpm2-tools.readthedocs.io/en/stable/man/tpm2_createek.1/).

@@ -22,6 +22,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
 from assistx.heavy_task_queue import QueueUnavailable
 from assistx.heavy_tombstone_monotonic_anchor import (
     PinnedAnchorKey,
@@ -61,10 +64,41 @@ class TPM2ToolsCommandRunner:
         self.executable_dir = Path(executable_dir) if executable_dir is not None else None
 
     def run(self, executable: str, arguments: Sequence[str]) -> bytes:
-        if executable not in {"tpm2_nvreadpublic", "tpm2_nvread", "tpm2_nvincrement", "tpm2_nvextend"}:
+        if executable not in {
+            "tpm2_nvreadpublic",
+            "tpm2_nvread",
+            "tpm2_nvincrement",
+            "tpm2_nvextend",
+            "tpm2_createek",
+        }:
             raise ValueError("TPM command is not allowlisted")
         if any(not isinstance(item, str) or "\x00" in item for item in arguments):
             raise ValueError("invalid TPM command argument")
+        if executable == "tpm2_createek":
+            args = list(arguments)
+            if (
+                len(args) != 6
+                or args[0] != "-G"
+                or args[1] not in {"rsa", "ecc"}
+                or args[2] != "-u"
+                or args[4:] != ["-f", "pem"]
+                or not Path(args[3]).is_absolute()
+            ):
+                raise ValueError("TPM EK identity command arguments are not allowlisted")
+            output_path = Path(args[3])
+            try:
+                parent = output_path.parent.lstat()
+            except OSError as exc:
+                raise ValueError("TPM EK public output directory unavailable") from exc
+            if (
+                not stat.S_ISDIR(parent.st_mode)
+                or parent.st_uid != os.geteuid()
+                or parent.st_mode & 0o077
+                or output_path.parent.resolve(strict=True) != output_path.parent
+                or output_path.exists()
+                or output_path.is_symlink()
+            ):
+                raise ValueError("TPM EK public output path custody invalid")
         binary = (
             str(self.executable_dir / executable)
             if self.executable_dir is not None
@@ -94,6 +128,75 @@ class TPM2ToolsCommandRunner:
             # Do not include stderr: TPM tooling may echo sensitive auth context.
             raise QueueUnavailable(f"TPM command failed: {executable} rc={completed.returncode}")
         return completed.stdout
+
+
+class TPM2ToolsEKIdentityReader:
+    """Derive the standard transient EK public key and return its SPKI SHA-256.
+
+    `tpm2_createek` creates only a transient primary object. The command runner
+    pins TPM2TOOLS_AUTOFLUSH=yes, so the object is flushed when the utility exits;
+    no persistent handle, NV index, or hierarchy authorization is modified.
+    """
+
+    def __init__(self, *, runner: TPMCommandRunner, algorithm: str = "rsa") -> None:
+        if algorithm not in {"rsa", "ecc"}:
+            raise ValueError("TPM EK algorithm must be rsa or ecc")
+        self.runner = runner
+        self.algorithm = algorithm
+
+    def read_public_key_sha256(self) -> str:
+        with tempfile.TemporaryDirectory(prefix="assistx-tpm-ek-") as directory:
+            os.chmod(directory, 0o700)
+            output_path = Path(directory) / "ek-public.pem"
+            self.runner.run(
+                "tpm2_createek",
+                ["-G", self.algorithm, "-u", str(output_path), "-f", "pem"],
+            )
+            try:
+                before = output_path.lstat()
+                if (
+                    not stat.S_ISREG(before.st_mode)
+                    or before.st_uid != os.geteuid()
+                    or before.st_nlink != 1
+                    or not 1 <= before.st_size <= 8192
+                ):
+                    raise QueueUnavailable("TPM EK public output file custody invalid")
+                fd = os.open(
+                    output_path,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+            except OSError as exc:
+                raise QueueUnavailable("TPM EK public output unavailable") from exc
+            try:
+                after = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(after.st_mode)
+                    or after.st_dev != before.st_dev
+                    or after.st_ino != before.st_ino
+                    or after.st_uid != os.geteuid()
+                    or after.st_nlink != 1
+                    or not 1 <= after.st_size <= 8192
+                ):
+                    raise QueueUnavailable("TPM EK public output changed during read")
+                raw = os.read(fd, 8193)
+            finally:
+                os.close(fd)
+        if len(raw) != before.st_size or len(raw) > 8192:
+            raise QueueUnavailable("TPM EK public output size invalid")
+        try:
+            public_key = serialization.load_pem_public_key(raw)
+        except (ValueError, TypeError):
+            raise QueueUnavailable("TPM EK public key PEM invalid") from None
+        if self.algorithm == "rsa":
+            if not isinstance(public_key, rsa.RSAPublicKey) or public_key.key_size != 2048:
+                raise QueueUnavailable("TPM RSA EK public key profile mismatch")
+        elif not isinstance(public_key, ec.EllipticCurvePublicKey) or public_key.curve.name != "secp256r1":
+            raise QueueUnavailable("TPM ECC EK public key profile mismatch")
+        der = public_key.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return hashlib.sha256(der).hexdigest()
 
 
 def _read_nv_public_entry(runner: TPMCommandRunner, nv_index: int) -> tuple[set[str], int, str, int]:

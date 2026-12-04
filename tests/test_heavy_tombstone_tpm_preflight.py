@@ -6,11 +6,14 @@ import json
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from assistx.heavy_task_queue import QueueUnavailable
 from assistx.heavy_tombstone_tpm_preflight import (
     TPMPreflightInputError,
     inspect_enrollment_plan,
+    inspect_tpm_ek_identity,
     parse_nv_public_inventory,
 )
 
@@ -19,6 +22,26 @@ EXTEND = 0x01500043
 GENESIS_NONCE = b"assistx-tpm-genesis-nonce-2026-12-04".ljust(32, b"\x00")
 GENESIS_EXTEND_VALUE = hashlib.sha256(bytes(32) + GENESIS_NONCE).digest()
 GENESIS_EXTEND_HEX = GENESIS_EXTEND_VALUE.hex()
+_EK_RSA_PRIVATE = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_EK_RSA_PEM = _EK_RSA_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+_EK_RSA_DER = _EK_RSA_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.DER,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+EK_RSA_SHA256 = hashlib.sha256(_EK_RSA_DER).hexdigest()
+_EK_ECC_PRIVATE = ec.generate_private_key(ec.SECP256R1())
+_EK_ECC_PEM = _EK_ECC_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+_EK_ECC_DER = _EK_ECC_PRIVATE.public_key().public_bytes(
+    encoding=serialization.Encoding.DER,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+)
+EK_ECC_SHA256 = hashlib.sha256(_EK_ECC_DER).hexdigest()
 
 
 def auth_file(tmp_path: Path) -> Path:
@@ -59,6 +82,17 @@ class FakeRunner:
     def run(self, executable, arguments):
         arguments = list(arguments)
         self.calls.append((executable, arguments))
+        if executable == "tpm2_createek":
+            if len(arguments) != 6 or arguments[0] != "-G" or arguments[2] != "-u" or arguments[4:] != ["-f", "pem"]:
+                raise AssertionError("preflight supplied an unexpected EK identity command")
+            output = Path(arguments[3])
+            if arguments[1] == "rsa":
+                output.write_bytes(_EK_RSA_PEM)
+            elif arguments[1] == "ecc":
+                output.write_bytes(_EK_ECC_PEM)
+            else:
+                raise AssertionError("preflight supplied an unexpected EK algorithm")
+            return b""
         if executable == "tpm2_nvreadpublic" and not arguments:
             return self.raw
         if executable == "tpm2_nvread":
@@ -92,10 +126,13 @@ def test_empty_inventory_is_a_valid_read_only_reservation_candidate(tmp_path):
         extend_index=EXTEND,
         mode="reserve",
         owner_auth_file=str(auth_file(tmp_path)),
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "READY_FOR_EXPLICIT_OPERATOR_PROVISIONING"
     assert report["reason"] == "both_candidate_handles_are_free_and_auth_file_custody_valid"
-    assert report["read_only"] is True
+    assert report["persistent_tpm_state_modified"] is False
+    assert report["transient_ek_object_created"] is True
+    assert report["transient_ek_object_autoflush_enabled"] is True
     assert report["provisioning_performed"] is False
     assert report["nv_indices_modified"] is False
     assert report["production_enablement_authorized"] is False
@@ -112,12 +149,14 @@ def test_reservation_refuses_to_overwrite_either_existing_candidate_handle(tmp_p
         mode="reserve",
         owner_auth_file=str(auth_file(tmp_path)),
         expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "HOLD"
     assert report["reason"] == "candidate_handle_already_defined_never_overwrite_or_redefine"
     assert report["counter"]["present"] is True
     assert report["extend"]["present"] is False
-    assert runner.calls == [("tpm2_nvreadpublic", [])]
+    assert runner.calls[0][0] == "tpm2_createek"
+    assert runner.calls[1] == ("tpm2_nvreadpublic", [])
 
 
 def test_verify_mode_requires_both_public_definitions_and_auth_file_custody(tmp_path):
@@ -129,6 +168,7 @@ def test_verify_mode_requires_both_public_definitions_and_auth_file_custody(tmp_
         mode="verify",
         owner_auth_file=str(auth_file(tmp_path)),
         expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "READY_FOR_EXPLICIT_ANCHOR_GENESIS_ENROLLMENT"
     assert report["counter"]["metadata_match"] is True
@@ -164,6 +204,7 @@ def test_verify_mode_holds_on_wrong_size_hash_or_non_owner_auth_path(raw, tmp_pa
         mode="verify",
         owner_auth_file=str(auth_file(tmp_path)),
         expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "HOLD"
     assert report["production_enablement_authorized"] is False
@@ -197,7 +238,13 @@ def test_preflight_rejects_bad_or_reused_owner_nv_handles(counter, extend):
 
 
 def test_reservation_holds_without_private_owner_auth_file(tmp_path):
-    report = inspect_enrollment_plan(FakeRunner(b""), counter_index=COUNTER, extend_index=EXTEND, mode="reserve")
+    report = inspect_enrollment_plan(
+        FakeRunner(b""),
+        counter_index=COUNTER,
+        extend_index=EXTEND,
+        mode="reserve",
+        expected_ek_public_sha256=EK_RSA_SHA256,
+    )
     assert report["decision"] == "HOLD"
     assert report["reason"] == "owner_auth_file_not_supplied"
     assert report["owner_auth_file"]["custody_valid"] is False
@@ -212,6 +259,7 @@ def test_reservation_holds_when_owner_auth_file_is_group_readable(tmp_path):
         extend_index=EXTEND,
         mode="reserve",
         owner_auth_file=str(path),
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "HOLD"
     assert report["reason"] == "owner_auth_file_custody_invalid"
@@ -260,6 +308,7 @@ def test_verify_mode_holds_without_pinned_genesis_digest(tmp_path):
         extend_index=EXTEND,
         mode="verify",
         owner_auth_file=str(auth_file(tmp_path)),
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "HOLD"
     assert report["reason"] == "pinned_extend_genesis_digest_required"
@@ -283,6 +332,7 @@ def test_verify_mode_holds_when_tpm_values_do_not_match_enrollment(counter_value
         mode="verify",
         owner_auth_file=str(auth_file(tmp_path)),
         expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "HOLD"
     assert report["reason"] == "initial_tpm_values_do_not_match_pinned_genesis"
@@ -298,7 +348,60 @@ def test_reserve_mode_holds_if_a_genesis_pin_already_exists(tmp_path):
         mode="reserve",
         owner_auth_file=str(auth_file(tmp_path)),
         expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
+        expected_ek_public_sha256=EK_RSA_SHA256,
     )
     assert report["decision"] == "HOLD"
     assert report["reason"] == "existing_genesis_pin_detected_requires_explicit_reenrollment_review"
     assert report["nv_indices_modified"] is False
+
+
+def test_ek_identity_preflight_returns_spki_fingerprint_for_independent_review():
+    report = inspect_tpm_ek_identity(FakeRunner(b""), algorithm="rsa")
+    assert report["decision"] == "EK_PUBLIC_KEY_DERIVED_REQUIRES_INDEPENDENT_PIN_REVIEW"
+    assert report["ek_public_spki_sha256"] == EK_RSA_SHA256
+    assert report["persistent_tpm_state_modified"] is False
+    assert report["persistent_handles_modified"] is False
+    assert report["nv_indices_modified"] is False
+    assert report["transient_object_created"] is True
+    assert report["transient_object_autoflush_enabled"] is True
+    ecc_report = inspect_tpm_ek_identity(FakeRunner(b""), algorithm="ecc")
+    assert ecc_report["ek_public_spki_sha256"] == EK_ECC_SHA256
+
+
+def test_reserve_and_verify_require_exact_independent_ek_fingerprint_pin(tmp_path):
+    empty = inspect_enrollment_plan(
+        FakeRunner(b""),
+        counter_index=COUNTER,
+        extend_index=EXTEND,
+        mode="reserve",
+        owner_auth_file=str(auth_file(tmp_path)),
+    )
+    assert empty["decision"] == "HOLD"
+    assert empty["reason"] == "pinned_tpm_ek_fingerprint_required"
+    mismatch = inspect_enrollment_plan(
+        FakeRunner(b""),
+        counter_index=COUNTER,
+        extend_index=EXTEND,
+        mode="reserve",
+        owner_auth_file=str(auth_file(tmp_path)),
+        expected_ek_public_sha256="f" * 64,
+    )
+    assert mismatch["decision"] == "HOLD"
+    assert mismatch["reason"] == "tpm_ek_public_key_fingerprint_mismatch"
+    assert mismatch["nv_indices_modified"] is False
+
+
+def test_cli_identify_mode_outputs_ek_fingerprint_for_review(monkeypatch, capsys):
+    script = Path(__file__).resolve().parents[1] / "scripts/heavy-tombstone-tpm-enrollment-preflight.py"
+    spec = importlib.util.spec_from_file_location("tpm_enrollment_identify", script)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "TPM2ToolsCommandRunner", lambda **_kwargs: FakeRunner(b""))
+    monkeypatch.setattr("sys.argv", [str(script), "--mode", "identify", "--ek-algorithm", "rsa"])
+    assert module.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["decision"] == "EK_PUBLIC_KEY_DERIVED_REQUIRES_INDEPENDENT_PIN_REVIEW"
+    assert report["ek_public_spki_sha256"] == EK_RSA_SHA256
+    assert report["persistent_tpm_state_modified"] is False
+    assert report["production_enablement_authorized"] is False
