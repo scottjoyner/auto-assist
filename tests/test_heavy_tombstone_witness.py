@@ -304,7 +304,7 @@ def mutate_partition_counts(payload):
         (lambda p: p.update(key_epoch="02" * 32), "successor"),
         (
             lambda p: p.update(archive_cursor=0, archive_head_sha256="03" * 32),
-            "archive head",
+            "payload fields invalid",
         ),
         (mutate_partition_counts, "partition content changed"),
     ],
@@ -329,6 +329,7 @@ def test_rejects_partition_count_decrease_and_same_count_set_change():
         publish_successor(witness, lower, pinned_key=key)
 
     replacement = candidate(committed, [b"\x04" + b"f" * 31], archive_cursor=11)
+    replacement["retention_head_sha256"] = committed.payload["retention_head_sha256"]
     with pytest.raises(QueueUnavailable, match="partition content changed"):
         publish_successor(witness, replacement, pinned_key=key)
 
@@ -426,7 +427,7 @@ def test_builder_consumes_partitioned_index_audit_shape():
     index.bind(connection, binding=BINDING)
     index.insert_many(connection, [b"\x0a" + b"m" * 31, b"\xf0" + b"n" * 31])
     connection.commit()
-    audit = index.audit(connection)
+    audit = with_retention_boundary(index.audit(connection))
     _, key, witness, _, current = setup()
     payload = build_successor_payload(
         current,
@@ -506,7 +507,7 @@ def test_witness_receipt_binds_cold_manifest_and_detects_local_manifest_rollback
         tmp_path / "cold", index, connection, key_epoch=KEY_EPOCH
     )
     connection.commit()
-    audit = cold.audit()
+    audit = with_retention_boundary(cold.audit())
 
     _, key, witness, _, current = setup()
     payload = build_successor_payload(
@@ -546,7 +547,7 @@ def test_witness_rejects_cold_manifest_generation_rollback(tmp_path):
         tmp_path / "cold", first_index, first_connection, key_epoch=KEY_EPOCH
     )
     first_connection.commit()
-    first_audit = first_cold.audit()
+    first_audit = with_retention_boundary(first_cold.audit())
 
     _, key, witness, _, current = setup()
     first_payload = build_successor_payload(
@@ -569,7 +570,7 @@ def test_witness_rejects_cold_manifest_generation_rollback(tmp_path):
         tmp_path / "cold", delta_index, delta_connection, key_epoch=KEY_EPOCH
     )
     delta_connection.commit()
-    second_audit = second_cold.audit()
+    second_audit = with_retention_boundary(second_cold.audit())
     second_payload = build_successor_payload(
         first_receipt,
         namespace=NAMESPACE,
@@ -745,7 +746,7 @@ def test_builder_binds_actual_verified_replica_receipt_to_witness_payload(
         tmp_path / "cold", index, connection, key_epoch=KEY_EPOCH
     )
     connection.commit()
-    audit = cold.audit()
+    audit = with_retention_boundary(cold.audit())
     connection.close()
 
     replica_root = tmp_path / "nas"
