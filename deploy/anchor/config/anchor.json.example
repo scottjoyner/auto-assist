@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "anchor_id": "assistx-tombstone-prod",
+  "anchor_key_id": "anchor-key-01",
+  "database_path": "/var/lib/assistx-anchor/anchor.sqlite3",
+  "private_key_path": "/var/lib/assistx-anchor/private/anchor-signing-key.pem",
+  "witness_key_id": "witness-key-01",
+  "witness_public_key_hex": "REPLACE_WITH_64_LOWERCASE_HEX_CHARACTERS",
+  "witness_fingerprint_sha256": "REPLACE_WITH_SHA256_OF_WITNESS_PUBLIC_KEY",
+  "owner_auth_file": "/var/lib/assistx-anchor/private/tpm-owner.auth",
+  "counter_nv_index": "0x01500042",
+  "extend_nv_index": "0x01500043",
+  "genesis_extend_sha256": "REPLACE_WITH_PINNED_NONZERO_TPM_GENESIS_DIGEST",
+  "tpm_tcti": "device:/dev/tpmrm0",
+  "tpm_ek_algorithm": "rsa",
+  "tpm_ek_public_sha256": "REPLACE_WITH_INDEPENDENTLY_VERIFIED_EK_SPKI_SHA256",
+  "authorized_client_cert_sha256": "REPLACE_WITH_SHA256_FINGERPRINT_OF_ONE_CLIENT_CERT",
+  "tpm_advancement_authorized": false
+}

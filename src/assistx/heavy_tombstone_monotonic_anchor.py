@@ -16,16 +16,17 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 import stat
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import ssl
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Protocol
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -34,10 +35,9 @@ from fastapi import FastAPI, HTTPException, Request
 
 from .heavy_task_queue import QueueUnavailable
 from .heavy_tombstone_witness import (
+    _KEY_ID,
     PinnedWitnessKey,
     VerifiedWitnessReceipt,
-    _KEY_ID,
-    _RECEIPT_SCHEMA,
     _canonical,
     _strict_json,
     _validate_successor,
@@ -148,7 +148,10 @@ class MonotonicAnchor(Protocol):
     ) -> tuple[bytes, ...]: ...
 
     def compare_and_swap(
-        self, *, expected_sequence: int, expected_anchor_sha256: str,
+        self,
+        *,
+        expected_sequence: int,
+        expected_anchor_sha256: str,
         witness_receipt: bytes,
     ) -> bytes: ...
 
@@ -192,8 +195,12 @@ def verify_anchor_receipt(
         raise QueueUnavailable("monotonic-anchor receipt envelope mismatch")
     payload = envelope["payload"]
     fields = {
-        "schema", "anchor_id", "sequence", "previous_anchor_sha256",
-        "witness_receipt_sha256", "witness_receipt_b64",
+        "schema",
+        "anchor_id",
+        "sequence",
+        "previous_anchor_sha256",
+        "witness_receipt_sha256",
+        "witness_receipt_b64",
     }
     if (
         not isinstance(payload, dict)
@@ -205,7 +212,13 @@ def verify_anchor_receipt(
         or type(payload["sequence"]) is not int
         or payload["sequence"] < 0
         or (payload["sequence"] == 0 and payload["previous_anchor_sha256"] is not None)
-        or (payload["sequence"] > 0 and (not isinstance(payload["previous_anchor_sha256"], str) or _HEX.fullmatch(payload["previous_anchor_sha256"]) is None))
+        or (
+            payload["sequence"] > 0
+            and (
+                not isinstance(payload["previous_anchor_sha256"], str)
+                or _HEX.fullmatch(payload["previous_anchor_sha256"]) is None
+            )
+        )
         or not isinstance(payload["witness_receipt_sha256"], str)
         or _HEX.fullmatch(payload["witness_receipt_sha256"]) is None
     ):
@@ -284,9 +297,13 @@ class SQLiteMonotonicAnchorStore:
         pinned_witness_key: PinnedWitnessKey,
         genesis_witness_receipt: bytes,
         authorize: Callable[[str], bool],
-    ) -> "SQLiteMonotonicAnchorStore":
+    ) -> SQLiteMonotonicAnchorStore:
         target = Path(path)
-        if not target.is_absolute() or _ANCHOR_ID.fullmatch(anchor_id or "") is None or _KEY_ID.fullmatch(key_id or "") is None:
+        if (
+            not target.is_absolute()
+            or _ANCHOR_ID.fullmatch(anchor_id or "") is None
+            or _KEY_ID.fullmatch(key_id or "") is None
+        ):
             raise ValueError("invalid monotonic-anchor genesis identity")
         cls._check_parent(target)
         public = _public_bytes(private_key)
@@ -298,12 +315,12 @@ class SQLiteMonotonicAnchorStore:
             raise QueueUnavailable("monotonic-anchor genesis authorization denied")
         raw = _sign_anchor(private_key, key_id, anchor_id, genesis_witness_receipt, None)
         verified = verify_anchor_receipt(
-            raw, pinned_anchor_key=pinned_anchor, pinned_witness_key=pinned_witness_key,
+            raw,
+            pinned_anchor_key=pinned_anchor,
+            pinned_witness_key=pinned_witness_key,
             expected_anchor_id=anchor_id,
         )
-        fd, staging_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".staging", dir=target.parent
-        )
+        fd, staging_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".staging", dir=target.parent)
         staging = Path(staging_name)
         os.fchmod(fd, 0o600)
         os.close(fd)
@@ -319,8 +336,15 @@ class SQLiteMonotonicAnchorStore:
             cls._create_schema(connection)
             connection.execute(
                 "INSERT INTO anchor_meta VALUES(1,?,?,?,?,?,?,?)",
-                (_SCHEMA_VERSION, anchor_id, key_id, pinned_anchor.fingerprint_sha256,
-                 pinned_witness_key.key_id, pinned_witness_key.fingerprint_sha256, verified.digest_sha256),
+                (
+                    _SCHEMA_VERSION,
+                    anchor_id,
+                    key_id,
+                    pinned_anchor.fingerprint_sha256,
+                    pinned_witness_key.key_id,
+                    pinned_witness_key.fingerprint_sha256,
+                    verified.digest_sha256,
+                ),
             )
             connection.execute(
                 "INSERT INTO anchor_receipt VALUES(?,?,?,?,?)",
@@ -351,8 +375,11 @@ class SQLiteMonotonicAnchorStore:
                 Path(str(staging) + "-journal").unlink(missing_ok=True)
             raise
         return cls(
-            target, anchor_id=anchor_id, private_key=private_key,
-            pinned_witness_key=pinned_witness_key, authorize=authorize,
+            target,
+            anchor_id=anchor_id,
+            private_key=private_key,
+            pinned_witness_key=pinned_witness_key,
+            authorize=authorize,
         )
 
     @classmethod
@@ -364,7 +391,7 @@ class SQLiteMonotonicAnchorStore:
         private_key_path: str | Path,
         pinned_witness_key: PinnedWitnessKey,
         authorize: Callable[[str], bool],
-    ) -> "SQLiteMonotonicAnchorStore":
+    ) -> SQLiteMonotonicAnchorStore:
         key_path = Path(private_key_path)
         if not key_path.is_absolute():
             raise ValueError("absolute monotonic-anchor private-key path required")
@@ -399,8 +426,11 @@ class SQLiteMonotonicAnchorStore:
         if not isinstance(private_key, Ed25519PrivateKey):
             raise QueueUnavailable("monotonic-anchor private key must be Ed25519")
         return cls(
-            path, anchor_id=anchor_id, private_key=private_key,
-            pinned_witness_key=pinned_witness_key, authorize=authorize,
+            path,
+            anchor_id=anchor_id,
+            private_key=private_key,
+            pinned_witness_key=pinned_witness_key,
+            authorize=authorize,
         )
 
     @staticmethod
@@ -434,7 +464,12 @@ class SQLiteMonotonicAnchorStore:
             resolved = path.parent.resolve(strict=True)
         except OSError as exc:
             raise QueueUnavailable("monotonic-anchor parent unavailable") from exc
-        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o077 or resolved != path.parent:
+        if (
+            not stat.S_ISDIR(parent.st_mode)
+            or parent.st_uid != os.geteuid()
+            or parent.st_mode & 0o077
+            or resolved != path.parent
+        ):
             raise QueueUnavailable("monotonic-anchor parent custody invalid")
 
     def _check_path(self) -> None:
@@ -469,10 +504,20 @@ class SQLiteMonotonicAnchorStore:
         connection.execute("PRAGMA query_only=ON")
         return connection
 
-    def _verify_chain(self, connection: sqlite3.Connection) -> tuple[list[VerifiedAnchorReceipt], VerifiedAnchorReceipt]:
-        if connection.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID or connection.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+    def _verify_chain(
+        self, connection: sqlite3.Connection
+    ) -> tuple[list[VerifiedAnchorReceipt], VerifiedAnchorReceipt]:
+        if (
+            connection.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID
+            or connection.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION
+        ):
             raise QueueUnavailable("monotonic-anchor database schema version mismatch")
-        tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+        tables = {
+            r[0]
+            for r in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
         if tables != {"anchor_meta", "anchor_receipt"}:
             raise QueueUnavailable("monotonic-anchor table inventory mismatch")
         definitions = {
@@ -482,17 +527,27 @@ class SQLiteMonotonicAnchorStore:
             )
         }
         meta_columns = [(r[1], r[2].upper(), r[3], r[5]) for r in connection.execute("PRAGMA table_info(anchor_meta)")]
-        receipt_columns = [(r[1], r[2].upper(), r[3], r[5]) for r in connection.execute("PRAGMA table_info(anchor_receipt)")]
+        receipt_columns = [
+            (r[1], r[2].upper(), r[3], r[5]) for r in connection.execute("PRAGMA table_info(anchor_receipt)")
+        ]
         if (
-            meta_columns != [
-                ("singleton", "INTEGER", 1, 1), ("schema_version", "INTEGER", 1, 0),
-                ("anchor_id", "TEXT", 1, 0), ("key_id", "TEXT", 1, 0),
-                ("anchor_public_key_sha256", "TEXT", 1, 0), ("witness_key_id", "TEXT", 1, 0),
-                ("witness_public_key_sha256", "TEXT", 1, 0), ("genesis_digest_sha256", "TEXT", 1, 0),
+            meta_columns
+            != [
+                ("singleton", "INTEGER", 1, 1),
+                ("schema_version", "INTEGER", 1, 0),
+                ("anchor_id", "TEXT", 1, 0),
+                ("key_id", "TEXT", 1, 0),
+                ("anchor_public_key_sha256", "TEXT", 1, 0),
+                ("witness_key_id", "TEXT", 1, 0),
+                ("witness_public_key_sha256", "TEXT", 1, 0),
+                ("genesis_digest_sha256", "TEXT", 1, 0),
             ]
-            or receipt_columns != [
-                ("sequence", "INTEGER", 1, 1), ("digest_sha256", "TEXT", 1, 0),
-                ("previous_digest_sha256", "TEXT", 0, 0), ("receipt", "BLOB", 1, 0),
+            or receipt_columns
+            != [
+                ("sequence", "INTEGER", 1, 1),
+                ("digest_sha256", "TEXT", 1, 0),
+                ("previous_digest_sha256", "TEXT", 0, 0),
+                ("receipt", "BLOB", 1, 0),
                 ("created_ns", "INTEGER", 1, 0),
             ]
             or "WITHOUTROWID" not in definitions.get("anchor_meta", "")
@@ -506,7 +561,10 @@ class SQLiteMonotonicAnchorStore:
             or "UNIQUE" not in definitions.get("anchor_receipt", "")
             or "CHECK(LENGTH(DIGEST_SHA256)=64)" not in definitions.get("anchor_receipt", "")
             or "CHECK(CREATED_NS>0)" not in definitions.get("anchor_receipt", "")
-            or connection.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone() is not None
+            or connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            ).fetchone()
+            is not None
             or connection.execute("SELECT 1 FROM sqlite_master WHERE type='view' LIMIT 1").fetchone() is not None
         ):
             raise QueueUnavailable("monotonic-anchor table schema mismatch")
@@ -514,7 +572,12 @@ class SQLiteMonotonicAnchorStore:
             r[0]: "".join((r[1] or "").upper().split())
             for r in connection.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'")
         }
-        expected_triggers = {"anchor_receipt_no_update", "anchor_receipt_no_delete", "anchor_meta_no_update", "anchor_meta_no_delete"}
+        expected_triggers = {
+            "anchor_receipt_no_update",
+            "anchor_receipt_no_delete",
+            "anchor_meta_no_update",
+            "anchor_meta_no_delete",
+        }
         if set(triggers) != expected_triggers:
             raise QueueUnavailable("monotonic-anchor append-only trigger inventory mismatch")
         for name, definition in triggers.items():
@@ -522,22 +585,44 @@ class SQLiteMonotonicAnchorStore:
             action = "BEFOREUPDATEON" if name.endswith("no_update") else "BEFOREDELETEON"
             if action + table not in definition or "RAISE(ABORT" not in definition:
                 raise QueueUnavailable("monotonic-anchor append-only trigger definition mismatch")
-        meta = connection.execute("SELECT schema_version,anchor_id,key_id,anchor_public_key_sha256,witness_key_id,witness_public_key_sha256,genesis_digest_sha256 FROM anchor_meta WHERE singleton=1").fetchone()
-        if meta is None or tuple(meta[:6]) != (
-            _SCHEMA_VERSION, self.anchor_id, self.key_id, self.pinned_anchor_key.fingerprint_sha256,
-            self.pinned_witness_key.key_id, self.pinned_witness_key.fingerprint_sha256,
-        ) or not isinstance(meta[6], str) or _HEX.fullmatch(meta[6]) is None:
+        meta = connection.execute(
+            "SELECT schema_version,anchor_id,key_id,anchor_public_key_sha256,witness_key_id,witness_public_key_sha256,genesis_digest_sha256 FROM anchor_meta WHERE singleton=1"
+        ).fetchone()
+        if (
+            meta is None
+            or tuple(meta[:6])
+            != (
+                _SCHEMA_VERSION,
+                self.anchor_id,
+                self.key_id,
+                self.pinned_anchor_key.fingerprint_sha256,
+                self.pinned_witness_key.key_id,
+                self.pinned_witness_key.fingerprint_sha256,
+            )
+            or not isinstance(meta[6], str)
+            or _HEX.fullmatch(meta[6]) is None
+        ):
             raise QueueUnavailable("monotonic-anchor metadata identity mismatch")
         records: list[VerifiedAnchorReceipt] = []
         previous_anchor: VerifiedAnchorReceipt | None = None
         previous_witness: VerifiedWitnessReceipt | None = None
-        for row in connection.execute("SELECT sequence,digest_sha256,previous_digest_sha256,receipt,created_ns FROM anchor_receipt ORDER BY sequence"):
+        for row in connection.execute(
+            "SELECT sequence,digest_sha256,previous_digest_sha256,receipt,created_ns FROM anchor_receipt ORDER BY sequence"
+        ):
             sequence, digest, previous_digest, raw, created_ns = row
-            if type(sequence) is not int or sequence != len(records) or type(raw) is not bytes or type(created_ns) is not int or created_ns <= 0:
+            if (
+                type(sequence) is not int
+                or sequence != len(records)
+                or type(raw) is not bytes
+                or type(created_ns) is not int
+                or created_ns <= 0
+            ):
                 raise QueueUnavailable("monotonic-anchor log sequence or record invalid")
             verified = verify_anchor_receipt(
-                raw, pinned_anchor_key=self.pinned_anchor_key,
-                pinned_witness_key=self.pinned_witness_key, expected_anchor_id=self.anchor_id,
+                raw,
+                pinned_anchor_key=self.pinned_anchor_key,
+                pinned_witness_key=self.pinned_witness_key,
+                expected_anchor_id=self.anchor_id,
             )
             if verified.sequence != sequence or verified.digest_sha256 != digest:
                 raise QueueUnavailable("monotonic-anchor stored digest or sequence mismatch")
@@ -547,7 +632,10 @@ class SQLiteMonotonicAnchorStore:
                 if verified.witness.payload["previous_receipt_sha256"] is not None:
                     raise QueueUnavailable("monotonic-anchor witness genesis invalid")
             else:
-                if previous_digest != previous_anchor.digest_sha256 or verified.previous_anchor_sha256 != previous_anchor.digest_sha256:
+                if (
+                    previous_digest != previous_anchor.digest_sha256
+                    or verified.previous_anchor_sha256 != previous_anchor.digest_sha256
+                ):
                     raise QueueUnavailable("monotonic-anchor receipt chain fork or gap")
                 _validate_successor(previous_witness, verified.witness.payload)
             previous_anchor = verified
@@ -574,14 +662,22 @@ class SQLiteMonotonicAnchorStore:
             connection.close()
 
     def read_history_after(self, *, expected_sequence: int, expected_witness_receipt_sha256: str) -> tuple[bytes, ...]:
-        if type(expected_sequence) is not int or expected_sequence < 0 or not isinstance(expected_witness_receipt_sha256, str) or _HEX.fullmatch(expected_witness_receipt_sha256) is None:
+        if (
+            type(expected_sequence) is not int
+            or expected_sequence < 0
+            or not isinstance(expected_witness_receipt_sha256, str)
+            or _HEX.fullmatch(expected_witness_receipt_sha256) is None
+        ):
             raise ValueError("invalid monotonic-anchor history cursor")
         self._check_authority()
         connection = self._connect_readonly()
         try:
             connection.execute("BEGIN")
             records, _ = self._verify_chain(connection)
-            if expected_sequence >= len(records) or records[expected_sequence].witness.digest_sha256 != expected_witness_receipt_sha256:
+            if (
+                expected_sequence >= len(records)
+                or records[expected_sequence].witness.digest_sha256 != expected_witness_receipt_sha256
+            ):
                 raise QueueUnavailable("local witness head is not an ancestor of external anchor")
             if len(records) - expected_sequence - 1 > _MAX_HISTORY:
                 raise QueueUnavailable("monotonic-anchor recovery history exceeds configured bound")
@@ -595,8 +691,33 @@ class SQLiteMonotonicAnchorStore:
         finally:
             connection.close()
 
+    def read_all_history(self) -> tuple[bytes, ...]:
+        """Return the bounded, fully verified local anchor chain for TPM reconciliation."""
+        self._check_authority()
+        connection = self._connect_readonly()
+        try:
+            connection.execute("BEGIN")
+            records, _ = self._verify_chain(connection)
+            if len(records) - 1 > _MAX_HISTORY:
+                raise QueueUnavailable("monotonic-anchor history exceeds configured bound")
+            result = tuple(record.raw for record in records)
+            self._check_authority()
+            connection.commit()
+            return result
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def compare_and_swap(self, *, expected_sequence: int, expected_anchor_sha256: str, witness_receipt: bytes) -> bytes:
-        if type(expected_sequence) is not int or expected_sequence < 0 or not isinstance(expected_anchor_sha256, str) or _HEX.fullmatch(expected_anchor_sha256) is None or type(witness_receipt) is not bytes:
+        if (
+            type(expected_sequence) is not int
+            or expected_sequence < 0
+            or not isinstance(expected_anchor_sha256, str)
+            or _HEX.fullmatch(expected_anchor_sha256) is None
+            or type(witness_receipt) is not bytes
+        ):
             raise ValueError("invalid monotonic-anchor CAS request")
         self._check_authority()
         self._check_path()
@@ -606,18 +727,29 @@ class SQLiteMonotonicAnchorStore:
             connection.execute("BEGIN IMMEDIATE")
             connection.row_factory = sqlite3.Row
             records, current = self._verify_chain(connection)
-            if current.sequence != expected_sequence or not hmac.compare_digest(current.digest_sha256, expected_anchor_sha256):
+            if current.sequence != expected_sequence or not hmac.compare_digest(
+                current.digest_sha256, expected_anchor_sha256
+            ):
                 raise QueueUnavailable("monotonic-anchor CAS conflict")
             candidate_witness = verify_signed_receipt(witness_receipt, pinned_key=self.pinned_witness_key)
             _validate_successor(current.witness, candidate_witness.payload)
             raw = _sign_anchor(self.private_key, self.key_id, self.anchor_id, witness_receipt, current.digest_sha256)
             verified = verify_anchor_receipt(
-                raw, pinned_anchor_key=self.pinned_anchor_key,
-                pinned_witness_key=self.pinned_witness_key, expected_anchor_id=self.anchor_id,
+                raw,
+                pinned_anchor_key=self.pinned_anchor_key,
+                pinned_witness_key=self.pinned_witness_key,
+                expected_anchor_id=self.anchor_id,
             )
-            connection.execute("INSERT INTO anchor_receipt VALUES(?,?,?,?,?)", (
-                verified.sequence, verified.digest_sha256, current.digest_sha256, raw, time.time_ns(),
-            ))
+            connection.execute(
+                "INSERT INTO anchor_receipt VALUES(?,?,?,?,?)",
+                (
+                    verified.sequence,
+                    verified.digest_sha256,
+                    current.digest_sha256,
+                    raw,
+                    time.time_ns(),
+                ),
+            )
             self._check_authority()
             connection.commit()
         except BaseException:
@@ -672,8 +804,11 @@ def create_anchor_app(
 
     @app.get("/v1/anchors/{anchor_id}/history")
     def read_history(
-        anchor_id: str, request: Request, after_sequence: int,
-        after_witness_digest: str, limit: int = _MAX_HISTORY_PAGE,
+        anchor_id: str,
+        request: Request,
+        after_sequence: int,
+        after_witness_digest: str,
+        limit: int = _MAX_HISTORY_PAGE,
     ):
         authorize(request)
         if anchor_id != store.anchor_id:
@@ -687,7 +822,7 @@ def create_anchor_app(
             )
         except (QueueUnavailable, ValueError) as exc:
             raise HTTPException(status_code=409, detail="anchor history cursor rejected") from exc
-        return {"records_b64": [_b64(record) for record in records[:limit + 1]]}
+        return {"records_b64": [_b64(record) for record in records[: limit + 1]]}
 
     @app.post("/v1/anchors/{anchor_id}/compare-and-swap")
     async def compare_and_swap(anchor_id: str, request: Request):
@@ -701,7 +836,11 @@ def create_anchor_app(
             body = _decode_json(raw_body)
         except QueueUnavailable as exc:
             raise HTTPException(status_code=400, detail="anchor CAS JSON invalid") from exc
-        if not isinstance(body, dict) or set(body) != {"expected_sequence", "expected_anchor_sha256", "witness_receipt_b64"}:
+        if not isinstance(body, dict) or set(body) != {
+            "expected_sequence",
+            "expected_anchor_sha256",
+            "witness_receipt_b64",
+        }:
             raise HTTPException(status_code=400, detail="anchor CAS schema mismatch")
         try:
             witness_raw = _unb64(body["witness_receipt_b64"])
@@ -766,11 +905,18 @@ class HTTPSMonotonicAnchorClient:
         except ValueError as exc:
             raise ValueError("invalid HTTPS monotonic-anchor port") from exc
         if (
-            parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-            or parsed.query or parsed.fragment or parsed.path not in ("", "/")
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in ("", "/")
             or (port is not None and not 1 <= port <= 65535)
-            or not isinstance(anchor_id, str) or _ANCHOR_ID.fullmatch(anchor_id) is None
-            or type(timeout) not in (int, float) or not 0 < timeout <= 30
+            or not isinstance(anchor_id, str)
+            or _ANCHOR_ID.fullmatch(anchor_id) is None
+            or type(timeout) not in (int, float)
+            or not 0 < timeout <= 30
         ):
             raise ValueError("invalid HTTPS monotonic-anchor client configuration")
         self.base_url = f"https://{parsed.netloc}"
@@ -793,7 +939,9 @@ class HTTPSMonotonicAnchorClient:
             )
         self._opener = opener
 
-    def _request(self, method: str, path: str, body: Mapping[str, Any] | None = None, *, missing_ok: bool = False) -> dict[str, Any] | None:
+    def _request(
+        self, method: str, path: str, body: Mapping[str, Any] | None = None, *, missing_ok: bool = False
+    ) -> dict[str, Any] | None:
         data = None if body is None else _canonical(dict(body))
         if data is not None and len(data) > _MAX_RECORD:
             raise QueueUnavailable("monotonic-anchor request too large")
@@ -801,7 +949,11 @@ class HTTPSMonotonicAnchorClient:
             self.base_url + path,
             data=data,
             method=method,
-            headers={"Accept": "application/json", "Accept-Encoding": "identity", **({"Content-Type": "application/json"} if data is not None else {})},
+            headers={
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                **({"Content-Type": "application/json"} if data is not None else {}),
+            },
         )
         try:
             response = self._opener.open(request, timeout=self.timeout)
@@ -816,7 +968,11 @@ class HTTPSMonotonicAnchorClient:
         try:
             status = getattr(response, "status", response.getcode())
             headers = response.headers
-            if status != 200 or headers.get("Content-Encoding", "identity").lower() != "identity" or headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            if (
+                status != 200
+                or headers.get("Content-Encoding", "identity").lower() != "identity"
+                or headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json"
+            ):
                 raise QueueUnavailable("external monotonic-anchor response headers invalid")
             length = headers.get("Content-Length")
             if length is not None and (not length.isascii() or not length.isdigit() or int(length) > _MAX_RECORD):
@@ -833,8 +989,10 @@ class HTTPSMonotonicAnchorClient:
 
     def _verify(self, raw: bytes) -> VerifiedAnchorReceipt:
         return verify_anchor_receipt(
-            raw, pinned_anchor_key=self.pinned_anchor_key,
-            pinned_witness_key=self.pinned_witness_key, expected_anchor_id=self.anchor_id,
+            raw,
+            pinned_anchor_key=self.pinned_anchor_key,
+            pinned_witness_key=self.pinned_witness_key,
+            expected_anchor_id=self.anchor_id,
         )
 
     def read_latest(self) -> bytes | None:
@@ -849,21 +1007,33 @@ class HTTPSMonotonicAnchorClient:
         return raw
 
     def read_history_after(self, *, expected_sequence: int, expected_witness_receipt_sha256: str) -> tuple[bytes, ...]:
-        if type(expected_sequence) is not int or expected_sequence < 0 or not isinstance(expected_witness_receipt_sha256, str) or _HEX.fullmatch(expected_witness_receipt_sha256) is None:
+        if (
+            type(expected_sequence) is not int
+            or expected_sequence < 0
+            or not isinstance(expected_witness_receipt_sha256, str)
+            or _HEX.fullmatch(expected_witness_receipt_sha256) is None
+        ):
             raise ValueError("invalid monotonic-anchor history cursor")
         cursor_sequence = expected_sequence
         cursor_witness_digest = expected_witness_receipt_sha256
         prior_anchor: VerifiedAnchorReceipt | None = None
         complete: list[bytes] = []
         while len(complete) <= _MAX_HISTORY + 1:
-            query = urllib.parse.urlencode({
-                "after_sequence": str(cursor_sequence),
-                "after_witness_digest": cursor_witness_digest,
-                "limit": str(_MAX_HISTORY_PAGE),
-            })
+            query = urllib.parse.urlencode(
+                {
+                    "after_sequence": str(cursor_sequence),
+                    "after_witness_digest": cursor_witness_digest,
+                    "limit": str(_MAX_HISTORY_PAGE),
+                }
+            )
             path = f"/v1/anchors/{self.anchor_id}/history?{query}"
             value = self._request("GET", path)
-            if value is None or set(value) != {"records_b64"} or not isinstance(value["records_b64"], list) or len(value["records_b64"]) not in (1, 2):
+            if (
+                value is None
+                or set(value) != {"records_b64"}
+                or not isinstance(value["records_b64"], list)
+                or len(value["records_b64"]) not in (1, 2)
+            ):
                 raise QueueUnavailable("external monotonic-anchor history schema invalid")
             page = tuple(_unb64(item) for item in value["records_b64"])
             base = self._verify(page[0])
@@ -876,10 +1046,7 @@ class HTTPSMonotonicAnchorClient:
             if len(page) == 1:
                 return tuple(complete)
             next_record = self._verify(page[1])
-            if (
-                next_record.sequence != base.sequence + 1
-                or next_record.previous_anchor_sha256 != base.digest_sha256
-            ):
+            if next_record.sequence != base.sequence + 1 or next_record.previous_anchor_sha256 != base.digest_sha256:
                 raise QueueUnavailable("external monotonic-anchor history chain gap")
             _validate_successor(base.witness, next_record.witness.payload)
             complete.append(page[1])
@@ -892,11 +1059,15 @@ class HTTPSMonotonicAnchorClient:
 
     def compare_and_swap(self, *, expected_sequence: int, expected_anchor_sha256: str, witness_receipt: bytes) -> bytes:
         path = f"/v1/anchors/{self.anchor_id}/compare-and-swap"
-        value = self._request("POST", path, {
-            "expected_sequence": expected_sequence,
-            "expected_anchor_sha256": expected_anchor_sha256,
-            "witness_receipt_b64": _b64(witness_receipt),
-        })
+        value = self._request(
+            "POST",
+            path,
+            {
+                "expected_sequence": expected_sequence,
+                "expected_anchor_sha256": expected_anchor_sha256,
+                "witness_receipt_b64": _b64(witness_receipt),
+            },
+        )
         if value is None or set(value) != {"receipt_b64"}:
             raise QueueUnavailable("external monotonic-anchor CAS response schema invalid")
         raw = _unb64(value["receipt_b64"])
@@ -931,8 +1102,10 @@ class ExternallyAnchoredMonotonicWitness:
 
     def _verify_anchor(self, raw: bytes) -> VerifiedAnchorReceipt:
         return verify_anchor_receipt(
-            raw, pinned_anchor_key=self._anchor_key,
-            pinned_witness_key=self._witness_key, expected_anchor_id=self._anchor.anchor_id,
+            raw,
+            pinned_anchor_key=self._anchor_key,
+            pinned_witness_key=self._witness_key,
+            expected_anchor_id=self._anchor.anchor_id,
         )
 
     def read_latest(self) -> bytes | None:
@@ -987,10 +1160,14 @@ class ExternallyAnchoredMonotonicWitness:
             # now-recovered local head and fetch the next bounded history segment.
         raise QueueUnavailable("external monotonic anchor kept advancing during recovery")
 
-    def compare_and_swap(self, *, expected_sequence: int, expected_receipt_sha256: str, payload: Mapping[str, Any]) -> bytes:
+    def compare_and_swap(
+        self, *, expected_sequence: int, expected_receipt_sha256: str, payload: Mapping[str, Any]
+    ) -> bytes:
         current_raw = self.read_latest()
         current = verify_signed_receipt(current_raw, pinned_key=self._witness_key)
-        if current.payload["sequence"] != expected_sequence or not hmac.compare_digest(current.digest_sha256, expected_receipt_sha256):
+        if current.payload["sequence"] != expected_sequence or not hmac.compare_digest(
+            current.digest_sha256, expected_receipt_sha256
+        ):
             raise QueueUnavailable("externally anchored witness predecessor changed")
         anchor_raw = self._anchor.read_latest()
         if anchor_raw is None:
