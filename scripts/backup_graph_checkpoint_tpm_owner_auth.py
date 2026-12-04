@@ -27,7 +27,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "src"))
 
+from assistx.owner_auth_backup_witness import (  # noqa: E402
+    OwnerAuthBackupWitnessHold,
+    build_identity_sha256,
+    load_owner_auth_backup_witness,
+)
 from set_graph_checkpoint_tpm_owner_auth import (  # noqa: E402
     AUTH_BYTES,
     DEFAULT_AUTH_FILE,
@@ -58,6 +64,9 @@ RESTORE_LOCK_FILENAME = OWNER_AUTH_LOCK_FILENAME
 RESTORE_TEMP_PREFIX = OWNER_AUTH_TEMP_PREFIX
 BACKUP_CONFIRMATION = "ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB"
 RESTORE_CONFIRMATION = "RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP"
+WITNESS_ANCHOR_CONFIRMATION = "ANCHOR-OWNER-AUTH-BACKUP-GENERATION"
+DEFAULT_WITNESS_SCOPE = "owner-auth-backup-deathstar"
+DEFAULT_WITNESS_EPOCH = 1
 BACKUP_GENERATION_SCHEMA = "assistx.owner-auth-backup-generation.v1"
 BACKUP_GENERATION_PREFIX = ".owner.auth.backup-generation."
 BACKUP_GENERATION_TEMP_PREFIX = ".owner.auth.backup-publish."
@@ -666,6 +675,8 @@ def _record_backup_generation(
     expected_serial: str,
     expected_uuid: str,
     expected_backup_sha256: str,
+    *,
+    witness=None,
 ) -> dict:
     directory_fd, lock_fd = _open_backup_generation_lock()
     try:
@@ -675,6 +686,14 @@ def _record_backup_generation(
         if not hmac.compare_digest(backup_digest, expected_backup_sha256):
             raise BackupHold("encrypted backup changed after its successful restore-test")
         records = _read_backup_generation_records(directory_fd)
+        if witness is not None:
+            try:
+                witness.require_local_head(records)
+            except OwnerAuthBackupWitnessHold as exc:
+                raise BackupHold(
+                    "local backup-generation history is not aligned with the "
+                    "independent TPM-anchored witness"
+                ) from exc
         generation = len(records) + 1
         previous_digest = (
             records[-1]["record_sha256"] if records else BACKUP_GENERATION_ZERO
@@ -701,6 +720,15 @@ def _record_backup_generation(
             hashlib.sha256(readback).hexdigest(), record["backup_sha256"]
         ):
             raise BackupHold("encrypted backup changed during generation publication")
+        if witness is not None:
+            try:
+                witness.advance_generation(record)
+            except OwnerAuthBackupWitnessHold as exc:
+                raise BackupHold(
+                    "local backup generation is durably committed but TPM-anchored "
+                    "witness advancement is incomplete; use the explicit anchor "
+                    "reconciliation command after reviewing the evidence"
+                ) from exc
         return record
     finally:
         _close_backup_generation_lock(directory_fd, lock_fd)
@@ -766,7 +794,12 @@ def _prompt_passphrase(*, confirm: bool) -> str:
 
 
 def backup_owner_auth(
-    directory: Path, expected_serial: str, expected_uuid: str, passphrase: str
+    directory: Path,
+    expected_serial: str,
+    expected_uuid: str,
+    passphrase: str,
+    *,
+    witness=None,
 ) -> dict:
     _check_root()
     _check_host()
@@ -785,8 +818,11 @@ def backup_owner_auth(
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("encrypted backup restore-test did not match the source credential")
     generation_record = _record_backup_generation(
-        destination, expected_serial, expected_uuid,
+        destination,
+        expected_serial,
+        expected_uuid,
         hashlib.sha256(restored_blob).hexdigest(),
+        witness=witness,
     )
     return {
         "action": "backup-owner-auth",
@@ -803,11 +839,17 @@ def backup_owner_auth(
         "credential_matches_source": True,
         "secret_contents_recorded": False,
         "media": media,
+        **_witness_report(witness),
     }
 
 
 def verify_owner_auth_backup(
-    backup_file: Path, expected_serial: str, expected_uuid: str, passphrase: str
+    backup_file: Path,
+    expected_serial: str,
+    expected_uuid: str,
+    passphrase: str,
+    *,
+    witness=None,
 ) -> dict:
     if backup_file.name != BACKUP_FILENAME:
         raise BackupHold("encrypted backup filename does not match the supported format")
@@ -821,6 +863,7 @@ def verify_owner_auth_backup(
     generation_record = _require_current_backup_generation(
         blob, expected_serial, expected_uuid
     )
+    _require_witness_generation(witness, generation_record)
     restored_secret = decrypt_credential(blob, passphrase)
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("restored credential does not match the root-only source credential")
@@ -838,6 +881,7 @@ def verify_owner_auth_backup(
         "credential_matches_source": True,
         "secret_contents_recorded": False,
         "media": media,
+        **_witness_report(witness),
     }
 
 
@@ -857,7 +901,12 @@ def _write_owner_auth_file(secret: bytes, *, pre_publish_check=None) -> bool:
 
 
 def restore_owner_auth_backup(
-    backup_file: Path, expected_serial: str, expected_uuid: str, passphrase: str
+    backup_file: Path,
+    expected_serial: str,
+    expected_uuid: str,
+    passphrase: str,
+    *,
+    witness=None,
 ) -> dict:
     if backup_file.name != BACKUP_FILENAME:
         raise BackupHold("encrypted backup filename does not match the supported format")
@@ -871,6 +920,7 @@ def restore_owner_auth_backup(
     generation_record = _require_current_backup_generation(
         blob, expected_serial, expected_uuid
     )
+    _require_witness_generation(witness, generation_record)
 
     # Existing credentials are checked under the publication lock after TPM
     # proof, so an orphaned post-link temporary can be reconciled first.
@@ -891,11 +941,15 @@ def restore_owner_auth_backup(
             "no owner authorization file was created or overwritten"
         ) from exc
 
+    def pre_publish_check(directory_fd):
+        current = _require_current_backup_generation_at(
+            directory_fd, blob, expected_serial, expected_uuid
+        )
+        _require_witness_generation(witness, current)
+
     file_created = _write_owner_auth_file(
         secret,
-        pre_publish_check=lambda directory_fd: _require_current_backup_generation_at(
-            directory_fd, blob, expected_serial, expected_uuid
-        ),
+        pre_publish_check=pre_publish_check,
     )
     restored = _read_owner_auth()
     if not hmac.compare_digest(secret, restored):
@@ -920,6 +974,85 @@ def restore_owner_auth_backup(
         "restore_test": "PASS",
         "secret_contents_recorded": False,
         "media": media,
+        **_witness_report(witness),
+    }
+
+
+def _witness_report(witness) -> dict:
+    if witness is None:
+        return {
+            "rollback_protection": "LOCAL_CHAIN_ONLY",
+            "witness_anchor_status": "NOT_CONFIGURED",
+            "witness_scope_id": None,
+            "witness_epoch": None,
+        }
+    return {
+        "rollback_protection": "TPM_ANCHORED_WITNESS",
+        "witness_anchor_status": "PASS",
+        "witness_scope_id": witness.scope_id,
+        "witness_epoch": witness.epoch,
+    }
+
+
+def _require_witness_generation(witness, record: dict) -> None:
+    if witness is None:
+        return
+    try:
+        witness.require_generation(record)
+    except OwnerAuthBackupWitnessHold as exc:
+        raise BackupHold(str(exc)) from exc
+
+
+def anchor_owner_auth_backup(
+    backup_file: Path,
+    expected_serial: str,
+    expected_uuid: str,
+    passphrase: str,
+    *,
+    witness,
+) -> dict:
+    """Reconcile one committed local generation with its TPM-anchored witness."""
+    if backup_file.name != BACKUP_FILENAME:
+        raise BackupHold("encrypted backup filename does not match the supported format")
+    if witness is None:
+        raise BackupHold("TPM-anchored witness configuration is required")
+    _check_root()
+    _check_host()
+    media = validate_removable_directory(
+        backup_file.parent, expected_serial, expected_uuid, create=False
+    )
+    blob = _read_backup_file(backup_file)
+    secret = decrypt_credential(blob, passphrase)
+    source_secret = _read_owner_auth()
+    if not hmac.compare_digest(secret, source_secret):
+        raise BackupHold(
+            "backup plaintext does not match the current root-only owner credential"
+        )
+    generation_record = _require_current_backup_generation(
+        blob, expected_serial, expected_uuid
+    )
+    try:
+        anchor_status = witness.advance_generation(generation_record)
+        witness.require_generation(generation_record)
+    except OwnerAuthBackupWitnessHold as exc:
+        raise BackupHold(
+            "owner-auth backup generation could not be reconciled with the "
+            "TPM-anchored witness"
+        ) from exc
+    return {
+        "action": "anchor-owner-auth-backup-generation",
+        "status": "PASS",
+        "host": EXPECTED_HOSTNAME,
+        "backup_path": str(backup_file),
+        "backup_sha256": hashlib.sha256(blob).hexdigest(),
+        "backup_generation": generation_record["generation"],
+        "backup_generation_record_sha256": generation_record["record_sha256"],
+        "witness_anchor_status": anchor_status,
+        "rollback_protection": "TPM_ANCHORED_WITNESS",
+        "witness_scope_id": witness.scope_id,
+        "witness_epoch": witness.epoch,
+        "secret_contents_recorded": False,
+        "media": media,
     }
 
 
@@ -932,43 +1065,130 @@ def main(argv: list[str] | None = None) -> int:
     backup.add_argument("--expected-device-serial", required=True)
     backup.add_argument("--expected-filesystem-uuid", required=True)
     backup.add_argument("--confirm-removable-backup", required=True)
+    backup.add_argument("--witness-config", type=Path)
+    backup.add_argument("--allow-local-only", action="store_true")
 
     verify = subparsers.add_parser("verify", help="restore-test an existing encrypted backup")
     verify.add_argument("--backup-file", type=Path, required=True)
     verify.add_argument("--expected-device-serial", required=True)
     verify.add_argument("--expected-filesystem-uuid", required=True)
+    verify.add_argument("--witness-config", type=Path)
+    verify.add_argument("--allow-local-only", action="store_true")
 
     restore = subparsers.add_parser("restore", help="restore a missing owner-auth file from encrypted removable media")
     restore.add_argument("--backup-file", type=Path, required=True)
     restore.add_argument("--expected-device-serial", required=True)
     restore.add_argument("--expected-filesystem-uuid", required=True)
     restore.add_argument("--confirm-restore-owner-auth", required=True)
+    restore.add_argument("--witness-config", type=Path)
+    restore.add_argument("--allow-local-only", action="store_true")
+
+    anchor = subparsers.add_parser(
+        "anchor",
+        help="reconcile one committed local generation with the TPM-anchored witness",
+    )
+    anchor.add_argument("--backup-file", type=Path, required=True)
+    anchor.add_argument("--expected-device-serial", required=True)
+    anchor.add_argument("--expected-filesystem-uuid", required=True)
+    anchor.add_argument("--witness-config", type=Path, required=True)
+    anchor.add_argument("--confirm-witness-anchor", required=True)
+
+    identity = subparsers.add_parser(
+        "witness-identity",
+        help="print the immutable identity digest to register on the witness host",
+    )
+    identity.add_argument("--scope-id", default=DEFAULT_WITNESS_SCOPE)
+    identity.add_argument("--epoch", type=int, default=DEFAULT_WITNESS_EPOCH)
 
     args = parser.parse_args(argv)
+    if args.command == "witness-identity":
+        try:
+            identity_sha256 = build_identity_sha256(
+                host=EXPECTED_HOSTNAME,
+                generation_schema=BACKUP_GENERATION_SCHEMA,
+                backup_filename=BACKUP_FILENAME,
+                credential_bytes=AUTH_BYTES,
+                scope_id=args.scope_id,
+                epoch=args.epoch,
+            )
+        except OwnerAuthBackupWitnessHold as exc:
+            print(json.dumps({"status": "HOLD", "reason": str(exc)}, sort_keys=True))
+            return 2
+        print(json.dumps({
+            "status": "PASS",
+            "host": EXPECTED_HOSTNAME,
+            "scope_id": args.scope_id,
+            "epoch": args.epoch,
+            "identity_sha256": identity_sha256,
+            "tpm_anchor_required": True,
+        }, sort_keys=True, indent=2))
+        return 0
+
     try:
         _check_root()
         _check_host()
+        witness = None
+        witness_config = getattr(args, "witness_config", None)
+        allow_local_only = getattr(args, "allow_local_only", False)
+        if witness_config is not None and allow_local_only:
+            raise BackupHold("choose a TPM-anchored witness config or explicit local-only mode, not both")
+        if witness_config is not None:
+            try:
+                witness = load_owner_auth_backup_witness(
+                    witness_config,
+                    host=EXPECTED_HOSTNAME,
+                    generation_schema=BACKUP_GENERATION_SCHEMA,
+                    backup_filename=BACKUP_FILENAME,
+                    credential_bytes=AUTH_BYTES,
+                )
+            except OwnerAuthBackupWitnessHold as exc:
+                raise BackupHold(str(exc)) from exc
+        elif args.command in ("backup", "verify", "restore") and not allow_local_only:
+            raise BackupHold(
+                "TPM-anchored witness config is required; use --allow-local-only "
+                "only for isolated qualification without rollback protection"
+            )
         if args.command == "backup":
             if args.confirm_removable_backup != BACKUP_CONFIRMATION:
                 raise BackupHold("explicit removable-media backup confirmation did not match")
             passphrase = _prompt_passphrase(confirm=True)
             report = backup_owner_auth(
-                args.directory, args.expected_device_serial,
-                args.expected_filesystem_uuid, passphrase,
+                args.directory,
+                args.expected_device_serial,
+                args.expected_filesystem_uuid,
+                passphrase,
+                witness=witness,
             )
         elif args.command == "verify":
             passphrase = _prompt_passphrase(confirm=False)
             report = verify_owner_auth_backup(
-                args.backup_file, args.expected_device_serial,
-                args.expected_filesystem_uuid, passphrase,
+                args.backup_file,
+                args.expected_device_serial,
+                args.expected_filesystem_uuid,
+                passphrase,
+                witness=witness,
             )
-        else:
+        elif args.command == "restore":
             if args.confirm_restore_owner_auth != RESTORE_CONFIRMATION:
                 raise BackupHold("explicit owner-auth restore confirmation did not match")
             passphrase = _prompt_passphrase(confirm=False)
             report = restore_owner_auth_backup(
-                args.backup_file, args.expected_device_serial,
-                args.expected_filesystem_uuid, passphrase,
+                args.backup_file,
+                args.expected_device_serial,
+                args.expected_filesystem_uuid,
+                passphrase,
+                witness=witness,
+            )
+        else:
+            if args.confirm_witness_anchor != WITNESS_ANCHOR_CONFIRMATION:
+                raise BackupHold("explicit TPM witness-anchor confirmation did not match")
+            passphrase = _prompt_passphrase(confirm=False)
+            report = anchor_owner_auth_backup(
+                args.backup_file,
+                args.expected_device_serial,
+                args.expected_filesystem_uuid,
+                passphrase,
+                witness=witness,
             )
     except (BackupHold, CeremonyHold) as exc:
         print(json.dumps({"status": "HOLD", "reason": str(exc)}, sort_keys=True))

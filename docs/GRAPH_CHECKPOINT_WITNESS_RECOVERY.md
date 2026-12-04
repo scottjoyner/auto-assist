@@ -347,10 +347,80 @@ before the credential pathname can appear. A crash before the local record is
 durably published leaves an uncommitted backup that cannot be restored.
 
 This journal detects stale removable-media copies while the local generation
-history remains intact. It is not a hardware anti-rollback anchor: a privileged
-attacker or whole-disk rollback could replace the local journal too. Binding
-the journal head to the TPM NV witness or an independently hosted witness
-remains a separate deployment gate; this change performs no TPM NV writes.
+history remains intact. By itself it is not a hardware anti-rollback anchor: a
+privileged attacker or whole-disk rollback could replace the local journal too.
+
+#### TPM-anchored generation witness
+
+The backup tool now supports an independent TPM-anchored witness scope through
+`src/assistx/owner_auth_backup_witness.py`. The remote witness head stores the
+latest generation sequence and exact local record digest. The binding requires
+`tpm_anchor=true`; an ordinary SQLite witness service rejects this scope.
+The authority must be deployed separately and use its existing TPM NV counter
+or TPM NV Extend guard. The TPM index must be dedicated to that witness
+authority and provisioned through the existing guarded ceremony.
+
+The root-only client configuration has this exact shape (all paths must be
+absolute, canonical, root-owned, and non-writable by group/other; the config
+and client private key must be mode 0600):
+
+```json
+{
+  "schema": "assistx.owner-auth-backup-witness-config.v1",
+  "base_url": "https://witness.example.tailnet:9443",
+  "ca_file": "/etc/assistx-witness/client-ca.pem",
+  "client_cert": "/etc/assistx-witness/owner-auth-backup-client.crt",
+  "client_key": "/etc/assistx-witness/owner-auth-backup-client.key",
+  "public_key_file": "/etc/assistx-witness/witness-public.ed25519",
+  "scope_id": "owner-auth-backup-deathstar",
+  "epoch": 1,
+  "tpm_anchor": true
+}
+```
+
+The pinned public-key file contains the raw 32-byte Ed25519 public key obtained
+and checked out of band. The witness service's existing local scope-registration
+command is used on the authority host; the identity digest is printed without
+secrets by:
+
+```sh
+python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py witness-identity
+```
+
+Register the returned `scope_id`, `epoch`, and `identity_sha256` using
+`scripts/register_graph_checkpoint_witness_scope.py` on the witness host,
+with its already-provisioned TPM counter or NV Extend guard. The service must
+also run in that same guarded mode. No remote scope-registration endpoint is
+added; registration remains an explicit authority-host operation.
+
+The `backup`, `verify`, and `restore` CLI commands require a witness config
+by default. `--allow-local-only` is an explicit qualification escape hatch;
+reports then say `rollback_protection=LOCAL_CHAIN_ONLY` and
+`witness_anchor_status=NOT_CONFIGURED`. They must not be represented as
+rollback-protected backups. With a witness config, backup checks that the
+remote head equals the local predecessor before appending, then advances the
+remote CAS to the new record digest. Verification and restoration require an
+exact sequence-and-digest match; restore repeats that check under the
+credential publication lock immediately before the final pathname can appear.
+An unavailable witness, stale remote head, local journal rollback, or scope/key
+mismatch is a hard HOLD.
+
+If local generation publication succeeds but the remote CAS is interrupted,
+the local record remains intact and the backup command returns HOLD. The
+explicit `anchor` subcommand can reconcile exactly one unanchored generation:
+it requires the selected backup, the passphrase, a matching current local
+owner credential, exact removable-media identity, and an exact confirmation
+token. It never writes to removable media or modifies the TPM. A lost CAS
+response is resolved only by a fresh signed witness read; uncertain outcomes
+remain HOLD. A multi-generation gap or any non-matching predecessor requires
+manual review rather than automatic catch-up.
+
+This change adds no physical TPM NV writes, does not provision the witness
+service, and does not change TPM hierarchy authorization. The TPM-backed
+anti-rollback property is not active until the independent authority, TPM
+guard, public-key pin, mTLS credentials, and immutable scope are separately
+provisioned and qualified.
+
 Keep the backup passphrase in a separate password manager or other
 independent custody system. Losing both the original credential and this
 passphrase would make the backup unusable.
