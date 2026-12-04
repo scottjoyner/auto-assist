@@ -955,6 +955,32 @@ def test_verify_holds_generation_lock_across_local_and_remote_head_checks(
     assert lock_state["held"] is False
 
 
+
+def test_anchor_cli_requires_exact_confirmation_before_passphrase_prompt(
+    monkeypatch, capsys,
+):
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "load_owner_auth_backup_witness",
+        lambda *args, **kwargs: object(),
+    )
+    monkeypatch.setattr(
+        backup, "_prompt_passphrase",
+        lambda **_: pytest.fail("anchor confirmation must precede passphrase prompt"),
+    )
+    rc = backup.main([
+        "anchor",
+        "--backup-file", "/media/backup/deathstar-owner-auth.gpg",
+        "--expected-device-serial", "serial",
+        "--expected-filesystem-uuid", "uuid",
+        "--witness-config", "/etc/assistx-witness/owner-auth-backup-witness.json",
+        "--confirm-witness-anchor", "not-the-confirmation",
+    ])
+    assert rc == 2
+    assert "explicit TPM witness-anchor confirmation" in capsys.readouterr().out
+
+
 def test_backup_file_reader_rejects_symlink(tmp_path):
     target = tmp_path / "target"
     target.write_bytes(backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE))
