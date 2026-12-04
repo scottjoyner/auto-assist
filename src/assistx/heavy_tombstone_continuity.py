@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .heavy_cold_tombstone_replica import VerifiedColdReplica
+from .heavy_graph_delivery import _canonical as _archive_canonical, _mac
 from .heavy_graph_restore import GraphArchiveReader
 from .heavy_task_queue import QueueUnavailable
 from .heavy_tombstone_witness import (
@@ -204,6 +205,48 @@ def verify_and_build_replica_successor(
     )
 
 
+def _verify_archive_boundaries(
+    reader: GraphArchiveReader,
+    previous: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+) -> tuple[int, str, int]:
+    """Check both checkpoints against actual authenticated sealed boundaries."""
+    required: dict[int, str] = {0: "0" * 64}
+    for payload in (previous, candidate):
+        for cursor_field, head_field in (
+            ("archive_cursor", "archive_head_sha256"),
+            ("retention_cursor", "retention_head_sha256"),
+        ):
+            cursor, head = payload[cursor_field], payload[head_field]
+            if cursor in required and required[cursor] != head:
+                raise QueueUnavailable("conflicting archive boundary commitments")
+            required[cursor] = head
+    if (candidate["archive_cursor"], candidate["archive_head_sha256"]) != (
+        reader.cursor, reader.head
+    ):
+        raise QueueUnavailable("archive evidence differs from continuity proposal")
+    cursor, head, segments = 0, "0" * 64, 0
+    seen = {0}
+    for batches in reader.segments():
+        payload = reader._payload(cursor, head, batches)
+        envelope = {
+            "payload": payload,
+            "mac": _mac(reader.key, "heavy-archive-segment.v1", payload),
+        }
+        head = hashlib.sha256(_archive_canonical(envelope).encode()).hexdigest()
+        cursor = payload["through"]
+        segments += 1
+        if cursor in required:
+            if required[cursor] != head:
+                raise QueueUnavailable("authenticated archive boundary digest mismatch")
+            seen.add(cursor)
+    if (cursor, head) != (reader.cursor, reader.head):
+        raise QueueUnavailable("authenticated archive prefix incomplete")
+    if not required.keys() <= seen:
+        raise QueueUnavailable("retention or archive cursor is not a sealed boundary")
+    return cursor, head, segments
+
+
 def verify_and_build_replica_successor_from_custodied_archive(
     previous_receipt_raw: bytes,
     candidate_payload: Mapping[str, Any],
@@ -219,35 +262,30 @@ def verify_and_build_replica_successor_from_custodied_archive(
 
     archive_reader must be a GraphArchiveReader opened from independently
     pinned archive custody (for example, open_custodied_reader()). Its complete
-    trusted prefix is audited before and after the key/replica handoff. The
+    trusted prefix is audited before and after the key/replica handoff.
+    Both checkpoints must name actual sealed archive and retention boundaries.
+    This does not establish an archive-to-tombstone key mapping. The
     witness service must still independently fetch and validate this evidence;
     this client wrapper does not prove source-owner completeness or admin
     separation.
     """
     if not isinstance(archive_reader, GraphArchiveReader):
         raise QueueUnavailable("custodied graph archive reader required")
-    before = archive_reader.audit()
-    if (
-        not isinstance(before, Mapping)
-        or before.get("status") != "verified"
-        or type(before.get("cursor")) is not int
-        or not isinstance(before.get("head"), str)
-        or before["cursor"] != archive_reader.cursor
-        or before["head"] != archive_reader.head
-    ):
-        raise QueueUnavailable("custodied archive audit identity invalid")
+    current = verify_signed_receipt(previous_receipt_raw, pinned_key=pinned_key)
+    frozen = json.loads(_canonical(_validate_successor(current, candidate_payload)))
+    before = _verify_archive_boundaries(archive_reader, current.payload, frozen)
     verified = verify_and_build_replica_successor(
         previous_receipt_raw,
-        candidate_payload,
+        frozen,
         pinned_key=pinned_key,
         previous_partition=previous_partition,
         candidate_partition=candidate_partition,
         index_audit=index_audit,
-        archive_cursor=before["cursor"],
-        archive_head_sha256=before["head"],
+        archive_cursor=before[0],
+        archive_head_sha256=before[1],
         replica=replica,
     )
-    after = archive_reader.audit()
-    if dict(after) != dict(before):
+    after = _verify_archive_boundaries(archive_reader, current.payload, frozen)
+    if after != before:
         raise QueueUnavailable("custodied archive changed during checkpoint handoff")
     return verified
