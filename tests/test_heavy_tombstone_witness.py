@@ -1258,7 +1258,7 @@ def test_staging_replica_handoff_checks_actual_restored_objects(tmp_path, queue,
     else:
         error = {
             "substitution": "root mismatch",
-            "fork": "predecessor manifest mismatch",
+            "fork": "cold manifest generation or digest regressed",
             "byte_limit": "byte limit",
             "receipt_tamper": "replica commitment",
         }[case]
