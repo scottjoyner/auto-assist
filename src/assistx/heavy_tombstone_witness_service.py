@@ -543,16 +543,21 @@ class SQLiteInboxCheckpointWitness:
         replica_id: str,
     ) -> bytes:
         """Enroll one verified genesis only after out-of-band custodian approval."""
+        candidate = _validate_payload(dict(payload))
+        self._check_candidate_identity(candidate)
+        if (
+            candidate["sequence"] != 0
+            or candidate["previous_receipt_sha256"] is not None
+            or not isinstance(replica_id, str)
+            or _REPLICA_ID.fullmatch(replica_id) is None
+        ):
+            raise QueueUnavailable("witness genesis payload or replica locator invalid")
         try:
-            authorized = self.authorize_genesis(dict(payload), replica_id) is True
+            authorized = self.authorize_genesis(candidate, replica_id) is True
         except Exception as exc:
             raise QueueUnavailable("witness genesis authorization unavailable") from exc
         if not authorized:
             raise QueueUnavailable("witness genesis enrollment unauthorized")
-        candidate = _validate_payload(dict(payload))
-        self._check_candidate_identity(candidate)
-        if candidate["sequence"] != 0 or candidate["previous_receipt_sha256"] is not None:
-            raise QueueUnavailable("witness genesis payload is not sequence zero")
         self._verify_genesis_candidate(candidate, replica_id)
         raw = self._sign(candidate)
         return self._persist_receipt(
