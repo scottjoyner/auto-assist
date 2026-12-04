@@ -35,7 +35,7 @@ def _write_private(path: Path, raw: bytes | str):
     path.chmod(0o600)
 
 
-def _service_roots(tmp_path, queue):
+def _service_roots(tmp_path, queue, namespace="inbox_retired_event"):
     inbox, delivery, sink, archive_root = setup_archive(queue)
     archive = open_archive(sink, archive_root)
     while archive.tick()["status"] != "idle":
@@ -112,7 +112,7 @@ def _service_roots(tmp_path, queue):
         signing_key_root=signing_root,
         signing_key_path=signing_key_path,
         pinned_key=pinned,
-        namespace="inbox_retired_event",
+        namespace=namespace,
         inbox_binding=inbox.binding,
         key_epoch=KEY_EPOCH,
         archive_root=archive_root,
@@ -217,9 +217,16 @@ def _make_snapshot_and_payload(tmp_path, context, namespace="inbox_retired_event
     return cold, replica, payload
 
 
-def test_witness_enrolls_verified_genesis_and_durably_advances_successor(tmp_path, queue):
-    context = _service_roots(tmp_path, queue)
-    cold, replica, genesis = _make_snapshot_and_payload(tmp_path, context)
+@pytest.mark.parametrize(
+    "namespace", ["inbox_retired_event", "inbox_retired_task"]
+)
+def test_witness_enrolls_verified_genesis_and_durably_advances_successor(
+    tmp_path, queue, namespace
+):
+    context = _service_roots(tmp_path, queue, namespace=namespace)
+    cold, replica, genesis = _make_snapshot_and_payload(
+        tmp_path, context, namespace=namespace
+    )
     service = context["service"]
 
     genesis_raw = service.enroll_genesis(genesis, replica_id=replica.replica_id)
