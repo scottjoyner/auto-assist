@@ -68,6 +68,8 @@ for path in \
   /api/v1/auth/whoami \
   /api/v1/runtime/catalog \
   /api/v1/agent/chat/completions \
+  /api/v1/agent/standard/capabilities \
+  /api/v1/agent/standard/responses \
   /api/v1/model/chat/completions; do
   grep -Fq "$path" <<<"$serve_status" || \
     fail "Tailscale Serve is missing required Kipnerter path ${path}"

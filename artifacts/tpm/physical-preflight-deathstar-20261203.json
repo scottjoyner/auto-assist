@@ -1,0 +1,457 @@
+{
+  "execution_identity": {
+    "gid": 981,
+    "primary_group": "graph-witness",
+    "supplementary_groups": [
+      "tss"
+    ],
+    "uid": 995,
+    "user": "graph-witness"
+  },
+  "execution_method": "root SSH launched runuser as graph-witness against a root-owned temporary copy of the read-only preflight script and its TPM tool-custody module; no system package or service was installed",
+  "final_physical_recheck": {
+    "deathstar": {
+      "backup_media_writes": 0,
+      "endorsement_auth_set": false,
+      "in_lockout": false,
+      "loaded_transient_handle_count": 0,
+      "lockout_auth_set": true,
+      "owner_auth_directory": "absent",
+      "owner_auth_set": false,
+      "preexisting_nv_handles": [
+        "0x1410001",
+        "0x1410002",
+        "0x1410004",
+        "0x1820002",
+        "0x1C00002"
+      ],
+      "seagate_backup_candidate_mounted": false,
+      "tpm_owner_auth_writes": 0,
+      "witness_systemd_unit": "absent"
+    },
+    "result": "HOLD; no TPM owner authorization change, witness service installation, or backup media write occurred",
+    "timestamp": "2026-12-03T18:56:42-05:00",
+    "x1_370": {
+      "installer_usb_device": "/dev/sde",
+      "installer_usb_filesystem": "iso9660",
+      "installer_usb_label": "PVE",
+      "installer_usb_modified": false,
+      "installer_usb_mounted": false,
+      "installer_usb_serial": "07215AB0E3154772"
+    }
+  },
+  "host": "deathstar-XPS-8920",
+  "host_custody_audit": {
+    "assistx_witness_config_directory_present": false,
+    "authorization_material_created": false,
+    "graph_witness_state_directory_mode": "0750",
+    "graph_witness_state_directory_owner": "graph-witness:graph-witness",
+    "graph_witness_state_directory_present": true,
+    "index_authorization_file_staged": false,
+    "owner_authorization_file_staged": false,
+    "persistent_preflight_service_unit_installed": false,
+    "production_witness_service_unit_installed": false,
+    "secret_contents_inspected": false,
+    "state_directory_contents": "default account dotfiles and empty default state subdirectories only",
+    "witness_authority_database_present": false
+  },
+  "kernel": "6.17.0-40-generic",
+  "nv_index_public_inventory": {
+    "all_entries_outside_reserved_application_range": true,
+    "any_index_modified": false,
+    "command": "TPM2_NV_ReadPublic",
+    "entries": [
+      {
+        "attributes": "authwrite|nt=0x1|authread|no_da|orderly|written",
+        "attributes_raw": "0x26040014",
+        "handle": "0x01410001",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "authwrite|nt=0x1|authread|no_da|written",
+        "attributes_raw": "0x22040014",
+        "handle": "0x01410002",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "ownerwrite|ownerread|no_da|written",
+        "attributes_raw": "0x22020002",
+        "handle": "0x01410004",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "authwrite|authread|no_da|written",
+        "attributes_raw": "0x22040004",
+        "handle": "0x01820002",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 8
+      },
+      {
+        "attributes": "ppwrite|ppread|ownerread|authread|no_da|written|platformcreate",
+        "attributes_raw": "0x62070001",
+        "handle": "0x01c00002",
+        "name_hash_algorithm": "sha256",
+        "size_bytes": 1216
+      }
+    ],
+    "nv_contents_read": false,
+    "read_only": true,
+    "timestamp": "2026-12-03T17:39:53-05:00"
+  },
+  "offline_backup_media_audit": {
+    "any_media_written": false,
+    "backup_media_selected": false,
+    "bkp_usb": {
+      "available_approx": "120 GiB",
+      "content_categories": [
+        "dashcam archives",
+        "GRAB-GO Neo4j backup parts",
+        "existing credentials.env filename observed; contents not opened"
+      ],
+      "device": "/dev/sdf2",
+      "filesystem": "vfat",
+      "mount_state": "read-only mounted",
+      "parent_serial": "WD-WX42D141DUYY",
+      "selected": false,
+      "usage_percent": 95,
+      "uuid": "DEEB-B790",
+      "volume_size_approx": "2.0 TiB",
+      "written": false
+    },
+    "other_local_media": [
+      {
+        "available_approx": "58 GiB",
+        "device": "/dev/sda2",
+        "filesystem": "ntfs",
+        "label": "Casa",
+        "mount_state": "read-write mounted",
+        "selected": false,
+        "usage_percent": 99
+      },
+      {
+        "available_approx": "210 GiB",
+        "device": "/dev/sdb2",
+        "filesystem": "ntfs",
+        "label": "8TBHDD",
+        "mount_state": "read-write mounted",
+        "selected": false,
+        "usage_percent": 98
+      },
+      {
+        "available_approx": "761 GiB",
+        "device": "/dev/sdc",
+        "filesystem": "ext4",
+        "label": "8TB_2025",
+        "mount_state": "read-write mounted",
+        "selected": false,
+        "usage_percent": 90
+      }
+    ],
+    "seagate_ultra_slim": {
+      "available_approx": "650 GiB",
+      "candidate_backup_directories_absent": [
+        "assistx-witness",
+        "graph-checkpoint-witness",
+        "tpm-backup",
+        "credentials"
+      ],
+      "capacity_bytes": 2000397881344,
+      "device": "/dev/sdd1",
+      "device_serial": "Seagate_Ultra_Slim_MT_NA95EK0P-0:0",
+      "e2fsck_read_only": {
+        "command": "e2fsck -fn /dev/sdd1",
+        "difference_blocks": 268,
+        "exit_code": 0,
+        "finding": "Free blocks count wrong (194755461, counted=194755193)",
+        "journal_recovery": "skipped; read-only check",
+        "repair_attempted": false,
+        "result": "HOLD"
+      },
+      "existing_content": "NAS5 evidence bundle and historical recovery directories; existing files not opened or modified",
+      "filesystem": "ext4",
+      "label": "2TB_HDD_Silver",
+      "mount_state_after_audit": "unmounted",
+      "parent_device": "/dev/sdd",
+      "qualification": "HOLD pending operator-approved filesystem repair and clean read-only recheck",
+      "read_only_mount_options": "ro,nosuid,nodev,noexec,relatime,norecovery",
+      "smart_health": "unavailable; USB bridge returned unsupported SCSI field",
+      "used_approx": "1.1 TiB",
+      "uuid": "7d918e0b-d116-4349-9961-2250df6657b5",
+      "write_attempts": 0
+    },
+    "timestamp": "2026-12-03T18:50:41-05:00",
+    "x1_370_removable_media": {
+      "any_media_written": false,
+      "backup_media_selected": false,
+      "host": "x1-370",
+      "installer_usb": {
+        "capacity_bytes_approx": 62000000000,
+        "capacity_displayed": "57.8 GiB",
+        "decision": "preserve; do not repartition, reformat, or repurpose before Destroyer installation is complete",
+        "device": "/dev/sde",
+        "filesystem": "iso9660",
+        "filesystem_label": "PVE",
+        "filesystem_uuid": "2026-11-25-12-34-37-00",
+        "model": "USB DISK 3.0",
+        "mount_state": "not mounted",
+        "observed_role": "Proxmox installer media; likely reserved for the planned Destroyer installation",
+        "partition_summary": [
+          {
+            "device": "/dev/sde1",
+            "filesystem": null,
+            "size": "286 KiB"
+          },
+          {
+            "device": "/dev/sde2",
+            "filesystem": "vfat",
+            "size": "8 MiB",
+            "uuid": "57C2-7FFA"
+          },
+          {
+            "device": "/dev/sde3",
+            "filesystem": "hfsplus",
+            "label": "PVE",
+            "size": "1.7 GiB"
+          },
+          {
+            "device": "/dev/sde4",
+            "filesystem": null,
+            "size": "300 KiB"
+          }
+        ],
+        "removable": true,
+        "serial": "07215AB0E3154772",
+        "transport": "usb",
+        "write_attempts": 0
+      },
+      "other_usb_luns": [
+        {
+          "capacity": "0B",
+          "decision": "empty card-reader LUN",
+          "device": "/dev/sda",
+          "model": "MassStorageClass",
+          "serial": "000000002958"
+        },
+        {
+          "capacity": "0B",
+          "decision": "empty card-reader LUN",
+          "device": "/dev/sdb",
+          "model": "MassStorageClass",
+          "serial": "000000002958"
+        },
+        {
+          "capacity": "0B",
+          "decision": "empty card-reader LUN",
+          "device": "/dev/sdc",
+          "model": "MassStorageClass",
+          "serial": "000000002958"
+        }
+      ],
+      "result": "No unallocated dedicated removable backup medium currently available on X1-370; reserve installer USB for Destroyer workflow",
+      "timestamp": "2026-12-03T18:50:41-05:00"
+    }
+  },
+  "owner_auth_backup_gpg_smoke_test": {
+    "ciphertext_bytes": 98,
+    "gpg_binary_mode": "0755",
+    "gpg_binary_owner": "root:root",
+    "gpg_path": "/usr/bin/gpg",
+    "gpg_version": "2.4.4",
+    "host": "deathstar-XPS-8920",
+    "integrity": "MDC forced",
+    "no_agent_autostart": true,
+    "no_symmetric_key_cache": true,
+    "passphrase_transport": "dedicated inherited file descriptor; not argv or environment",
+    "physical_tpm_accessed": false,
+    "plaintext_temp_files": 0,
+    "production_credential_accessed": false,
+    "s2k_count": "65011712",
+    "s2k_digest": "SHA-512",
+    "symmetric_cipher": "AES-256",
+    "synthetic_32_byte_roundtrip": "PASS",
+    "timestamp": "2026-12-03T18:35:26-05:00"
+  },
+  "owner_auth_verification_runtime_audit": {
+    "device": "/dev/tpmrm0",
+    "hr_loaded_after": "0x0",
+    "nv_state_modified": false,
+    "operation": "tpm2_createprimary under owner hierarchy with current empty authorization",
+    "owner_auth_changed": false,
+    "persistent_objects_created": false,
+    "resource_manager_released_client_transient_on_disconnect": true,
+    "result": "PASS",
+    "run_as": "graph-witness",
+    "saved_context_file_created": true,
+    "temporary_context_removed": true,
+    "temporary_probe_directories_remaining": 0,
+    "timestamp": "2026-12-03T17:58:48-05:00",
+    "transient_handles_after": [],
+    "transient_handles_before": [],
+    "witness_service_installed": false
+  },
+  "physical_tpm_nv_state_modified": false,
+  "post_restore_hardening_readonly_recheck": {
+    "deathstar": {
+      "backup_media_writes": 0,
+      "endorsement_auth_set": false,
+      "in_lockout": false,
+      "loaded_transient_handles": 0,
+      "lockout_auth_set": true,
+      "owner_auth_file": "absent",
+      "owner_auth_set": false,
+      "seagate_backup_candidate_mounted": false,
+      "transient_handle_count": 0,
+      "witness_systemd_unit": "absent"
+    },
+    "read_only": true,
+    "result": "HOLD; physical TPM remains unprovisioned, installer media preserved, Seagate remains unmounted, and no backup media was written",
+    "timestamp": "2026-12-03T19:25:38-05:00",
+    "x1_370": {
+      "installer_usb_device": "/dev/sde",
+      "installer_usb_filesystem": "iso9660",
+      "installer_usb_label": "PVE",
+      "installer_usb_model": "USB DISK 3.0",
+      "installer_usb_modified": false,
+      "installer_usb_mounted": false,
+      "installer_usb_serial": "07215AB0E3154772",
+      "installer_usb_size": "57.8 GiB",
+      "installer_usb_uuid": "2026-11-25-12-34-37-00"
+    }
+  },
+  "post_tooling_audit": {
+    "endorsement_auth_set": false,
+    "in_lockout": false,
+    "lockout_auth_set": true,
+    "nv_handles": [
+      "0x01410001",
+      "0x01410002",
+      "0x01410004",
+      "0x01820002",
+      "0x01c00002"
+    ],
+    "owner_auth_directory_present": false,
+    "owner_auth_set": false,
+    "production_witness_service_installed": false,
+    "read_only": true,
+    "reserved_application_range": "0x01500000-0x015FFFFF",
+    "reserved_application_range_occupied": [],
+    "timestamp": "2026-12-03T17:33:59-05:00"
+  },
+  "preflight": {
+    "device": "/dev/tpmrm0",
+    "device_access": {
+      "group_gid": 105,
+      "major": 252,
+      "minor": 65536,
+      "mode": "0o660",
+      "open_rw": "PASS",
+      "owner_uid": 105,
+      "path": "/dev/tpmrm0"
+    },
+    "persistent_state_modified": false,
+    "provisioning_status": "HOLD",
+    "read_only": true,
+    "status": "PASS",
+    "tpm": {
+      "application_range_clear": true,
+      "application_range_occupied": [],
+      "command_support": {
+        "nv_define_space": true,
+        "nv_extend": true,
+        "nv_read": true,
+        "nv_read_public": true
+      },
+      "family": "2.0",
+      "firmware_version_1": "0xB0008",
+      "firmware_version_2": "0x320D62",
+      "hierarchy_auth": {
+        "endorsement_auth_set": false,
+        "in_lockout": false,
+        "lockout_auth_set": true,
+        "owner_auth_set": false
+      },
+      "manufacturer": "INTC",
+      "nv_buffer_max": "0x800",
+      "nv_buffer_max_bytes": 2048,
+      "nv_extend_digest_size_supported": true,
+      "nv_extend_supported": true,
+      "nv_handles": [
+        "0x01410001",
+        "0x01410002",
+        "0x01410004",
+        "0x01820002",
+        "0x01c00002"
+      ],
+      "nv_index_max": "0x800",
+      "nv_index_max_bytes": 2048,
+      "provisioning_blockers": [
+        "owner_hierarchy_auth_not_set"
+      ],
+      "provisioning_ready": false,
+      "required_commands_supported": true,
+      "sha256_supported": true
+    }
+  },
+  "provisioning_blockers": [
+    "owner_hierarchy_auth_not_set"
+  ],
+  "provisioning_status": "HOLD",
+  "schema": "assistx.physical-tpm-preflight-evidence.v1",
+  "software_tpm_owner_auth_integration": {
+    "dictionary_attack_lockout": "NO",
+    "exact_transient_handle_flush": "PASS",
+    "lockout_auth_remained_set": "PASS",
+    "lockout_auth_set_before_owner_change_for_precondition": "PASS",
+    "new_owner_auth_ecc_primary_creation": "PASS",
+    "nv_indices_created": 0,
+    "old_empty_owner_auth_rejected_after_change": "PASS",
+    "owner_auth_change_from_empty_to_file_backed_32_byte_value": "PASS",
+    "persistent_objects_created": 0,
+    "platform": "isolated swtpm 2.0 simulator; private temporary state and TCP sockets",
+    "production_tpm_state_modified": false,
+    "scope_note": "Simulator validates tpm2-tools auth semantics only; physical /dev/tpmrm0 cleanup is separately qualified in owner_auth_verification_runtime_audit.",
+    "timestamp": "2026-12-03T18:02:00-05:00",
+    "tpm2_tools": "5.6 extracted test binaries; not installed system-wide",
+    "wrong_new_owner_auth_rejected": "PASS"
+  },
+  "system_package_installed": false,
+  "system_service_installed": false,
+  "systemd_sandbox_validation": {
+    "main_process_exit_status": 0,
+    "persistent_unit_installed": false,
+    "preflight_status": "PASS",
+    "properties": [
+      "User=graph-witness",
+      "Group=graph-witness",
+      "SupplementaryGroups=tss",
+      "DevicePolicy=closed",
+      "DeviceAllow=/dev/tpmrm0 rw",
+      "PrivateDevices=no",
+      "PrivateTmp=true",
+      "ProtectSystem=strict",
+      "ProtectHome=true",
+      "NoNewPrivileges=true",
+      "CapabilityBoundingSet=empty",
+      "RestrictAddressFamilies=AF_UNIX",
+      "IPAddressDeny=any"
+    ],
+    "provisioning_status": "HOLD",
+    "result": "success",
+    "same_security_properties_as_committed_preflight_unit": true,
+    "temporary_files_removed": true,
+    "timestamp": "2026-12-03T17:44:59-05:00",
+    "transient_unit": "assistx-tpm-preflight-strict-handle-audit-20261203.service"
+  },
+  "timestamp": "2026-12-03T17:44:59-05:00",
+  "tooling": {
+    "preflight_script_sha256": "beb34d1e8bb00d6a0cc0dbaf0c1d974eb075b074a4160dfe1900d2d63bcd76c4",
+    "preflight_source_commit": "dd2c5a5db45dfa358952ef9c054564e2b597ed62",
+    "preflight_source_parent_commit": "7765b95bb080775187485d223a86ea845e217372",
+    "tpm2_binary_sha256": "ff6bf9bc417ed8ed75d7e5d0ec4993d0b4d769d74f0ae7a028d6f4d3499d3e6c",
+    "tpm2_tools_version": "5.6",
+    "tpm_tool_custody_sha256": "5d8f9e8387aa8e35e0b4e4d0e5a4547bbace9db8f4df7ee51ed20d65a7a6e80a"
+  }
+}

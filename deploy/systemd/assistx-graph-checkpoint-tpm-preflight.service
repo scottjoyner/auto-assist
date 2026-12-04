@@ -1,0 +1,40 @@
+[Unit]
+Description=AssistX read-only TPM capability preflight
+Documentation=file:/opt/assistx/docs/GRAPH_CHECKPOINT_WITNESS_RECOVERY.md
+ConditionPathExists=/dev/tpmrm0
+
+[Service]
+Type=oneshot
+User=graph-witness
+Group=graph-witness
+SupplementaryGroups=tss
+WorkingDirectory=/opt/assistx
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/assistx/scripts/preflight_graph_checkpoint_tpm_extend.py --device /dev/tpmrm0
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=45s
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallArchitectures=native
