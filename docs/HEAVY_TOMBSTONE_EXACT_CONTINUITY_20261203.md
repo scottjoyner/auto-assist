@@ -121,3 +121,41 @@ invalid ordering, duplicate/wrong-partition/short keys, reader failure in
 the last partition, immutable proposal bytes, and real cold segment streams.
 Hosted qualification of the new review candidate is separate.
 
+
+
+## Checkpoint v3: sealed retention boundaries and archive projection
+
+Checkpoint v3 commits both the archived high-water cursor/head and the
+retired-prefix cursor/head. Retirement must not move backwards, exceed the
+archived prefix, or change its head without advancing its cursor. v2
+receipts are not silently upgraded; a separately reviewed migration is needed
+if any previously enrolled checkpoint exists. Synthetic fixture builders must
+supply explicit boundaries.
+
+The custodied-archive handoff now streams the authenticated archive to verify
+both predecessor and candidate archive/retention commitments against actual
+sealed segment boundaries, before and after the continuity/replica check.
+A cursor inside a segment, or a conflicting digest for a sealed boundary,
+fails closed.
+
+The new standalone `verify_staging_archive_projection()` independently
+derives the exact staging transition/artifact tombstones from authenticated
+archived events through the proposed retention boundary. It checks the graph
+transport binding, re-derives domain-separated HMAC keys using the existing
+staging format, sorts them in a disposable SQLite database with bounded
+cache and an explicit key-count limit, and recomputes all 256 partition
+roots and counts. Substituted keys, duplicates, incorrect boundaries, and
+capacity violations are rejected. The scratch directory is removed on exit.
+This verifier is staging-only; inbox keys require a separately authorized
+source identity and distinct key derivation.
+
+The projection helper is not yet mandatory in the generic client handoff or
+an external witness CAS implementation. It does not establish independent
+administrator custody, prove upstream source completeness, or grant deletion
+authority. The earlier 1.01M-key benchmark qualified the v2 streaming
+continuity/replica path, not this new disk-backed archive projection.
+
+Focused X1-370 validation at code/test commit
+`930d3ffed5e1d7cbd7bcf051e0aaa6120b0e13ad`: 56 passed in 12.82 seconds;
+Python compilation and diff whitespace checks passed. No production
+retention or live data was modified.
