@@ -32,6 +32,10 @@ from its own replica root and verifies that the full receipt SHA-256 equals the
 candidate's `replica_receipt_sha256`, and that the receipt embeds the same
 replica ID.
 
+Each instance and state directory represents one checkpoint chain, pinned to
+one namespace, inbox binding, and key epoch. Event and terminal-task chains
+therefore use separate witness state instances/roots.
+
 ## Genesis enrollment
 
 Genesis is not accepted through the ordinary client CAS path.
