@@ -278,5 +278,7 @@ class DurableAttemptLedger:
                 if changed != 1:
                     raise AttemptDenied("dispatch_fence_denied")
                 return row[2]
-        except (ExecutorTokenError, TaskOwnerError, sqlite3.Error, TypeError, ValueError, KeyError) as exc:
+        except sqlite3.Error as exc:
+            raise AttemptDenied("dispatch_fence_unavailable") from exc
+        except (ExecutorTokenError, TaskOwnerError, TypeError, ValueError, KeyError) as exc:
             raise AttemptDenied("dispatch_fence_denied") from exc
