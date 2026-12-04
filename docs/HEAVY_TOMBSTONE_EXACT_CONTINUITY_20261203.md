@@ -235,10 +235,11 @@ source completeness, key-epoch provisioning/rotation, external witness CAS,
 signing, retention authority, or production deletion. The 1.01M-key v2
 benchmark does not establish v3 inbox projection or handoff performance.
 
-Focused X1-370 validation at `bc0252bfac038e257cd6ab390070427f69495097`:
-16 inbox projection/handoff cases passed in 8.04 seconds. The broader related
-component suite passed 169 tests in 40.05 seconds, covering witness, cold
-storage/replica, graph archive, delivery, inbox, restore, retention, partition
-migration, staging retention, and archive custody. Python compilation and
-`git diff --check` passed. No production records, schemas, or retention
-settings were modified.
+Focused X1-370 validation at `b5a0647aca1e9e1401d82934cf0be6119d6be1b2`:
+16 inbox projection/handoff cases passed in 8.04 seconds. These include
+substituted source ID and owner in addition to wrong key and destination.
+The broader related component suite passed 169 tests in 42.73 seconds,
+covering witness, cold storage/replica, graph archive, delivery, inbox,
+restore, retention, partition migration, staging retention, and archive
+custody. Python compilation and `git diff --check` passed. No production
+records, schemas, or retention settings were modified.
