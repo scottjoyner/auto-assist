@@ -333,8 +333,25 @@ link left by a crash after publication. The final path is
 never visible while partial bytes are being written. A matching existing
 credential is a no-op after durable re-verification, while a different or
 malformed existing credential is never overwritten. If TPM proof fails, no
-credential file is created. Keep the backup passphrase in a separate password
-manager or other
+credential file is created.
+
+Each successfully restore-tested encrypted backup also receives a monotonically
+increasing generation record in the root-only owner-auth directory. Records are
+immutable no-replace publications linked by SHA-256 predecessor digests and
+bind the exact encrypted backup digest, host identity, USB serial, and
+filesystem UUID. Verification and restoration accept only the latest committed
+generation and the exact ciphertext/media identity; older, uncommitted, or
+untracked backup files are rejected. Restore checks the generation before TPM
+proof and rechecks it under the same exclusive publication lock immediately
+before the credential pathname can appear. A crash before the local record is
+durably published leaves an uncommitted backup that cannot be restored.
+
+This journal detects stale removable-media copies while the local generation
+history remains intact. It is not a hardware anti-rollback anchor: a privileged
+attacker or whole-disk rollback could replace the local journal too. Binding
+the journal head to the TPM NV witness or an independently hosted witness
+remains a separate deployment gate; this change performs no TPM NV writes.
+Keep the backup passphrase in a separate password manager or other
 independent custody system. Losing both the original credential and this
 passphrase would make the backup unusable.
 

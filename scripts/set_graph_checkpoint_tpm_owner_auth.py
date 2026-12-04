@@ -284,6 +284,7 @@ def _publish_owner_auth_file(
     allow_matching_existing: bool = False,
     auth_file: Path | None = None,
     check_directory=None,
+    pre_publish_check=None,
     hold_type: type[Exception] = CeremonyHold,
 ) -> bool:
     """Durably publish one 32-byte credential without exposing partial bytes."""
@@ -304,6 +305,13 @@ def _publish_owner_auth_file(
     try:
         lock_fd = _open_owner_auth_lock(directory_fd, hold_type)
         _cleanup_stale_owner_auth_temps(directory_fd, target.name, hold_type)
+        if pre_publish_check is not None:
+            try:
+                pre_publish_check(directory_fd)
+            except hold_type:
+                raise
+            except Exception as exc:
+                raise hold_type("pre-publication owner-auth evidence check failed") from exc
         try:
             existing = _read_owner_auth_at(directory_fd, target.name, hold_type)
         except FileNotFoundError:

@@ -11,11 +11,13 @@ in argv, the environment, or logs.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import getpass
 import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -33,6 +35,7 @@ from set_graph_checkpoint_tpm_owner_auth import (  # noqa: E402
     OWNER_AUTH_LOCK_FILENAME,
     OWNER_AUTH_TEMP_PREFIX,
     CeremonyHold,
+    _open_owner_auth_lock,
     _check_credential_directory,
     _check_host,
     _check_root,
@@ -55,6 +58,11 @@ RESTORE_LOCK_FILENAME = OWNER_AUTH_LOCK_FILENAME
 RESTORE_TEMP_PREFIX = OWNER_AUTH_TEMP_PREFIX
 BACKUP_CONFIRMATION = "ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB"
 RESTORE_CONFIRMATION = "RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP"
+BACKUP_GENERATION_SCHEMA = "assistx.owner-auth-backup-generation.v1"
+BACKUP_GENERATION_PREFIX = ".owner.auth.backup-generation."
+BACKUP_GENERATION_TEMP_PREFIX = ".owner.auth.backup-publish."
+BACKUP_GENERATION_ZERO = "0" * 64
+BACKUP_GENERATION_MAX_BYTES = 4096
 
 
 class BackupHold(RuntimeError):
@@ -384,6 +392,359 @@ def _write_backup_file(path: Path, blob: bytes) -> None:
         os.close(parent_fd)
 
 
+
+def _canonical_generation_json(value: dict) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+
+
+def _unique_generation_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise BackupHold("backup-generation record contains duplicate JSON keys")
+        result[key] = value
+    return result
+
+
+def _open_backup_generation_lock() -> tuple[int, int]:
+    try:
+        _check_credential_directory(create=False)
+        directory_fd = os.open(
+            DEFAULT_AUTH_FILE.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except (CeremonyHold, OSError) as exc:
+        raise BackupHold("root-only owner-auth directory is unavailable for generation evidence") from exc
+    try:
+        lock_fd = _open_owner_auth_lock(directory_fd, BackupHold)
+        return directory_fd, lock_fd
+    except BaseException:
+        os.close(directory_fd)
+        raise
+
+
+def _close_backup_generation_lock(directory_fd: int, lock_fd: int) -> None:
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+        os.close(directory_fd)
+
+
+def _read_generation_record_bytes(fd: int, size: int) -> bytes:
+    chunks = []
+    remaining = size + 1
+    while remaining:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) != size:
+        raise BackupHold("backup-generation record changed while being read")
+    return data
+
+
+def _cleanup_backup_generation_temps(directory_fd: int) -> None:
+    removed = False
+    names = os.listdir(directory_fd)
+    for name in names:
+        if not name.startswith(BACKUP_GENERATION_TEMP_PREFIX):
+            continue
+        suffix = name[len(BACKUP_GENERATION_TEMP_PREFIX):]
+        if not re.fullmatch(r"[0-9a-f]{32}", suffix):
+            raise BackupHold("stale backup-generation staging entry has an invalid name")
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise BackupHold("stale backup-generation staging entry cannot be opened safely") from exc
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink not in (1, 2)
+                or info.st_size > BACKUP_GENERATION_MAX_BYTES
+            ):
+                raise BackupHold("stale backup-generation staging entry has unsafe metadata")
+            published = False
+            if info.st_nlink == 2:
+                for candidate in names:
+                    if not candidate.startswith(BACKUP_GENERATION_PREFIX):
+                        continue
+                    try:
+                        target_info = os.stat(
+                            candidate, dir_fd=directory_fd, follow_symlinks=False
+                        )
+                    except OSError:
+                        continue
+                    if (
+                        target_info.st_dev == info.st_dev
+                        and target_info.st_ino == info.st_ino
+                    ):
+                        published = True
+                        break
+            if (info.st_nlink == 2 and not published) or (
+                info.st_nlink == 1 and published
+            ):
+                raise BackupHold("stale backup-generation staging entry has unexpected hard links")
+        finally:
+            os.close(fd)
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        except OSError as exc:
+            raise BackupHold("cannot remove stale backup-generation staging entry") from exc
+        removed = True
+    if removed:
+        try:
+            os.fsync(directory_fd)
+        except OSError as exc:
+            raise BackupHold("cannot durably clean backup-generation staging entries") from exc
+
+
+def _read_backup_generation_records(directory_fd: int) -> list[dict]:
+    candidates = []
+    for name in os.listdir(directory_fd):
+        if not name.startswith(BACKUP_GENERATION_PREFIX):
+            continue
+        match = re.fullmatch(
+            re.escape(BACKUP_GENERATION_PREFIX) + r"([0-9]{20})\.json", name
+        )
+        if match is None:
+            raise BackupHold("backup-generation journal contains an invalid record name")
+        generation = int(match.group(1))
+        if generation < 1:
+            raise BackupHold("backup-generation journal contains an invalid generation")
+        candidates.append((generation, name))
+    candidates.sort()
+
+    records = []
+    previous_digest = BACKUP_GENERATION_ZERO
+    expected_keys = {
+        "schema", "host", "generation", "backup_filename", "backup_sha256",
+        "previous_record_sha256", "media_serial", "filesystem_uuid", "record_sha256",
+    }
+    for expected_generation, (generation, name) in enumerate(candidates, start=1):
+        if generation != expected_generation:
+            raise BackupHold("backup-generation journal is not a contiguous monotonic sequence")
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise BackupHold("backup-generation record cannot be opened safely") from exc
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+                or info.st_size < 1
+                or info.st_size > BACKUP_GENERATION_MAX_BYTES
+            ):
+                raise BackupHold("backup-generation record metadata is invalid")
+            raw = _read_generation_record_bytes(fd, info.st_size)
+        finally:
+            os.close(fd)
+        try:
+            record = json.loads(
+                raw.decode("ascii"), object_pairs_hook=_unique_generation_json
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BackupHold("backup-generation record is not valid canonical JSON") from exc
+        if not isinstance(record, dict) or set(record) != expected_keys:
+            raise BackupHold("backup-generation record schema is invalid")
+        if raw != _canonical_generation_json(record):
+            raise BackupHold("backup-generation record is not canonically encoded")
+        if (
+            record["schema"] != BACKUP_GENERATION_SCHEMA
+            or record["host"] != EXPECTED_HOSTNAME
+            or type(record["generation"]) is not int
+            or record["generation"] != generation
+            or record["backup_filename"] != BACKUP_FILENAME
+            or not isinstance(record["media_serial"], str)
+            or not record["media_serial"]
+            or not isinstance(record["filesystem_uuid"], str)
+            or not record["filesystem_uuid"]
+            or not isinstance(record["backup_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", record["backup_sha256"]) is None
+            or not isinstance(record["previous_record_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", record["previous_record_sha256"]) is None
+            or not isinstance(record["record_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", record["record_sha256"]) is None
+        ):
+            raise BackupHold("backup-generation record fields are invalid")
+        if not hmac.compare_digest(record["previous_record_sha256"], previous_digest):
+            raise BackupHold("backup-generation hash chain does not match its predecessor")
+        body = {key: value for key, value in record.items() if key != "record_sha256"}
+        calculated = hashlib.sha256(_canonical_generation_json(body)).hexdigest()
+        if not hmac.compare_digest(record["record_sha256"], calculated):
+            raise BackupHold("backup-generation record digest is invalid")
+        previous_digest = record["record_sha256"]
+        records.append(record)
+    return records
+
+
+def _publish_backup_generation_record(directory_fd: int, record: dict) -> None:
+    record_bytes = _canonical_generation_json(record)
+    final_name = f"{BACKUP_GENERATION_PREFIX}{record['generation']:020d}.json"
+    temp_name = BACKUP_GENERATION_TEMP_PREFIX + os.urandom(16).hex()
+    fd = None
+    try:
+        try:
+            fd = os.open(
+                temp_name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise BackupHold("cannot create private backup-generation staging record") from exc
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o600)
+        view = memoryview(record_bytes)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise BackupHold("short write staging backup-generation record")
+            view = view[written:]
+        os.fsync(fd)
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0
+            or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
+            or info.st_size != len(record_bytes)
+            or os.pread(fd, len(record_bytes) + 1, 0) != record_bytes
+        ):
+            raise BackupHold("staged backup-generation record failed custody or readback validation")
+        try:
+            os.link(
+                temp_name,
+                final_name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError as exc:
+            raise BackupHold("backup-generation record already exists; refusing replacement") from exc
+        os.fsync(directory_fd)
+        os.unlink(temp_name, dir_fd=directory_fd)
+        temp_name = ""
+        os.fsync(directory_fd)
+    except BackupHold:
+        raise
+    except OSError as exc:
+        raise BackupHold("cannot durably publish backup-generation evidence") from exc
+    finally:
+        if temp_name:
+            try:
+                os.unlink(temp_name, dir_fd=directory_fd)
+            except OSError:
+                pass
+        if fd is not None:
+            os.close(fd)
+
+
+def _record_backup_generation(
+    backup_file: Path, expected_serial: str, expected_uuid: str
+) -> dict:
+    directory_fd, lock_fd = _open_backup_generation_lock()
+    try:
+        _cleanup_backup_generation_temps(directory_fd)
+        blob = _read_backup_file(backup_file)
+        records = _read_backup_generation_records(directory_fd)
+        generation = len(records) + 1
+        previous_digest = (
+            records[-1]["record_sha256"] if records else BACKUP_GENERATION_ZERO
+        )
+        body = {
+            "schema": BACKUP_GENERATION_SCHEMA,
+            "host": EXPECTED_HOSTNAME,
+            "generation": generation,
+            "backup_filename": BACKUP_FILENAME,
+            "backup_sha256": hashlib.sha256(blob).hexdigest(),
+            "previous_record_sha256": previous_digest,
+            "media_serial": expected_serial,
+            "filesystem_uuid": expected_uuid,
+        }
+        record = {
+            **body,
+            "record_sha256": hashlib.sha256(
+                _canonical_generation_json(body)
+            ).hexdigest(),
+        }
+        _publish_backup_generation_record(directory_fd, record)
+        readback = _read_backup_file(backup_file)
+        if not hmac.compare_digest(
+            hashlib.sha256(readback).hexdigest(), record["backup_sha256"]
+        ):
+            raise BackupHold("encrypted backup changed during generation publication")
+        return record
+    finally:
+        _close_backup_generation_lock(directory_fd, lock_fd)
+
+
+def _require_current_backup_generation_at(
+    directory_fd: int,
+    blob: bytes,
+    expected_serial: str,
+    expected_uuid: str,
+) -> dict:
+    _cleanup_backup_generation_temps(directory_fd)
+    records = _read_backup_generation_records(directory_fd)
+    if not records:
+        raise BackupHold("no committed backup-generation evidence; refusing untracked backup")
+    digest = hashlib.sha256(blob).hexdigest()
+    matches = [
+        record for record in records
+        if hmac.compare_digest(record["backup_sha256"], digest)
+    ]
+    if not matches:
+        raise BackupHold("encrypted backup has no matching committed generation evidence")
+    matched = matches[-1]
+    latest = records[-1]
+    if matched["generation"] != latest["generation"]:
+        raise BackupHold(
+            f"stale backup generation {matched['generation']}; "
+            f"latest committed generation is {latest['generation']}"
+        )
+    if (
+        latest["media_serial"] != expected_serial
+        or latest["filesystem_uuid"] != expected_uuid
+    ):
+        raise BackupHold("backup-generation media identity does not match the selected removable media")
+    return latest
+
+
+def _require_current_backup_generation(
+    blob: bytes, expected_serial: str, expected_uuid: str
+) -> dict:
+    directory_fd, lock_fd = _open_backup_generation_lock()
+    try:
+        return _require_current_backup_generation_at(
+            directory_fd, blob, expected_serial, expected_uuid
+        )
+    finally:
+        _close_backup_generation_lock(directory_fd, lock_fd)
+
+
+
 def _prompt_passphrase(*, confirm: bool) -> str:
     try:
         with open("/dev/tty", "r+", encoding="utf-8") as tty:
@@ -417,6 +778,9 @@ def backup_owner_auth(
     restored_secret = decrypt_credential(restored_blob, passphrase)
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("encrypted backup restore-test did not match the source credential")
+    generation_record = _record_backup_generation(
+        destination, expected_serial, expected_uuid
+    )
     return {
         "action": "backup-owner-auth",
         "status": "PASS",
@@ -424,6 +788,8 @@ def backup_owner_auth(
         "backup_path": str(destination),
         "backup_bytes": len(restored_blob),
         "backup_sha256": hashlib.sha256(restored_blob).hexdigest(),
+        "backup_generation": generation_record["generation"],
+        "backup_generation_record_sha256": generation_record["record_sha256"],
         "credential_bytes": AUTH_BYTES,
         "encryption": ENCRYPTION_DESCRIPTION,
         "restore_test": "PASS",
@@ -445,6 +811,9 @@ def verify_owner_auth_backup(
     )
     secret = _read_owner_auth()
     blob = _read_backup_file(backup_file)
+    generation_record = _require_current_backup_generation(
+        blob, expected_serial, expected_uuid
+    )
     restored_secret = decrypt_credential(blob, passphrase)
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("restored credential does not match the root-only source credential")
@@ -455,6 +824,8 @@ def verify_owner_auth_backup(
         "backup_path": str(backup_file),
         "backup_bytes": len(blob),
         "backup_sha256": hashlib.sha256(blob).hexdigest(),
+        "backup_generation": generation_record["generation"],
+        "backup_generation_record_sha256": generation_record["record_sha256"],
         "credential_bytes": AUTH_BYTES,
         "restore_test": "PASS",
         "credential_matches_source": True,
@@ -463,7 +834,7 @@ def verify_owner_auth_backup(
     }
 
 
-def _write_owner_auth_file(secret: bytes) -> bool:
+def _write_owner_auth_file(secret: bytes, *, pre_publish_check=None) -> bool:
     """Use the same atomic publisher as initial credential generation."""
     try:
         return _publish_owner_auth_file(
@@ -471,6 +842,7 @@ def _write_owner_auth_file(secret: bytes) -> bool:
             allow_matching_existing=True,
             auth_file=DEFAULT_AUTH_FILE,
             check_directory=_check_credential_directory,
+            pre_publish_check=pre_publish_check,
             hold_type=BackupHold,
         )
     except CeremonyHold as exc:
@@ -489,6 +861,9 @@ def restore_owner_auth_backup(
     )
     blob = _read_backup_file(backup_file)
     secret = decrypt_credential(blob, passphrase)
+    generation_record = _require_current_backup_generation(
+        blob, expected_serial, expected_uuid
+    )
 
     # Existing credentials are checked under the publication lock after TPM
     # proof, so an orphaned post-link temporary can be reconciled first.
@@ -509,7 +884,12 @@ def restore_owner_auth_backup(
             "no owner authorization file was created or overwritten"
         ) from exc
 
-    file_created = _write_owner_auth_file(secret)
+    file_created = _write_owner_auth_file(
+        secret,
+        pre_publish_check=lambda directory_fd: _require_current_backup_generation_at(
+            directory_fd, blob, expected_serial, expected_uuid
+        ),
+    )
     restored = _read_owner_auth()
     if not hmac.compare_digest(secret, restored):
         raise BackupHold("restored owner authorization failed its in-memory readback check")
@@ -520,6 +900,8 @@ def restore_owner_auth_backup(
         "credential_path": str(DEFAULT_AUTH_FILE),
         "backup_path": str(backup_file),
         "backup_sha256": hashlib.sha256(blob).hexdigest(),
+        "backup_generation": generation_record["generation"],
+        "backup_generation_record_sha256": generation_record["record_sha256"],
         "credential_bytes": AUTH_BYTES,
         "credential_owner": "root:root",
         "credential_mode": "0600",
