@@ -211,7 +211,9 @@ authorization.
 ## X1-370 hardware qualification status
 
 Read-only host inspection found a TPM 2.0 device (`/dev/tpm0`, `/dev/tpmrm0`,
-`tpm_crb`) and SHA-256 PCR sysfs entries. The system package is not installed. I downloaded the Ubuntu `tpm2-tools`
+`tpm_crb`) and SHA-256 PCR sysfs entries. Sysfs reports ACPI `MSFT0101`, which
+is not a unique physical TPM identity. An `O_RDWR` open of both device nodes
+still fails with `EACCES` under the Fleet Commander process. The system package is not installed. I downloaded the Ubuntu `tpm2-tools`
 5.7 package into a temporary user-owned directory, extracted it without system
 installation, and verified its dynamic dependencies. A real read-only
 `tpm2_nvreadpublic` attempt using `TPM2TOOLS_TCTI=device:/dev/tpmrm0` reached
@@ -262,3 +264,34 @@ with `tpm_inventory_or_configuration_unavailable`, exit code 2,
 underlying device remains inaccessible to the current Fleet Commander identity.
 The temporary auth-custody marker was non-secret and was removed after the
 probe. No TPM write command was invoked.
+
+
+## Explicit advancement authorization and service boundary — 2026-12-04
+
+The TPM guard now requires an explicit `authorize_tpm_advance` callback before
+any persistent counter increment or digest extend. It checks this gate before
+each irreversible TPM operation. A compare-and-swap also checks authorization
+before committing the new SQLite anchor receipt, so a denied operation cannot
+leave the anchor DB ahead of the TPM. Read/recovery paths that would need to
+complete an interrupted TPM operation fail closed while authorization is off.
+
+The dedicated service template in `deploy/anchor/` keeps
+`tpm_advancement_authorized=false` by default in root-managed configuration.
+The service can serve reads only while the TPM already matches the signed
+history; it will refuse a recovery requiring TPM advancement and reject new
+CAS writes until an administrator explicitly authorizes advancement. The
+service performs a startup `read_latest()` check before opening its socket,
+using the same gate. The service account cannot modify the root-managed config.
+
+The service is socket-activated over a permissioned Unix-domain socket. Nginx
+terminates mTLS, overwrites the client-certificate headers, and the app verifies
+the exact pinned leaf-certificate SHA-256 fingerprint. The app rejects TCP/IP
+ASGI peers, so the proxy must be the only account allowed to connect to the
+Unix socket. The systemd unit uses a dedicated service account, supplementary
+`assistx-tpm` group, `DevicePolicy=closed`, and an allow rule for only
+`/dev/tpmrm0`; the udev rule does not grant access to `/dev/tpm0`.
+
+These deployment files are templates only. No host group, udev rule, systemd
+unit, proxy config, file ownership, device permission, TPM NV state, or
+production retention setting was changed. The live device currently reports
+`0660 nobody:nogroup`, and its existing permissions were left untouched.

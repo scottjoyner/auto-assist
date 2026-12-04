@@ -24,8 +24,6 @@ NV_INDEX = 0x01500042
 NV_EXTEND_INDEX = 0x01500043
 GENESIS_NONCE = b"assistx-tpm-genesis-nonce-2026-12-04".ljust(32, b"\x00")
 GENESIS_EXTEND_VALUE = hashlib.sha256(bytes(32) + GENESIS_NONCE).digest()
-GENESIS_NONCE = b"assistx-tpm-genesis-nonce-2026-12-04".ljust(32, b"\x00")
-GENESIS_EXTEND_VALUE = hashlib.sha256(bytes(32) + GENESIS_NONCE).digest()
 
 
 class FakeTPMTools:
@@ -339,7 +337,11 @@ def test_tpm_guarded_anchor_advances_counter_before_acknowledging_cas(tmp_path):
     _, witness, anchor, _, pinned_witness, current = stores(tmp_path)
     counter = FakeCounter()
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=FakeExtendAccumulator(), genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=FakeExtendAccumulator(),
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     wrapped = ExternallyAnchoredMonotonicWitness(
         witness,
@@ -369,7 +371,11 @@ def test_tpm_ahead_of_restored_anchor_database_is_a_hard_hold(tmp_path):
     shutil.copy2(anchor.path, backup)
     counter = FakeCounter()
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=FakeExtendAccumulator(), genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=FakeExtendAccumulator(),
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     wrapped = ExternallyAnchoredMonotonicWitness(
         witness,
@@ -393,7 +399,11 @@ def test_crash_after_anchor_commit_before_tpm_increment_recovers_forward(tmp_pat
     counter = FakeCounter()
     counter.fail_before = True
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=FakeExtendAccumulator(), genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=FakeExtendAccumulator(),
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     payload = candidate(current, [b"\x83" + b"c" * 31])
     receipt = witness._prepare_successor_receipt(
@@ -419,7 +429,11 @@ def test_lost_tpm_increment_response_is_resolved_by_readback(tmp_path):
     counter = FakeCounter()
     counter.fail_after = True
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=FakeExtendAccumulator(), genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=FakeExtendAccumulator(),
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     assert guarded.read_latest() == anchor.read_latest()
     payload = candidate(current, [b"\x84" + b"d" * 31])
@@ -467,6 +481,7 @@ def test_signed_anchor_too_far_ahead_of_tpm_fails_closed(tmp_path):
         digest_accumulator=FakeExtendAccumulator(),
         genesis_extend_value=GENESIS_EXTEND_VALUE,
         max_recovery_gap=2,
+        authorize_tpm_advance=lambda: True,
     )
     with pytest.raises(QueueUnavailable, match="too far ahead"):
         guarded.read_latest()
@@ -479,6 +494,7 @@ def test_tpm_guard_can_back_the_standalone_anchor_http_service(tmp_path):
         counter=FakeCounter(),
         digest_accumulator=FakeExtendAccumulator(),
         genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     app = create_anchor_app(guarded, authorize_request=lambda request: True)
     from fastapi.testclient import TestClient
@@ -494,7 +510,11 @@ def test_tpm_digest_extend_detects_same_sequence_anchor_fork(tmp_path):
     counter = FakeCounter()
     accumulator = FakeExtendAccumulator()
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=accumulator, genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=accumulator,
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     canonical_payload = candidate(current, [b"\xa1" + b"f" * 31])
     canonical_receipt = witness._prepare_successor_receipt(
@@ -559,7 +579,11 @@ def test_crash_after_anchor_commit_before_tpm_extend_recovers_forward(tmp_path):
     accumulator = FakeExtendAccumulator()
     accumulator.fail_before = True
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=accumulator, genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=accumulator,
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     receipt = witness._prepare_successor_receipt(
         expected_sequence=0,
@@ -585,7 +609,11 @@ def test_lost_tpm_extend_response_is_resolved_by_digest_readback(tmp_path):
     accumulator = FakeExtendAccumulator()
     accumulator.fail_after = True
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=accumulator, genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=accumulator,
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     receipt = witness._prepare_successor_receipt(
         expected_sequence=0,
@@ -619,7 +647,11 @@ def test_tpm_guard_rejects_different_devices_and_reused_nv_index(tmp_path):
     )
     with pytest.raises(ValueError, match="same TPM TCTI"):
         TPMGuardedMonotonicAnchor(
-            anchor, counter=counter, digest_accumulator=other_device_extend, genesis_extend_value=GENESIS_EXTEND_VALUE
+            anchor,
+            counter=counter,
+            digest_accumulator=other_device_extend,
+            genesis_extend_value=GENESIS_EXTEND_VALUE,
+            authorize_tpm_advance=lambda: True,
         )
     same_index_extend = TPMNVExtendAccumulator(
         nv_index=NV_INDEX,
@@ -628,7 +660,11 @@ def test_tpm_guard_rejects_different_devices_and_reused_nv_index(tmp_path):
     )
     with pytest.raises(ValueError, match="distinct NV indices"):
         TPMGuardedMonotonicAnchor(
-            anchor, counter=counter, digest_accumulator=same_index_extend, genesis_extend_value=GENESIS_EXTEND_VALUE
+            anchor,
+            counter=counter,
+            digest_accumulator=same_index_extend,
+            genesis_extend_value=GENESIS_EXTEND_VALUE,
+            authorize_tpm_advance=lambda: True,
         )
 
 
@@ -638,7 +674,11 @@ def test_real_tpm_extend_adapter_resolves_lost_response_by_readback(tmp_path):
     runner = FakeExtendTools(initial_value=GENESIS_EXTEND_VALUE)
     accumulator = make_extend_adapter(tmp_path, runner)
     guarded = TPMGuardedMonotonicAnchor(
-        anchor, counter=counter, digest_accumulator=accumulator, genesis_extend_value=GENESIS_EXTEND_VALUE
+        anchor,
+        counter=counter,
+        digest_accumulator=accumulator,
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     receipt = witness._prepare_successor_receipt(
         expected_sequence=0,
@@ -664,6 +704,7 @@ def test_empty_replacement_tpm_cannot_silently_reenroll_from_signed_history(tmp_
         counter=FakeCounter(value=0),
         digest_accumulator=replacement,
         genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: True,
     )
     with pytest.raises(QueueUnavailable, match="digest accumulator does not match"):
         guarded.read_latest()
@@ -678,6 +719,7 @@ def test_tpm_guard_rejects_zero_or_wrong_width_genesis_pin(tmp_path):
             counter=FakeCounter(),
             digest_accumulator=FakeExtendAccumulator(),
             genesis_extend_value=bytes(32),
+            authorize_tpm_advance=lambda: True,
         )
     with pytest.raises(ValueError, match="nonzero pinned 32-byte genesis"):
         TPMGuardedMonotonicAnchor(
@@ -685,4 +727,73 @@ def test_tpm_guard_rejects_zero_or_wrong_width_genesis_pin(tmp_path):
             counter=FakeCounter(),
             digest_accumulator=FakeExtendAccumulator(),
             genesis_extend_value=b"short",
+            authorize_tpm_advance=lambda: True,
         )
+
+
+def test_tpm_guard_refuses_interrupted_recovery_without_explicit_operator_authorization(tmp_path):
+    _, witness, anchor, _, pinned_witness, current = stores(tmp_path)
+    witness_receipt = witness._prepare_successor_receipt(
+        expected_sequence=0,
+        expected_receipt_sha256=current.digest_sha256,
+        payload=candidate(current, [b"\xd1" + b"k" * 31]),
+    )
+    anchor_head = verify_anchor_receipt(
+        anchor.read_latest(),
+        pinned_anchor_key=anchor.pinned_anchor_key,
+        pinned_witness_key=pinned_witness,
+        expected_anchor_id=anchor.anchor_id,
+    )
+    anchor.compare_and_swap(
+        expected_sequence=0,
+        expected_anchor_sha256=anchor_head.digest_sha256,
+        witness_receipt=witness_receipt,
+    )
+
+    counter = FakeCounter(value=0)
+    accumulator = FakeExtendAccumulator()
+    guarded = TPMGuardedMonotonicAnchor(
+        anchor,
+        counter=counter,
+        digest_accumulator=accumulator,
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: False,
+    )
+    with pytest.raises(QueueUnavailable, match="explicit operator authorization"):
+        guarded.read_latest()
+    assert counter.value == 0
+    assert accumulator.value == GENESIS_EXTEND_VALUE
+
+
+def test_tpm_guard_refuses_anchor_cas_before_sqlite_commit_without_operator_authorization(tmp_path):
+    _, _, anchor, _, pinned_witness, _ = stores(tmp_path)
+    anchor_head = verify_anchor_receipt(
+        anchor.read_latest(),
+        pinned_anchor_key=anchor.pinned_anchor_key,
+        pinned_witness_key=pinned_witness,
+        expected_anchor_id=anchor.anchor_id,
+    )
+    counter = FakeCounter(value=0)
+    accumulator = FakeExtendAccumulator()
+    guarded = TPMGuardedMonotonicAnchor(
+        anchor,
+        counter=counter,
+        digest_accumulator=accumulator,
+        genesis_extend_value=GENESIS_EXTEND_VALUE,
+        authorize_tpm_advance=lambda: False,
+    )
+    with pytest.raises(QueueUnavailable, match="explicit operator authorization"):
+        guarded.compare_and_swap(
+            expected_sequence=0,
+            expected_anchor_sha256=anchor_head.digest_sha256,
+            witness_receipt=b"not-read-because-authorization-is-checked-first",
+        )
+    after = verify_anchor_receipt(
+        anchor.read_latest(),
+        pinned_anchor_key=anchor.pinned_anchor_key,
+        pinned_witness_key=pinned_witness,
+        expected_anchor_id=anchor.anchor_id,
+    )
+    assert after.digest_sha256 == anchor_head.digest_sha256
+    assert counter.value == 0
+    assert accumulator.value == GENESIS_EXTEND_VALUE

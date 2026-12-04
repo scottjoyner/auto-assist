@@ -18,7 +18,7 @@ import stat
 import subprocess
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -359,6 +359,7 @@ class TPMGuardedMonotonicAnchor:
         counter: TPMNVMonotonicCounter,
         digest_accumulator: TPMNVExtendAccumulator,
         genesis_extend_value: bytes,
+        authorize_tpm_advance: Callable[[], bool],
         max_recovery_gap: int = 4096,
     ) -> None:
         if not isinstance(backend, SQLiteMonotonicAnchorStore):
@@ -371,6 +372,8 @@ class TPMGuardedMonotonicAnchor:
             or genesis_extend_value == bytes(32)
         ):
             raise ValueError("TPM anchor requires a nonzero pinned 32-byte genesis extend value")
+        if not callable(authorize_tpm_advance):
+            raise ValueError("explicit TPM advancement authorization callback required")
         counter_index = getattr(counter, "nv_index", None)
         extend_index = getattr(digest_accumulator, "nv_index", None)
         if counter_index is not None and extend_index is not None and counter_index == extend_index:
@@ -383,6 +386,7 @@ class TPMGuardedMonotonicAnchor:
         self.counter = counter
         self.digest_accumulator = digest_accumulator
         self.genesis_extend_value = genesis_extend_value
+        self.authorize_tpm_advance = authorize_tpm_advance
         self.max_recovery_gap = max_recovery_gap
         self.anchor_id = backend.anchor_id
         self.pinned_anchor_key: PinnedAnchorKey = backend.pinned_anchor_key
@@ -416,6 +420,14 @@ class TPMGuardedMonotonicAnchor:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+    def _require_tpm_advance_authorized(self) -> None:
+        try:
+            allowed = self.authorize_tpm_advance()
+        except Exception:
+            allowed = False
+        if allowed is not True:
+            raise QueueUnavailable("TPM persistent advancement requires explicit operator authorization")
 
     def _verify_head(self) -> VerifiedAnchorReceipt:
         raw = self.backend.read_latest()
@@ -517,6 +529,7 @@ class TPMGuardedMonotonicAnchor:
 
             # Complete an interrupted prior commit: extend landed, counter did not.
             if counter_value < extended_sequence:
+                self._require_tpm_advance_authorized()
                 self._advance_counter_once(self.counter, extended_sequence)
                 counter_value = extended_sequence
 
@@ -525,11 +538,13 @@ class TPMGuardedMonotonicAnchor:
             # makes a crash recoverable from the extend state without losing the
             # digest that the counter is meant to attest.
             for sequence in range(extended_sequence + 1, head.sequence + 1):
+                self._require_tpm_advance_authorized()
                 self._advance_extend_once(
                     self.digest_accumulator,
                     bytes.fromhex(records[sequence].digest_sha256),
                     expected_states[sequence],
                 )
+                self._require_tpm_advance_authorized()
                 self._advance_counter_once(self.counter, sequence)
 
             final_counter = self.counter.read()
@@ -567,6 +582,9 @@ class TPMGuardedMonotonicAnchor:
             fd = self._exclusive_lock()
             try:
                 self._reconcile_locked()
+                # Refuse before the durable SQLite CAS too: otherwise the anchor
+                # head could advance while the TPM remains unchanged.
+                self._require_tpm_advance_authorized()
                 raw = self.backend.compare_and_swap(
                     expected_sequence=expected_sequence,
                     expected_anchor_sha256=expected_anchor_sha256,

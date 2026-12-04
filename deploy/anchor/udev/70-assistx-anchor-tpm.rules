@@ -1,0 +1,3 @@
+# Grant only the dedicated anchor service group access to the TPM resource manager.
+# Do not grant access to /dev/tpm0 or use world-writable device permissions.
+SUBSYSTEM=="tpmrm", KERNEL=="tpmrm0", GROUP="assistx-tpm", MODE="0660"

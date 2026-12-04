@@ -1,0 +1,14 @@
+[Unit]
+Description=AssistX monotonic anchor Unix-domain API socket
+
+[Socket]
+ListenStream=/run/assistx-anchor/anchor.sock
+SocketUser=assistx-anchor
+SocketGroup=assistx-anchor-proxy
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=yes
+Service=assistx-anchor.service
+
+[Install]
+WantedBy=sockets.target
