@@ -379,3 +379,22 @@ custody, anti-rollback freshness, source completeness, a billion-key
 performance claim, or production retention authorization.
 
 Production deletion, hot-index reclamation, and retention remain disabled.
+
+
+### Inbox tombstone projection qualification
+
+The exact-continuity work now also has a synthetic inbox-specific path for
+both `inbox_retired_event` and `inbox_retired_task`. It uses the separately
+derived inbox source key and validates its source ID/owner binding and the
+downstream delivery binding; it does not reuse the archive transport key as
+the inbox key. The integrated handoff restores the actual cold replica,
+checks predecessor manifest ancestry, streams exact continuity, and
+re-derives the tombstones from authenticated archive events.
+
+At X1-370, 16 focused inbox projection/handoff cases passed; the broader
+related 12-module suite passed 169 tests in 40.05 seconds. This is synthetic
+functional qualification, not a million-key v3 inbox performance benchmark.
+Independent key custody, source completeness, external witness CAS, physical
+NAS interruption/restart qualification, and production retention remain
+outstanding. The existing 1.01M-key result is specifically a v2 continuity
+benchmark and must not be extrapolated to the new inbox projection path.
