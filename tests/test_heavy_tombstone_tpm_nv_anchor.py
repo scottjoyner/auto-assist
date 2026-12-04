@@ -317,12 +317,21 @@ def test_tpm_tools_runner_never_uses_shell_or_exposes_auth_contents(monkeypatch)
     monkeypatch.setattr(subprocess, "run", fake_run)
     import shutil
 
-    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    lookup = {}
+
+    def fake_which(name, path=None):
+        lookup["path"] = path
+        return f"/usr/bin/{name}"
+
+    monkeypatch.setenv("PATH", "/tmp/untrusted-bin")
+    monkeypatch.setattr(shutil, "which", fake_which)
     runner = TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0")
     assert runner.run("tpm2_nvincrement", ["--auth", "file:/secure/auth", "0x01500042"]) == b"ok"
     assert captured["argv"][0].endswith("tpm2_nvincrement")
     assert captured["stdin"] == subprocess.DEVNULL
     assert captured["env"]["TPM2TOOLS_TCTI"] == "device:/dev/tpmrm0"
+    assert captured["env"]["PATH"] == "/usr/sbin:/usr/bin:/sbin:/bin"
+    assert lookup["path"] == "/usr/sbin:/usr/bin:/sbin:/bin"
     assert "shell" not in captured
 
 
