@@ -24,11 +24,19 @@ import sqlite3
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 from typing import Iterator
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
+
+# Import only the isolated storage modules. The application package initializer
+# intentionally installs live runtime hooks and pulls unrelated service deps.
+storage_package = types.ModuleType("assistx")
+storage_package.__path__ = [str(REPOSITORY_ROOT / "src" / "assistx")]
+storage_package.__package__ = "assistx"
+sys.modules.setdefault("assistx", storage_package)
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
