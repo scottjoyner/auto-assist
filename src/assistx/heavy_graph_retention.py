@@ -91,7 +91,7 @@ def audit_inbox_retention(delivery,reader,*,authorize,_connection=None):
         c.execute('PRAGMA query_only=ON');c.execute('BEGIN')
     else:
         c=_connection
-        if not c.in_transaction:raise QueueUnavailable('retention audit requires a stable read snapshot')
+        if not c.in_transaction or c.execute('PRAGMA query_only').fetchone()[0]!=1:raise QueueUnavailable('retention audit requires a read-only stable snapshot')
     try:
         cp=inbox._checkpoint(c);r=inbox._retention(c);total=cp['event_count'];retired=r['through']
         if type(total) is not int or not 0<=retired<=total or retired>reader.cursor or reader.cursor>total or r['archive_binding'] not in (None,reader.binding):raise QueueUnavailable('retention archive coverage mismatch')
