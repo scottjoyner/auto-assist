@@ -519,6 +519,20 @@ def build_successor_payload_from_verified_replica(
         or index_audit.get("content_root_sha256") != replica.content_root_sha256
     ):
         raise QueueUnavailable("verified replica differs from cold manifest audit")
+    previous = current.payload
+    generation = replica.manifest_generation
+    parent = replica.previous_manifest_sha256
+    if (generation == 0 and parent is not None) or (
+        generation > 0 and not _is_digest(parent)
+    ):
+        raise QueueUnavailable("verified replica manifest parent invalid")
+    old_generation = previous["cold_manifest_generation"]
+    if (
+        old_generation is not None
+        and generation == old_generation + 1
+        and parent != previous["cold_manifest_sha256"]
+    ):
+        raise QueueUnavailable("replica does not extend witnessed manifest")
     return build_successor_payload(
         current,
         namespace=namespace,
