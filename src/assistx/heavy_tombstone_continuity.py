@@ -176,6 +176,8 @@ def verify_and_build_replica_successor(
         candidate_partition=candidate_partition,
     )
     frozen_candidate = json.loads(continuity.candidate_payload_json)
+    if not isinstance(replica, VerifiedColdReplica):
+        raise QueueUnavailable("verified cold replica result required")
     old = current.payload
     old_generation = old["cold_manifest_generation"]
     if (
