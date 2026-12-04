@@ -477,6 +477,46 @@ def test_tpm_pending_intent_rejects_sqlite_head_sequence_overflow(tmp_path):
     assert state == 1
     assert head == (SQLITE_INTEGER_MAX, "a" * 64)
 
+
+
+def test_tpm_guard_does_not_trust_increment_adapter_return_value(tmp_path):
+    _, base, counter, authority, binding, identity = make(tmp_path)
+
+    class NonIncrementingCounter:
+        def read(self):
+            return counter.read()
+
+        def increment_if(self, expected):
+            if self.read() != expected:
+                raise WitnessCounterError("counter compare mismatch")
+            # Simulate a faulty adapter claiming success without an NV write.
+            return expected + 1
+
+    authority.counter = NonIncrementingCounter()
+    with pytest.raises(
+        ValueError,
+        match="counter does not match the pending intent's old or next value",
+    ):
+        binding.advance(
+            identity, None, {"sequence": 1, "checksum": "c" * 64}
+        )
+    assert counter.value == 1
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        pending = db.execute(
+            "SELECT COUNT(*) FROM witness_tpm_counter_pending"
+        ).fetchone()[0]
+        state = db.execute(
+            "SELECT counter_value FROM witness_tpm_counter_state WHERE singleton=1"
+        ).fetchone()[0]
+        heads = db.execute("SELECT COUNT(*) FROM witness_heads").fetchone()[0]
+    finally:
+        db.close()
+    assert pending == 1
+    assert state == 1
+    assert heads == 0
+
 def test_tpm_counter_ahead_without_pending_intent_is_rollback_hold(tmp_path):
     _,_,counter,authority,binding,identity=make(tmp_path)
     counter.value+=1

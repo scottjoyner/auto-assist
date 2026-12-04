@@ -862,9 +862,13 @@ class TPMAnchoredSQLiteWitnessAuthority:
             raise ValueError("TPM pending intent no longer matches witness head")
         if actual==old_counter:
             try:
-                actual=self.counter.increment_if(old_counter)
+                self.counter.increment_if(old_counter)
             except Exception as exc:
                 raise ValueError("TPM pending increment outcome unresolved") from exc
+            # Do not trust the counter adapter's return value as proof of the
+            # hardware state. Read the monotonic counter independently before
+            # allowing the pending SQLite head to become visible.
+            actual=self._counter_read()
         if actual!=old_counter+1:
             raise ValueError(
                 "TPM counter does not match the pending intent's old or next value"

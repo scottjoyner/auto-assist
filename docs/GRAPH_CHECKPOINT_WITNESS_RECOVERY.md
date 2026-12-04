@@ -91,8 +91,11 @@ Its durable counter state is bounded by SQLite's signed 64-bit INTEGER domain
 (0 through 2^63-1), even if the underlying TPM NV counter exposes a wider
 unsigned range. The guard permits the final representable increment, then
 refuses to create another pending intent; it never wraps or attempts a hardware
-increment that SQLite cannot durably record. Pending witness-head sequences
-are likewise restricted to the signed SQLite INTEGER range.
+increment that SQLite cannot durably record. After an increment command, the
+authority independently rereads the hardware counter rather than trusting the
+adapter's return value before materializing the pending witness head. Pending
+witness-head sequences are likewise restricted to the signed SQLite INTEGER
+range.
 
 This is a low-volume freshness witness, not an inference telemetry stream.
 Each event currently requires a TPM NV Extend. TPM endurance under sustained
