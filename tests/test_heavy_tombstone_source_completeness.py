@@ -114,7 +114,7 @@ def test_staging_completeness_rejects_missing_partitioned_key(queue):
     reclaim_archived_staging_segment(sink, pinned, authorize=ALLOW)
     index, _ = migrate(sink.path, "staging_retired_node", sink.binding)
 
-    connection = sqlite3.connect(sink.path)
+    connection = sqlite3.connect(sink.path, isolation_level=None)
     try:
         key = next(index.iter_keys(connection))
         connection.execute(f"DELETE FROM {index._table(key[0])} WHERE key=?", (key,))
