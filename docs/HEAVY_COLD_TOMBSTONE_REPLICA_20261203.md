@@ -104,8 +104,9 @@ replica receipt digest from the external witness. It:
 3. Reconstructs the local cold-store layout, fsyncs the segment and manifest
    directories, and publishes the CURRENT pointer.
 4. Opens and fully validates the reconstructed snapshot.
-5. Atomically renames the staging directory into a destination that must not
-   already exist.
+5. Uses Linux `renameat2(RENAME_NOREPLACE)` to atomically publish the staging
+   directory. If the destination appears after the preflight check, publication
+   fails without replacing the concurrent creator's directory.
 6. Reopens the published destination and checks its manifest identity.
 
 A failed restore does not overwrite an existing destination. The NAS copy is
