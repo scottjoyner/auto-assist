@@ -35,8 +35,8 @@ has been copied into `/etc`, `/usr/lib`, `/run`, or `/var/lib` on the live host.
   must already be independently provisioned.
 - The service derives the standard transient TPM Endorsement Key (EK) public
   key at startup and compares its SubjectPublicKeyInfo SHA-256 with a
-  root-managed pin. The EK object is transient and the command runner enables
-  tpm2-tools auto-flush; it does not create a persistent handle or touch NV.
+  root-managed pin. It requires tpm2-tools 5.7+ and uses both `-R` and
+  `TPM2TOOLS_AUTOFLUSH=yes`; it does not create a persistent handle or touch NV.
   The initial fingerprint still must be independently verified against the
   platform's EK certificate/hardware inventory before it is pinned. The
   nonzero NV genesis digest remains a separate rollback-continuity pin.

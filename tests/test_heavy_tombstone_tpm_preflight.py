@@ -83,9 +83,15 @@ class FakeRunner:
         arguments = list(arguments)
         self.calls.append((executable, arguments))
         if executable == "tpm2_createek":
-            if len(arguments) != 6 or arguments[0] != "-G" or arguments[2] != "-u" or arguments[4:] != ["-f", "pem"]:
+            if (
+                len(arguments) != 7
+                or arguments[0] != "-G"
+                or arguments[2] != "-R"
+                or arguments[3] != "-u"
+                or arguments[5:] != ["-f", "pem"]
+            ):
                 raise AssertionError("preflight supplied an unexpected EK identity command")
-            output = Path(arguments[3])
+            output = Path(arguments[4])
             if arguments[1] == "rsa":
                 output.write_bytes(_EK_RSA_PEM)
             elif arguments[1] == "ecc":

@@ -77,15 +77,16 @@ class TPM2ToolsCommandRunner:
         if executable == "tpm2_createek":
             args = list(arguments)
             if (
-                len(args) != 6
+                len(args) != 7
                 or args[0] != "-G"
                 or args[1] not in {"rsa", "ecc"}
-                or args[2] != "-u"
-                or args[4:] != ["-f", "pem"]
-                or not Path(args[3]).is_absolute()
+                or args[2] != "-R"
+                or args[3] != "-u"
+                or args[5:] != ["-f", "pem"]
+                or not Path(args[4]).is_absolute()
             ):
                 raise ValueError("TPM EK identity command arguments are not allowlisted")
-            output_path = Path(args[3])
+            output_path = Path(args[4])
             try:
                 parent = output_path.parent.lstat()
             except OSError as exc:
@@ -133,8 +134,9 @@ class TPM2ToolsCommandRunner:
 class TPM2ToolsEKIdentityReader:
     """Derive the standard transient EK public key and return its SPKI SHA-256.
 
-    `tpm2_createek` creates only a transient primary object. The command runner
-    pins TPM2TOOLS_AUTOFLUSH=yes, so the object is flushed when the utility exits;
+    `tpm2_createek` creates only a transient primary object. The command uses
+    `-R` and the runner pins TPM2TOOLS_AUTOFLUSH=yes, so the object is flushed
+    when the utility exits;
     no persistent handle, NV index, or hierarchy authorization is modified.
     """
 
@@ -150,7 +152,7 @@ class TPM2ToolsEKIdentityReader:
             output_path = Path(directory) / "ek-public.pem"
             self.runner.run(
                 "tpm2_createek",
-                ["-G", self.algorithm, "-u", str(output_path), "-f", "pem"],
+                ["-G", self.algorithm, "-R", "-u", str(output_path), "-f", "pem"],
             )
             try:
                 before = output_path.lstat()

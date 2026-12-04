@@ -342,9 +342,9 @@ def test_tpm_tools_runner_pins_transient_ek_command_and_autoflush(monkeypatch, t
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     runner = TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0", executable_dir=tmp_path)
-    result = runner.run("tpm2_createek", ["-G", "rsa", "-u", str(output_path), "-f", "pem"])
+    result = runner.run("tpm2_createek", ["-G", "rsa", "-R", "-u", str(output_path), "-f", "pem"])
     assert result == b""
-    assert captured["argv"] == [str(tmp_path / "tpm2_createek"), "-G", "rsa", "-u", str(output_path), "-f", "pem"]
+    assert captured["argv"] == [str(tmp_path / "tpm2_createek"), "-G", "rsa", "-R", "-u", str(output_path), "-f", "pem"]
     assert captured["env"]["TPM2TOOLS_AUTOFLUSH"] == "yes"
     assert captured["stdin"] == subprocess.DEVNULL
     assert "shell" not in captured
@@ -402,9 +402,9 @@ def test_tpm_ek_identity_reader_returns_spki_fingerprint_and_uses_transient_prof
     assert TPM2ToolsEKIdentityReader(runner=runner, algorithm="rsa").read_public_key_sha256() == _EK_RSA_SHA256
     executable, arguments = runner.calls[0]
     assert executable == "tpm2_createek"
-    assert arguments[:2] == ["-G", "rsa"]
-    assert arguments[2] == "-u"
-    assert arguments[4:] == ["-f", "pem"]
+    assert arguments[:3] == ["-G", "rsa", "-R"]
+    assert arguments[3] == "-u"
+    assert arguments[5:] == ["-f", "pem"]
     assert "-c" not in arguments
 
 
@@ -443,7 +443,7 @@ def test_tpm_tools_runner_rejects_persistent_ek_handles_and_unsafe_output_paths(
     unsafe.mkdir()
     unsafe.chmod(0o755)
     with pytest.raises(ValueError, match="output path custody invalid"):
-        runner.run("tpm2_createek", ["-G", "rsa", "-u", str(unsafe / "ek.pem"), "-f", "pem"])
+        runner.run("tpm2_createek", ["-G", "rsa", "-R", "-u", str(unsafe / "ek.pem"), "-f", "pem"])
 
 
 def test_tpm_guarded_anchor_advances_counter_before_acknowledging_cas(tmp_path):

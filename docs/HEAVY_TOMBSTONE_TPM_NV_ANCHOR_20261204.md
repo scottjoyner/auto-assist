@@ -307,10 +307,12 @@ production retention setting was changed. The live device currently reports
 The anchor service now derives the standard transient EK public key at startup
 and compares the DER SubjectPublicKeyInfo SHA-256 with a root-managed
 `tpm_ek_public_sha256` pin. The supported TCG-profile algorithms are RSA-2048
-and ECC P-256. The runner invokes only `tpm2_createek -G <rsa|ecc> -u <private-temp-path>
--f pem`; it does not pass `-c` or any persistent handle. The command runner sets
-`TPM2TOOLS_AUTOFLUSH=yes`, so the transient primary object is flushed when the
-utility exits. No NV index or persistent handle is changed by identity
+and ECC P-256. The runner invokes only `tpm2_createek -G <rsa|ecc> -R -u <private-temp-path>
+-f pem`; it does not pass `-c` or any persistent handle. The command uses the
+explicit `-R` autoflush flag (introduced in tpm2-tools 5.7) and the runner also
+sets `TPM2TOOLS_AUTOFLUSH=yes`, so the transient primary object is flushed when
+the utility exits. Older tpm2-tools fail closed because the exact `-R` argument
+is required by the runner's command allowlist. No NV index or persistent handle is changed by identity
 derivation.
 
 First derive a candidate fingerprint for independent review:
