@@ -410,17 +410,22 @@ the local record remains intact and the backup command returns HOLD. The
 explicit `anchor` subcommand can reconcile exactly one unanchored generation:
 it requires the selected backup, the passphrase, a matching current local
 owner credential, a successful non-provisioning TPM owner-auth proof, exact
-removable-media identity, and an exact confirmation token. It never writes to
-removable media or modifies TPM NV state. A lost CAS
-response is resolved only by a fresh signed witness read; uncertain outcomes
-remain HOLD. A multi-generation gap or any non-matching predecessor requires
-manual review rather than automatic catch-up.
+removable-media identity, and an exact confirmation token. The anchor
+operation advances the independent witness's TPM NV counter or NV Extend
+journal. This is a persistent, monotonic hardware-state change and requires
+explicit authorization. It does not change the Deathstar owner, endorsement,
+or lockout hierarchy authorizations; define or clear an NV index; or write to
+removable backup media. A lost CAS response is resolved only by a fresh signed
+witness read; uncertain outcomes remain HOLD. A multi-generation gap or any
+non-matching predecessor requires manual review rather than automatic catch-up.
 
-This change adds no physical TPM NV writes, does not provision the witness
-service, and does not change TPM hierarchy authorization. The TPM-backed
-anti-rollback property is not active until the independent authority, TPM
-guard, public-key pin, mTLS credentials, and immutable scope are separately
-provisioned and qualified.
+No physical TPM NV write was performed while developing or validating this
+software. The witness service was not provisioned or installed, and no TPM
+hierarchy authorization was changed. The TPM-backed anti-rollback property is
+not active until the independent authority, TPM guard, public-key pin, mTLS
+credentials, and immutable scope are separately provisioned and qualified.
+Running the explicit anchor command after those gates pass will perform the
+documented TPM NV advancement.
 
 Keep the backup passphrase in a separate password manager or other
 independent custody system. Losing both the original credential and this
