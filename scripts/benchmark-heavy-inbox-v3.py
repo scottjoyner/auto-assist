@@ -33,7 +33,6 @@ sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from assistx.heavy_archive_custody import _read as read_custody_file
 from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
 from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
 from assistx.heavy_graph_archive import GraphSegmentArchive
@@ -410,7 +409,7 @@ def _run_namespace(
         connection.close()
 
 
-def _run(events: int, scratch_dir: Path, replica_dir: Path | None) -> dict:
+def _run(events: int, scratch_dir: Path, replica_dir: Path | None, io_before) -> dict:
     inbox_key = secrets.token_bytes(32)
     source_key = secrets.token_bytes(32)
     archive_key = secrets.token_bytes(32)
@@ -496,8 +495,9 @@ def _run(events: int, scratch_dir: Path, replica_dir: Path | None) -> dict:
             if result["status"] == "idle":
                 break
         archive_seal_seconds = time.perf_counter() - archive_started
+        archive_audit_started = time.perf_counter()
         archive_anchor = archive.audit()
-        archive_audit_seconds = time.perf_counter() - archive_anchor["segments"] * 0
+        archive_audit_seconds = time.perf_counter() - archive_audit_started
         reader = GraphArchiveReader(
             archive_root,
             source_binding=source_binding,
@@ -559,6 +559,7 @@ def _run(events: int, scratch_dir: Path, replica_dir: Path | None) -> dict:
             "staging_ingest_seconds": round(staging_ingest_seconds, 6),
             "staging_audit_seconds": round(staging_audit_seconds, 6),
             "archive_seal_seconds": round(archive_seal_seconds, 6),
+            "archive_audit_seconds": round(archive_audit_seconds, 6),
             "archive_reader_audit_seconds": round(archive_reader_audit_seconds, 6),
             "staging_db_bytes": staging_path.stat().st_size,
             "archive_bytes": _tree_bytes(archive_root),
@@ -570,9 +571,8 @@ def _run(events: int, scratch_dir: Path, replica_dir: Path | None) -> dict:
                 resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
                 * (1 if sys.platform == "darwin" else 1024)
             ),
-            "io_pressure_before": _run.io_before,
+            "io_pressure_before": io_before,
             "io_pressure_after": _io_pressure(),
-            "scratch_free_bytes_after": _available_bytes(scratch_dir),
             "external_witness_anchored": False,
             "freshness_anchored": False,
             "source_owner_completeness_proven": False,
@@ -609,8 +609,9 @@ def main():
         replica_required = max(256 * 1024**2, args.events * 128)
         if _available_bytes(args.replica_dir) < replica_required:
             parser.error("insufficient NAS replica headroom")
-    _run.io_before = _io_pressure()
-    report = _run(args.events, args.scratch_dir, args.replica_dir)
+    io_before = _io_pressure()
+    report = _run(args.events, args.scratch_dir, args.replica_dir, io_before)
+    report["scratch_free_bytes_after_cleanup"] = _available_bytes(args.scratch_dir)
     print(json.dumps(report, sort_keys=True))
 
 
