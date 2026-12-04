@@ -34,6 +34,7 @@ from assistx.heavy_tombstone_monotonic_anchor import (
 _HANDLE_MIN = 0x01000000
 _HANDLE_MAX = 0x01FFFFFF
 _COUNTER_SIZE = 8
+_SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 _PUBLIC_HEADER = re.compile(r"(?m)^(0x[0-9a-fA-F]{1,8}):[ \t]*$")
 
 
@@ -64,11 +65,15 @@ class TPM2ToolsCommandRunner:
             raise ValueError("TPM command is not allowlisted")
         if any(not isinstance(item, str) or "\x00" in item for item in arguments):
             raise ValueError("invalid TPM command argument")
-        binary = str(self.executable_dir / executable) if self.executable_dir is not None else shutil.which(executable)
+        binary = (
+            str(self.executable_dir / executable)
+            if self.executable_dir is not None
+            else shutil.which(executable, path=_SYSTEM_PATH)
+        )
         if not binary:
             raise QueueUnavailable(f"required TPM utility unavailable: {executable}")
         env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PATH": _SYSTEM_PATH,
             "HOME": os.environ.get("HOME", "/nonexistent"),
             "TPM2TOOLS_TCTI": self.tcti,
             "TPM2TOOLS_AUTOFLUSH": "yes",
