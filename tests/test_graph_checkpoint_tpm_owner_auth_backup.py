@@ -1436,7 +1436,7 @@ def test_restore_rechecks_remote_witness_under_credential_publication_lock(
     def witness_check(witness, record):
         assert held_locks, "witness must be checked while the generation/publication lock is held"
         witness_checks.append(record["generation"])
-        if len(witness_checks) == 2:
+        if len(witness_checks) == 3:
             raise backup.BackupHold("remote witness head changed before publication")
 
     monkeypatch.setattr(backup.fcntl, "flock", track_flock)
@@ -1448,7 +1448,9 @@ def test_restore_rechecks_remote_witness_under_credential_publication_lock(
             backup_file, "serial", "uuid", TEST_PHRASE, witness=witness
         )
 
-    assert witness_checks == [1, 1]
+    # Initial restore qualification, locked pre-stage recheck, and the
+    # final post-fsync/pre-link witness recheck must all run under the lock.
+    assert witness_checks == [1, 1, 1]
     assert not auth_file.exists()
     assert not list(auth_file.parent.glob(backup.RESTORE_TEMP_PREFIX + "[0-9a-f]" * 32))
     assert not held_locks
