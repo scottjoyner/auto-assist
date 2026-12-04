@@ -7,6 +7,7 @@ operator's administrative domain before production use.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import os
@@ -227,29 +228,23 @@ class SQLiteInboxCheckpointWitness:
         self.max_keys = max_keys
         self.max_replica_bytes = max_replica_bytes
         self.authorize_genesis = authorize_genesis
-        if (
-            not self.archive_root.is_absolute()
-            or not self.replica_root.is_absolute()
-            or self.archive_root.resolve() == self.archive_custody_root.resolve()
-            or self.inbox_custody_root.resolve() in (
-                self.archive_root.resolve(),
-                self.archive_custody_root.resolve(),
-            )
-            or self.state_root.resolve() in (
-                self.archive_root.resolve(),
-                self.archive_custody_root.resolve(),
-                self.inbox_custody_root.resolve(),
-                self.replica_root.resolve(),
-            )
-            or self.signing_key_root.resolve() in (
-                self.state_root.resolve(),
-                self.archive_root.resolve(),
-                self.archive_custody_root.resolve(),
-                self.inbox_custody_root.resolve(),
-                self.replica_root.resolve(),
-            )
-        ):
-            raise ValueError("witness state, keys, archive, and replica roots must be separate")
+        roots = [
+            self.state_root.resolve(),
+            self.signing_key_root.resolve(),
+            self.scratch_root.resolve(),
+            self.archive_root.resolve(),
+            self.archive_custody_root.resolve(),
+            self.inbox_custody_root.resolve(),
+            self.replica_root.resolve(),
+        ]
+        for index, left in enumerate(roots):
+            if not left.is_absolute():
+                raise ValueError("witness roots must be absolute")
+            for right in roots[index + 1:]:
+                if left == right or left in right.parents or right in left.parents:
+                    raise ValueError(
+                        "witness state, keys, scratch, archive, custody, and replica roots must be disjoint"
+                    )
 
         self._private_key = _read_private_signing_key(self.signing_key_path)
         public_bytes = self._private_key.public_key().public_bytes(
@@ -257,7 +252,7 @@ class SQLiteInboxCheckpointWitness:
             format=serialization.PublicFormat.Raw,
         )
         if (
-            pinned_key.key_id != pinned_key.key_id
+            _KEY_ID.fullmatch(pinned_key.key_id) is None
             or not hmac.compare_digest(public_bytes, pinned_key.public_key_bytes)
             or not hmac.compare_digest(
                 hashlib.sha256(public_bytes).hexdigest(),
@@ -350,7 +345,7 @@ class SQLiteInboxCheckpointWitness:
         raw = _canonical(
             {
                 **unsigned,
-                "signature": __import__("base64").b64encode(signature).decode("ascii"),
+                "signature": base64.b64encode(signature).decode("ascii"),
             }
         )
         verified = verify_signed_receipt(raw, pinned_key=self.pinned_key)
@@ -469,13 +464,17 @@ class SQLiteInboxCheckpointWitness:
                 WHERE h.singleton = 1
                 """
             ).fetchone()
+            history_count = connection.execute(
+                "SELECT count(*) FROM witness_receipt"
+            ).fetchone()[0]
             if expected_sequence is None:
-                if row is not None:
+                if row is not None or history_count != 0:
                     raise QueueUnavailable("witness genesis already enrolled")
             elif (
                 row is None
                 or row["sequence"] != expected_sequence
                 or row["receipt_sha256"] != expected_receipt_sha256
+                or history_count != expected_sequence + 1
             ):
                 raise QueueUnavailable("witness durable CAS conflict")
             connection.execute(
@@ -552,6 +551,13 @@ class SQLiteInboxCheckpointWitness:
         connection = self._connect()
         try:
             connection.execute("PRAGMA query_only=ON")
+            head = connection.execute(
+                "SELECT sequence, receipt_sha256 FROM witness_head WHERE singleton = 1"
+            ).fetchone()
+            if head is None:
+                if connection.execute("SELECT count(*) FROM witness_receipt").fetchone()[0] != 0:
+                    raise QueueUnavailable("witness history exists without a durable head")
+                return None
             row = connection.execute(
                 """
                 SELECT h.sequence, h.receipt_sha256, r.receipt
@@ -560,6 +566,16 @@ class SQLiteInboxCheckpointWitness:
                 WHERE h.singleton = 1
                 """
             ).fetchone()
+            history = connection.execute(
+                "SELECT count(*) AS n, min(sequence) AS lo, max(sequence) AS hi FROM witness_receipt"
+            ).fetchone()
+            if (
+                row is None
+                or history["n"] != head["sequence"] + 1
+                or history["lo"] != 0
+                or history["hi"] != head["sequence"]
+            ):
+                raise QueueUnavailable("witness receipt history is incomplete or forked")
         except sqlite3.Error as exc:
             raise QueueUnavailable("witness head read failed") from exc
         finally:
