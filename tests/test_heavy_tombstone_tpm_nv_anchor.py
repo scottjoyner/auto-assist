@@ -4,6 +4,8 @@ import shutil
 from pathlib import Path
 
 import pytest
+from test_heavy_tombstone_monotonic_anchor import stores
+from test_heavy_tombstone_witness import candidate
 
 from assistx.heavy_task_queue import QueueUnavailable
 from assistx.heavy_tombstone_monotonic_anchor import (
@@ -17,9 +19,6 @@ from assistx.heavy_tombstone_tpm_nv_anchor import (
     TPMNVExtendAccumulator,
     TPMNVMonotonicCounter,
 )
-from test_heavy_tombstone_monotonic_anchor import stores
-from test_heavy_tombstone_witness import candidate
-
 
 NV_INDEX = 0x01500042
 NV_EXTEND_INDEX = 0x01500043
@@ -106,7 +105,9 @@ class FakeExtendAccumulator:
 
 
 class FakeExtendTools:
-    def __init__(self, *, index=NV_EXTEND_INDEX, attributes="ownerread|ownerwrite|nt=extend", size=32, hash_algorithm="sha256"):
+    def __init__(
+        self, *, index=NV_EXTEND_INDEX, attributes="ownerread|ownerwrite|nt=extend", size=32, hash_algorithm="sha256"
+    ):
         self.index = index
         self.attributes = attributes
         self.size = size
@@ -133,7 +134,7 @@ class FakeExtendTools:
             ).encode()
         if executable == "tpm2_nvread":
             output = arguments[arguments.index("--output") + 1]
-            Path(output).write_bytes(self.value[:self.read_width])
+            Path(output).write_bytes(self.value[: self.read_width])
             return b""
         if executable == "tpm2_nvextend":
             input_path = arguments[arguments.index("--input") + 1]
@@ -282,6 +283,7 @@ def test_tpm_tools_runner_never_uses_shell_or_exposes_auth_contents(monkeypatch)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     import shutil
+
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     runner = TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0")
     assert runner.run("tpm2_nvincrement", ["--auth", "file:/secure/auth", "0x01500042"]) == b"ok"
@@ -311,6 +313,7 @@ def test_tpm_guarded_anchor_advances_counter_before_acknowledging_cas(tmp_path):
     assert guarded.digest_accumulator.read() == expected_extend
     assert guarded.read_latest() == anchor.read_latest()
     from assistx.heavy_tombstone_witness import verify_signed_receipt
+
     assert verify_signed_receipt(committed, pinned_key=pinned_witness).payload["sequence"] == 1
 
 
@@ -321,7 +324,8 @@ def test_tpm_ahead_of_restored_anchor_database_is_a_hard_hold(tmp_path):
     counter = FakeCounter()
     guarded = TPMGuardedMonotonicAnchor(anchor, counter=counter, digest_accumulator=FakeExtendAccumulator())
     wrapped = ExternallyAnchoredMonotonicWitness(
-        witness, anchor=guarded,
+        witness,
+        anchor=guarded,
         pinned_anchor_key=anchor.pinned_anchor_key,
         pinned_witness_key=pinned_witness,
     )
@@ -387,6 +391,7 @@ def test_signed_anchor_too_far_ahead_of_tpm_fails_closed(tmp_path):
     _, witness, anchor, _, pinned_witness, current = stores(tmp_path)
     from assistx.heavy_tombstone_witness import verify_signed_receipt
     from assistx.heavy_tombstone_witness_sqlite import _signed_receipt
+
     previous = current
     keys = []
     for sequence in range(1, 4):
@@ -396,13 +401,17 @@ def test_signed_anchor_too_far_ahead_of_tpm_fails_closed(tmp_path):
         anchor.compare_and_swap(
             expected_sequence=sequence - 1,
             expected_anchor_sha256=verify_anchor_receipt(
-                anchor.read_latest(), pinned_anchor_key=anchor.pinned_anchor_key,
-                pinned_witness_key=pinned_witness, expected_anchor_id=anchor.anchor_id,
+                anchor.read_latest(),
+                pinned_anchor_key=anchor.pinned_anchor_key,
+                pinned_witness_key=pinned_witness,
+                expected_anchor_id=anchor.anchor_id,
             ).digest_sha256,
             witness_receipt=receipt,
         )
         previous = verify_signed_receipt(receipt, pinned_key=pinned_witness)
-    guarded = TPMGuardedMonotonicAnchor(anchor, counter=FakeCounter(), digest_accumulator=FakeExtendAccumulator(), max_recovery_gap=2)
+    guarded = TPMGuardedMonotonicAnchor(
+        anchor, counter=FakeCounter(), digest_accumulator=FakeExtendAccumulator(), max_recovery_gap=2
+    )
     with pytest.raises(QueueUnavailable, match="too far ahead"):
         guarded.read_latest()
 
@@ -412,6 +421,7 @@ def test_tpm_guard_can_back_the_standalone_anchor_http_service(tmp_path):
     guarded = TPMGuardedMonotonicAnchor(anchor, counter=FakeCounter(), digest_accumulator=FakeExtendAccumulator())
     app = create_anchor_app(guarded, authorize_request=lambda request: True)
     from fastapi.testclient import TestClient
+
     with TestClient(app) as client:
         response = client.get(f"/v1/anchors/{anchor.anchor_id}/head")
     assert response.status_code == 200
@@ -440,6 +450,7 @@ def test_tpm_digest_extend_detects_same_sequence_anchor_fork(tmp_path):
     # Build a different, correctly signed sequence-1 history with the same
     # anchor key. The TPM's digest chain must reject this same-sequence fork.
     from assistx.heavy_tombstone_monotonic_anchor import verify_anchor_receipt
+
     genesis_anchor_raw = anchor.read_all_history()[0]
     genesis_witness_raw = verify_anchor_receipt(
         genesis_anchor_raw,
@@ -540,18 +551,14 @@ def test_tpm_guard_rejects_different_devices_and_reused_nv_index(tmp_path):
         runner=TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0"),
     )
     with pytest.raises(ValueError, match="same TPM TCTI"):
-        TPMGuardedMonotonicAnchor(
-            anchor, counter=counter, digest_accumulator=other_device_extend
-        )
+        TPMGuardedMonotonicAnchor(anchor, counter=counter, digest_accumulator=other_device_extend)
     same_index_extend = TPMNVExtendAccumulator(
         nv_index=NV_INDEX,
         owner_auth_file=auth,
         runner=TPM2ToolsCommandRunner(tcti="device:/dev/tpm0"),
     )
     with pytest.raises(ValueError, match="distinct NV indices"):
-        TPMGuardedMonotonicAnchor(
-            anchor, counter=counter, digest_accumulator=same_index_extend
-        )
+        TPMGuardedMonotonicAnchor(anchor, counter=counter, digest_accumulator=same_index_extend)
 
 
 def test_real_tpm_extend_adapter_resolves_lost_response_by_readback(tmp_path):
