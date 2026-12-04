@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -15,6 +16,9 @@ from assistx.heavy_tombstone_tpm_preflight import (
 
 COUNTER = 0x01500042
 EXTEND = 0x01500043
+GENESIS_NONCE = b"assistx-tpm-genesis-nonce-2026-12-04".ljust(32, b"\x00")
+GENESIS_EXTEND_VALUE = hashlib.sha256(bytes(32) + GENESIS_NONCE).digest()
+GENESIS_EXTEND_HEX = GENESIS_EXTEND_VALUE.hex()
 
 
 def auth_file(tmp_path: Path) -> Path:
@@ -46,15 +50,28 @@ def entry(
 
 
 class FakeRunner:
-    def __init__(self, raw: bytes):
+    def __init__(self, raw: bytes, *, counter_value: int = 0, extend_value: bytes | None = None):
         self.raw = raw
+        self.counter_value = counter_value
+        self.extend_value = GENESIS_EXTEND_VALUE if extend_value is None else extend_value
         self.calls = []
 
     def run(self, executable, arguments):
-        self.calls.append((executable, list(arguments)))
-        if executable != "tpm2_nvreadpublic" or arguments:
-            raise AssertionError("preflight attempted a non-inventory TPM command")
-        return self.raw
+        arguments = list(arguments)
+        self.calls.append((executable, arguments))
+        if executable == "tpm2_nvreadpublic" and not arguments:
+            return self.raw
+        if executable == "tpm2_nvread":
+            handle = int(arguments[-1], 0)
+            output = Path(arguments[arguments.index("--output") + 1])
+            if handle == COUNTER:
+                output.write_bytes(self.counter_value.to_bytes(8, "big"))
+            elif handle == EXTEND:
+                output.write_bytes(self.extend_value)
+            else:
+                raise AssertionError("preflight read an unplanned NV handle")
+            return b""
+        raise AssertionError("preflight attempted a TPM mutation or unsupported command")
 
 
 def test_inventory_parser_reads_multiple_entries_and_sorts_handles():
@@ -94,6 +111,7 @@ def test_reservation_refuses_to_overwrite_either_existing_candidate_handle(tmp_p
         extend_index=EXTEND,
         mode="reserve",
         owner_auth_file=str(auth_file(tmp_path)),
+        expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
     )
     assert report["decision"] == "HOLD"
     assert report["reason"] == "candidate_handle_already_defined_never_overwrite_or_redefine"
@@ -110,11 +128,14 @@ def test_verify_mode_requires_both_public_definitions_and_auth_file_custody(tmp_
         extend_index=EXTEND,
         mode="verify",
         owner_auth_file=str(auth_file(tmp_path)),
+        expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
     )
-    assert report["decision"] == "PUBLIC_METADATA_MATCH_AUTHENTICATED_READBACK_REQUIRED"
+    assert report["decision"] == "READY_FOR_EXPLICIT_ANCHOR_GENESIS_ENROLLMENT"
     assert report["counter"]["metadata_match"] is True
     assert report["extend"]["metadata_match"] is True
-    assert report["authenticated_nv_readback_performed"] is False
+    assert report["authenticated_nv_readback_performed"] is True
+    assert report["authenticated_nv_readback"]["counter_initial_value_zero"] is True
+    assert report["authenticated_nv_readback"]["extend_initial_value_matches_pinned_genesis"] is True
     assert report["production_enablement_authorized"] is False
 
 
@@ -142,6 +163,7 @@ def test_verify_mode_holds_on_wrong_size_hash_or_non_owner_auth_path(raw, tmp_pa
         extend_index=EXTEND,
         mode="verify",
         owner_auth_file=str(auth_file(tmp_path)),
+        expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
     )
     assert report["decision"] == "HOLD"
     assert report["production_enablement_authorized"] is False
@@ -228,3 +250,55 @@ def test_cli_reports_hold_without_tpm_access_and_never_attempts_provisioning(mon
     assert report["reason"] == "tpm_inventory_or_configuration_unavailable"
     assert report["nv_indices_modified"] is False
     assert report["production_enablement_authorized"] is False
+
+
+def test_verify_mode_holds_without_pinned_genesis_digest(tmp_path):
+    raw = (entry(COUNTER) + entry(EXTEND, attrs="ownerread|ownerwrite|nt=extend", size=32)).encode()
+    report = inspect_enrollment_plan(
+        FakeRunner(raw),
+        counter_index=COUNTER,
+        extend_index=EXTEND,
+        mode="verify",
+        owner_auth_file=str(auth_file(tmp_path)),
+    )
+    assert report["decision"] == "HOLD"
+    assert report["reason"] == "pinned_extend_genesis_digest_required"
+    assert report["authenticated_nv_readback_performed"] is False
+
+
+@pytest.mark.parametrize(
+    "counter_value,extend_value",
+    [
+        (1, GENESIS_EXTEND_VALUE),
+        (0, bytes(32)),
+        (1, bytes(32)),
+    ],
+)
+def test_verify_mode_holds_when_tpm_values_do_not_match_enrollment(counter_value, extend_value, tmp_path):
+    raw = (entry(COUNTER) + entry(EXTEND, attrs="ownerread|ownerwrite|nt=extend", size=32)).encode()
+    report = inspect_enrollment_plan(
+        FakeRunner(raw, counter_value=counter_value, extend_value=extend_value),
+        counter_index=COUNTER,
+        extend_index=EXTEND,
+        mode="verify",
+        owner_auth_file=str(auth_file(tmp_path)),
+        expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
+    )
+    assert report["decision"] == "HOLD"
+    assert report["reason"] == "initial_tpm_values_do_not_match_pinned_genesis"
+    assert report["authenticated_nv_readback_performed"] is True
+    assert report["production_enablement_authorized"] is False
+
+
+def test_reserve_mode_holds_if_a_genesis_pin_already_exists(tmp_path):
+    report = inspect_enrollment_plan(
+        FakeRunner(b""),
+        counter_index=COUNTER,
+        extend_index=EXTEND,
+        mode="reserve",
+        owner_auth_file=str(auth_file(tmp_path)),
+        expected_extend_genesis_sha256=GENESIS_EXTEND_HEX,
+    )
+    assert report["decision"] == "HOLD"
+    assert report["reason"] == "existing_genesis_pin_detected_requires_explicit_reenrollment_review"
+    assert report["nv_indices_modified"] is False
