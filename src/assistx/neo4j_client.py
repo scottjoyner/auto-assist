@@ -717,6 +717,9 @@ class Neo4jClient:
         from .owner_identity import OWNER_CONSTRAINT, scoped_key, canonical_identity
 
         identity = canonical_identity(owner, origin="verified task owner")
+        mobile_request = (kind or task_type) == "mobile_model_inference_v1"
+        if mobile_request and not idempotency_key:
+            raise ValueError("mobile inference requires a stable request id")
         key = scoped_key(identity, idempotency_key or uuid.uuid4().hex)
         creation_nonce = uuid.uuid4().hex
         task_id = uuid.uuid4().hex
@@ -734,6 +737,19 @@ class Neo4jClient:
             "owner_issuer": identity["owner_issuer"],
             "owner_subject": identity["owner_subject"],
         }
+
+        if mobile_request:
+            # Bind the complete create-time request, not the mutable task status
+            # observed later. The owner key is scoped separately by the existing
+            # uniqueness constraint. Never print or expose the request digest.
+            canonical = json.dumps(
+                {**props, "payload_json": payload or {}},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            props["mobile_request_sha256"] = hashlib.sha256(
+                b"assistx-mobile-task-request-v1\0" + canonical
+            ).hexdigest()
 
         with self._session() as session:
             constraint = session.run(
@@ -762,7 +778,9 @@ class Neo4jClient:
                     RETURN t.id AS id,
                            t.creation_nonce AS creation_nonce,
                            t.owner_issuer AS owner_issuer,
-                           t.owner_subject AS owner_subject
+                           t.owner_subject AS owner_subject,
+                           t.kind AS kind,
+                           t.mobile_request_sha256 AS mobile_request_sha256
                     """,
                     {"owner_key":key, "id":task_id, "nonce":creation_nonce,
                      "props":props},
@@ -772,6 +790,10 @@ class Neo4jClient:
                 if (row.get("owner_issuer") != identity["owner_issuer"] or
                     row.get("owner_subject") != identity["owner_subject"]):
                     raise ValueError("owner idempotency key collision: NO_GO")
+                if mobile_request or row.get("kind") == "mobile_model_inference_v1" or row.get("mobile_request_sha256") is not None:
+                    if (not mobile_request or row.get("kind") != "mobile_model_inference_v1"
+                        or row.get("mobile_request_sha256") != props.get("mobile_request_sha256")):
+                        raise ValueError("mobile request id already binds a different request: NO_GO")
                 return {"task_id":row["id"],
                         "created":row.get("creation_nonce")==creation_nonce,
                         "dispatch_id":None}
