@@ -943,7 +943,7 @@ def test_replica_successor_binds_to_fully_audited_custodied_archive(
             "payload": anchor_payload,
             "mac": _mac(archive_key, "heavy-archive-anchor.v1", anchor_payload),
         }
-    ).encode()
+    )
     for name, data in (
         ("transport.key", source.key),
         ("archive.key", archive_key),
