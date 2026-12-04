@@ -405,3 +405,36 @@ def test_witness_identity_cli_prints_registration_digest(capsys):
     assert rc == 0
     assert output["identity_sha256"] == expected
     assert output["tpm_anchor_required"] is True
+
+
+def test_unanchored_sqlite_authority_rejects_backup_witness_scope(tmp_path):
+    from assistx.heavy_agent_graph_witness import (
+        SQLiteWitnessAuthority,
+        WitnessBinding,
+    )
+
+    authority = SQLiteWitnessAuthority.provision(tmp_path / "ordinary-witness")
+    identity = build_identity_sha256(
+        host="deathstar-XPS-8920",
+        generation_schema="assistx.owner-auth-backup-generation.v1",
+        backup_filename="deathstar-owner-auth.gpg",
+        credential_bytes=32,
+        scope_id="owner-auth-backup-deathstar",
+        epoch=1,
+    )
+    authority.register_scope("owner-auth-backup-deathstar", 1, identity)
+    binding = WitnessBinding(
+        "owner-auth-backup-deathstar",
+        1,
+        authority.public_key,
+        authority,
+        require_tpm_anchor=True,
+    )
+    witness = OwnerAuthBackupWitness(
+        binding=binding,
+        identity_sha256=identity,
+        scope_id="owner-auth-backup-deathstar",
+        epoch=1,
+    )
+    with pytest.raises(OwnerAuthBackupWitnessHold, match="read failed"):
+        witness.read_head()
