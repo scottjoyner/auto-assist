@@ -47,7 +47,14 @@ def client_for(monkeypatch, neo):
     router = APIRouter()
     mobile.register_mobile_agent_routes(router, no_legacy, fleet_evidence_factory=lambda: neo)
     app.include_router(router)
-    return TestClient(app, client=("127.0.0.1", 50000))
+    # Starlette versions pinned in hosted CI predate TestClient(client=...).
+    # Inject a synthetic transport peer at the ASGI boundary, never via an
+    # HTTP header; authorization still executes the real peer check.
+    async def test_peer_asgi(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": ("127.0.0.1", 50000)}
+        await app(scope, receive, send)
+    return TestClient(test_peer_asgi)
 
 
 @pytest.mark.parametrize("stream", [True, False])
