@@ -1164,3 +1164,104 @@ def test_staging_archive_projection_exact_keys_and_rejects_substitution(tmp_path
             reader, candidate_payload, scratch_root=tmp_path, max_keys=len(keys)-1
         )
     assert not list(tmp_path.glob("assistx-archive-proof-*"))
+
+
+@pytest.mark.parametrize("case", ["valid", "substitution", "fork", "byte_limit", "receipt_tamper"])
+def test_staging_replica_handoff_checks_actual_restored_objects(tmp_path, queue, case):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_tombstone_continuity import verify_staging_replica_handoff
+
+    _, _, source, archive_root = setup_archive(queue)
+    archive = open_archive(source, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=source.binding, source_key=source.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    namespace = "staging_retired_node"
+    keys = []
+    for batches in reader.segments():
+        for batch in batches:
+            for event in batch["payload"]["events"]:
+                keys.append(source._retired_node_key("transition:" + event["event_id"]))
+                if "artifact_ref" in event:
+                    keys.append(source._retired_node_key("artifact:" + event["artifact_ref"]))
+
+    def snapshot(root, name, items):
+        db = sqlite3.connect(tmp_path / (name + ".sqlite"))
+        try:
+            index = PartitionedExactTombstoneIndex(namespace)
+            db.execute("BEGIN")
+            index.bind(db, binding=source.binding)
+            index.insert_many(db, items)
+            cold = compact_partitioned_index_to_cold(root, index, db, key_epoch=KEY_EPOCH)
+            db.commit()
+            return cold
+        finally:
+            db.close()
+
+    cold_root = tmp_path / "cold-handoff"
+    old = snapshot(cold_root, "genesis", [])
+    if case == "fork":
+        old = snapshot(tmp_path / "fork", "fork-genesis", [keys[0]])
+    private, pinned, _, _, _ = setup()
+    old_audit = with_retention_boundary(old.audit(), cursor=0, head=ZERO)
+    genesis = payload_from_audit(old_audit, archive_cursor=0)
+    genesis.update(
+        namespace=namespace, binding=source.binding,
+        cold_manifest_generation=old_audit["manifest_generation"],
+        cold_manifest_sha256=old_audit["manifest_sha256"],
+    )
+    previous_raw = signed_receipt(private, pinned.key_id, genesis)
+    current = verify_signed_receipt(previous_raw, pinned_key=pinned)
+
+    items = keys
+    if case == "substitution":
+        items = [
+            bytes([keys[0][0]]) + hashlib.sha256(b"forged-staging-node").digest()[1:],
+            *keys[1:],
+        ]
+    new = snapshot(cold_root, "successor", items)
+    replica_root = tmp_path / "nas-handoff"
+    replica_root.mkdir()
+    replica = replicate_cold_snapshot(
+        cold_root, replica_root, namespace=namespace, binding=source.binding,
+        key_epoch=KEY_EPOCH, replica_id="a" * 32,
+    )
+    audit = with_retention_boundary(
+        new.audit(), cursor=anchor["cursor"], head=anchor["head"]
+    )
+    proposed = build_successor_payload_from_verified_replica(
+        current, namespace=namespace, binding=source.binding, key_epoch=KEY_EPOCH,
+        index_audit=audit, archive_cursor=anchor["cursor"],
+        archive_head_sha256=anchor["head"], replica=replica,
+    )
+    if case == "receipt_tamper":
+        proposed["replica_receipt_sha256"] = "f" * 64
+
+    def verify():
+        return verify_staging_replica_handoff(
+            previous_raw, proposed, pinned_key=pinned,
+            archive_reader=reader, replica_root=replica_root,
+            replica_id=replica.replica_id, scratch_root=tmp_path,
+            max_keys=100, max_replica_bytes=1 if case == "byte_limit" else 10_000_000,
+        )
+
+    if case == "valid":
+        result = verify()
+        assert result.continuity.candidate_rows == len(keys)
+        assert result.projection.projected_keys == len(keys)
+        assert result.projection.payload_sha256 == result.continuity.candidate_payload_sha256
+        assert result.replica_receipt_sha256 == replica.receipt_sha256
+    else:
+        error = {
+            "substitution": "root mismatch",
+            "fork": "predecessor manifest mismatch",
+            "byte_limit": "byte limit",
+            "receipt_tamper": "replica commitment",
+        }[case]
+        with pytest.raises(QueueUnavailable, match=error):
+            verify()
+    assert not list(tmp_path.glob("assistx-staging-handoff-*"))
