@@ -1328,8 +1328,9 @@ def test_inbox_archive_projection_derives_both_private_index_domains(tmp_path, q
         "cold_manifest_sha256": None,
     }
     evidence = verify_inbox_archive_projection(
-        reader, payload, inbox_binding=inbox_source.binding,
-        inbox_key=inbox_source.key, delivery_destination=delivery.destination,
+        reader, payload, inbox_binding=inbox_source.binding, inbox_key=inbox_source.key,
+        inbox_source_id="source1", inbox_owner="a",
+        delivery_destination=delivery.destination,
         scratch_root=tmp_path, max_keys=len(keys),
     )
     assert evidence.projected_keys == len(keys)
@@ -1392,6 +1393,7 @@ def test_inbox_archive_projection_rejects_wrong_identity_key_destination_and_bou
     }
     args = dict(
         inbox_binding=inbox_source.binding, inbox_key=inbox_source.key,
+        inbox_source_id="source1", inbox_owner="a",
         delivery_destination=delivery.destination, scratch_root=tmp_path,
         max_keys=len(event_keys),
     )
