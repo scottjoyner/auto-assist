@@ -245,90 +245,27 @@ def _model_ids(resp: Any) -> list[str]:
     return ids
 
 
-def _llm_fleet_fallback(base_url: str, backend: str, reason: str) -> Dict[str, Any]:
-    """The host LM Studio cannot serve, but the operator drives the fleet: models loaded
-    on remote LM Studio nodes still count, so report degraded rather than down."""
-    try:
-        from .llm import client as _lc
-
-        inv = _lc._fleet_model_inventory()
-        if inv:
-            return {
-                "status": "degraded",
-                "backend": backend,
-                "endpoint": base_url,
-                "reason": f"{reason}; {len(inv)} model(s) resident on fleet",
-                "fleet_models": len(inv),
-            }
-    except Exception:
-        pass
-    return {"status": "degraded", "backend": backend, "endpoint": base_url, "reason": reason}
-
-
 def _check_llm() -> Dict[str, Any]:
+    """Dependency visibility only; do not refresh loader targets or admit inference."""
     backend = os.getenv("LLM_BACKEND", "openai").strip().lower()
-    timeout = float(os.getenv("LLM_HEALTH_TIMEOUT_S", "3"))
+    endpoint = (os.getenv("OLLAMA_HOST", "http://ollama:11434") if backend == "ollama"
+                else os.getenv("OPENAI_BASE_URL", "http://host.docker.internal:1234/v1")).rstrip("/")
+    evidence = {"backend": backend, "endpoint": endpoint,
+                "inference_admitted": False, "completion_verified": False}
     try:
+        timeout = float(os.getenv("LLM_HEALTH_TIMEOUT_S", "1"))
+        if not 0 < timeout <= 2:
+            raise ValueError("invalid health probe budget")
+        suffix = "/api/tags" if backend == "ollama" else "/models"
+        resp = requests.get(endpoint + suffix, timeout=timeout)
+        if not resp.ok:
+            return {**evidence, "status": "degraded", "reason": f"HTTP {resp.status_code}"}
         if backend == "ollama":
-            host = os.getenv("OLLAMA_HOST", "http://ollama:11434").rstrip("/")
-            resp = requests.get(f"{host}/api/tags", timeout=timeout)
-            if resp.ok:
-                return {"status": "ok", "backend": backend, "endpoint": host}
-            return {"status": "degraded", "backend": backend, "endpoint": host, "reason": f"HTTP {resp.status_code}"}
-        base_url = os.getenv("OPENAI_BASE_URL", "http://host.docker.internal:1234/v1").rstrip("/")
-        resp = requests.get(f"{base_url}/models", timeout=timeout)
-        if resp.ok:
-            # A reachable /models is not a usable LLM. An OpenAI-compatible server
-            # answers 200 with an empty data list when nothing is loaded, which is the
-            # state this host sits in whenever the soak holds the card. Reporting ok
-            # there let a genuine LLM outage read as healthy.
-            models = _model_ids(resp)
-            if models:
-                return {
-                    "status": "ok",
-                    "backend": backend,
-                    "endpoint": base_url,
-                    "models": len(models),
-                }
-            return _llm_fleet_fallback(
-                base_url,
-                backend,
-                "no models resident on local LM Studio",
-            )
-        # The host/local LM Studio is the default probe target, but the
-        # operator drives the fleet: models are loaded on remote LM Studio
-        # nodes, not necessarily on the host.  If the local probe is down but
-        # the fleet actually has models resident in VRAM, the LLM dependency
-        # is satisfied — report degraded (not down) so dependent services
-        # (e.g. auto-assign's neo4j brain) still treat assistx as reachable.
-        try:
-            from .llm import client as _lc
-            inv = _lc._fleet_model_inventory()
-            if inv:
-                return {
-                    "status": "degraded",
-                    "backend": backend,
-                    "endpoint": base_url,
-                    "reason": f"local LM Studio unreachable; {len(inv)} model(s) resident on fleet",
-                    "fleet_models": len(inv),
-                }
-        except Exception:
-            pass
-        return {"status": "degraded", "backend": backend, "endpoint": base_url, "reason": f"HTTP {resp.status_code}"}
+            return {**evidence, "status": "ok", "evidence": "endpoint_visibility_only"}
+        models = _model_ids(resp)
+        if models:
+            return {**evidence, "status": "ok", "models": len(models),
+                    "evidence": "model_listing_only"}
+        return {**evidence, "status": "degraded", "reason": "empty or invalid model listing"}
     except Exception as exc:
-        # Same fleet fallback for connection failures (host LM Studio down,
-        # operator runs models on the fleet instead).
-        try:
-            from .llm import client as _lc
-            inv = _lc._fleet_model_inventory()
-            if inv:
-                return {
-                    "status": "degraded",
-                    "backend": backend,
-                    "endpoint": base_url,
-                    "reason": f"local LM Studio unreachable; {len(inv)} model(s) resident on fleet",
-                    "fleet_models": len(inv),
-                }
-        except Exception:
-            pass
-        return {"status": "down", "backend": backend, "reason": str(exc)[:500]}
+        return {**evidence, "status": "down", "reason": type(exc).__name__}
