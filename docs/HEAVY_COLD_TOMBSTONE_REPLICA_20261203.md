@@ -298,6 +298,61 @@ CIFS share; it is not a power-loss or NAS-server crash test.
 - Report: `/nas/.assistx-cold-replica-qualification-20261203/process-kill-cifs-deathstar-20261204/process-kill-cifs-report.json`.
 - Report SHA-256: `c9a6661c0a21abee900fc5e44520219c304e7042470718eabdd2759fb0262cb8`.
 
+## 1,010,000-key exact-continuity + replica qualification — PASS
+
+A fresh synthetic workload on Deathstar exercised the combined continuity and
+replica handoff, starting from a one-million-key predecessor and adding a
+10,000-key delta. The candidate cold compaction merged the prior immutable
+snapshot with the new hot delta.
+
+| Measurement | Result |
+| --- | ---: |
+| Previous exact tombstones | 1,000,000 |
+| Candidate exact tombstones | 1,010,000 |
+| Added tombstones | 10,000 |
+| Partitions | 256 |
+| Previous snapshot compaction | 4.907 s |
+| Candidate snapshot compaction | 4.534 s |
+| CIFS replica publication/read-back | 71.222 s |
+| Exact set-continuity + replica handoff | 1.007 s |
+| Peak process RSS | 35.2 MiB |
+| Replica objects | 514 |
+| Replica bytes | 64,502,782 |
+
+The 514 objects retain both immutable generations (historical and current
+partition segments plus manifests), not just the latest manifest's files.
+The exact continuity verifier streamed all predecessor and candidate
+partitions and proved all 1,000,000 old keys survived.
+
+- Host: Deathstar XPS-8920.
+- Repository commit: `2d42b6a562e5631bdb5e8ec0416f240c6d5328a1`.
+- Replica ID: `dddddddddddddddddddddddddddddddd`.
+- Manifest SHA-256: `8d7516714da995d5393595d67f8ab36329b4f70680b65523a104deaccdb64447`.
+- Receipt SHA-256: `c46b1cea73d3ac66e90ca6562ac10a5e1c1dd187273eefa81835dde8b4b06655`.
+- Continuity report: `/nas/.assistx-cold-replica-qualification-20261203/continuity-1m-deathstar-20261204/exact-continuity-1m-report.json`.
+- Continuity report SHA-256: `d9b15aba25e2cf91ea5678304326af1b50e4b1461c0b64a333a646e3fc2a053d`.
+
+### Independent OptiPlex verification and restore
+
+OptiPlex 9030 independently read and verified all 514 replica objects over
+CIFS, matched the manifest and receipt digests, restored the snapshot to a
+new local directory, and audited exactly 1,010,000 rows across all 256
+partitions with an exact content-root match.
+
+- Verifier/restorer: OptiPlex 9030 AIO.
+- Restored rows: 1,010,000.
+- Restored content root: matched Deathstar report.
+- `freshness_anchored=false`: expected digests came from the benchmark report,
+  not an independent monotonic witness.
+- Restore report:
+  `/nas/.assistx-cold-replica-qualification-20261203/continuity-1m-deathstar-20261204/optiplex-cross-host-restore-report.json`.
+- Restore report SHA-256: `90463d5fe8fb00c945e3aa633af01b1b575cb7fd7744250808ce1d766bd49e9e`.
+
+This demonstrates million-key exact-continuity performance and a second-host
+restore of the resulting 1.01M-key replica. It does not establish external
+freshness, anti-rollback authority, independent witness custody, or source
+archive completeness.
+
 ## Qualification gates
 
 1. Repeat the 1M benchmark on X1-370 with local NVMe source/restore and a
