@@ -142,24 +142,108 @@ same-host read-back from independent-host verification and external witness
 anchoring. Omitting --replica-dir keeps the replica in disposable local
 scratch and does not qualify NAS behavior.
 
+## Observed NAS qualification — 2026-12-03
+
+All runs below use synthetic HMAC keys and disposable replica namespaces.
+They do not open or alter production tombstone data.
+
+### X1-370 initial 100k smoke (before batched directory fsync)
+
+- 100,000 keys; 256 active partitions.
+- Local compaction: 0.934 s.
+- CIFS replication including initial read-back: 14.202 s.
+- Separate same-host verification: 0.034 s.
+- Local restore: 0.810 s.
+- Peak RSS: 99.5 MiB.
+- Replica ID: `2f750dc90a95f01306c56e42b1870bbd`.
+- Report: `/nas/.assistx-cold-replica-qualification-20261203/benchmark-100k-20261203.json`.
+
+This run predates the batched directory-fsync optimization and is not a
+before/after controlled comparison.
+
+### Deathstar 100k smoke (batched directory fsync)
+
+- 100,000 keys; 256 active partitions.
+- Local compaction: 3.042 s.
+- CIFS replication including initial read-back: 18.136 s.
+- Separate same-host verification: 0.405 s.
+- Local restore: 1.908 s.
+- Peak RSS: 32.5 MiB.
+- Replica ID: `9f82fd7f08de29cf8bfd9a0585a56305`.
+- Report: `/nas/.assistx-cold-replica-qualification-20261203/deathstar-batched-100k/benchmark-100k-20261203.json`.
+
+The different host and workload conditions mean this timing must not be
+interpreted as a regression or improvement relative to the X1-370 run.
+
+### Deathstar 1M bounded benchmark (batched directory fsync)
+
+Executed at low process priority (`nice 19`, idle I/O priority) on Deathstar
+with local NVMe scratch and a disposable CIFS replica target.
+
+| Measurement | Result |
+| --- | ---: |
+| Synthetic keys | 1,000,000 |
+| Active partitions | 256 / 256 |
+| SQLite insertion | 5.893 s |
+| Local cold compaction | 5.307 s |
+| NAS replication including initial read-back | 20.305 s |
+| Separate same-host read-back verification | 2.185 s |
+| Local restore | 6.157 s |
+| 100k exact hit lookups | 6.102 s |
+| 100k exact miss lookups | 5.934 s |
+| SQLite source | 42,131,456 bytes |
+| Local cold snapshot | 32,091,429 bytes |
+| NAS replica including receipt | 32,124,175 bytes |
+| Restored snapshot | 32,091,429 bytes |
+| Peak process RSS | 72.2 MiB |
+| SQLite integrity / WAL checkpoint | ok / [0, 0, 0] |
+
+- Replica ID: `c574ed9080a0fabfbadbea521c341b6b`.
+- Manifest SHA-256: `d2946e706a145621c84ee054aa857644449cc389226b1ce79c56c4707e2d8f7b`.
+- Receipt SHA-256: `1af385ee703d63fb267e4f8c7ec54bb91d08e99266379d5b469e2c6ceed36e36`.
+- Report: `/nas/.assistx-cold-replica-qualification-20261203/deathstar-1m-batched/benchmark-1m-20261203.json`.
+
+### Independent OptiPlex verification and restore
+
+OptiPlex 9030 independently fetched the current PR code at commit
+`2893fc81f9d6451e88383eeeb9ac77ac0cbc0e1d`, read the Deathstar-produced
+replica over CIFS, verified all 257 objects, and compared the manifest and
+receipt digests with the benchmark report. It then restored into a new local
+directory and audited 1,000,000 rows across 256 partitions with an exact
+content-root match.
+
+The verifier correctly reported `freshness_anchored=false`: the expected
+digests were operator-supplied benchmark evidence, not an external witness.
+This is independent-host integrity and restore evidence, not anti-rollback
+authority.
+
+**Remaining distinction:** the 1M capacity run is qualified on Deathstar and
+the resulting replica is independently verified/restored on OptiPlex. The
+planned X1-370 1M hardware-specific rerun remains outstanding while X1 I/O
+pressure is elevated.
+
 ## Qualification gates
 
-1. Run the 1M synthetic benchmark on X1-370 with local NVMe source/restore and
-   a disposable NAS target; retain the JSON report and replica ID.
-2. Kill the process during object transfer, after the last object, during
-   receipt publication, and during restore. Confirm that only a complete,
-   read-back-verified receipt is selectable and that the previous replica is
-   unchanged.
+1. Repeat the 1M benchmark on X1-370 with local NVMe source/restore and a
+   disposable NAS target once its I/O pressure clears. The Deathstar 1M run and
+   independent OptiPlex verification/restore are complete.
+2. Perform real process termination during object transfer, after the last
+   object, during receipt publication, and during restore. The unit tests
+   inject failures at these boundaries, but physical process-kill qualification
+   remains outstanding.
 3. Disconnect and recover the NAS mount; re-verify every object and restore
    from the replica after remount.
-4. Verify the same replica from a second host, not only from the publisher.
+4. Independent-host verification and restore are complete for the 1M Deathstar
+   replica on OptiPlex; repeat after NAS remount as part of gate 3.
 5. Provision an independently administered witness and have its service fetch
-   and validate the exact replica evidence before signing the receipt digest.
-6. Advance to 10M keys only after the bounded 1M run, restore, and interruption
-   gates pass.
+   and validate the exact replica evidence, source-owner archive proof, and
+   PR #676 exact-set continuity before signing the receipt digest.
+6. Advance to 10M keys only after X1-370 1M, physical interruption, remount,
+   and witness gates pass.
 
-These steps are not yet completed by this code change. No NAS benchmark result,
-power-loss guarantee, independent custodian, billion-key performance claim,
-or production retention authorization is asserted.
+The 1M capacity benchmark and independent-host restore are now demonstrated,
+but they do not establish power-loss durability, independent custody,
+anti-rollback freshness, source completeness, a billion-key performance claim,
+or production retention authorization.
 
 Production deletion, hot-index reclamation, and retention remain disabled.
