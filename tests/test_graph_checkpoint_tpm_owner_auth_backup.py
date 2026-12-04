@@ -770,6 +770,76 @@ def test_generation_record_refuses_ciphertext_changed_after_restore_test(
     ))
 
 
+
+def test_generation_record_fsync_failure_never_exposes_final_name(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    prepare_owner_auth_target(tmp_path, monkeypatch)
+    backup_dir = tmp_path / "usb" / "assistx-witness-backup"
+    backup_dir.mkdir(parents=True, mode=0o700)
+    backup_dir.chmod(0o700)
+    backup_file = backup_dir / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    backup._write_backup_file(backup_file, blob)
+    original_fsync = backup.os.fsync
+
+    def fail_staging_fsync(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= backup.BACKUP_GENERATION_MAX_BYTES:
+            raise OSError("simulated power failure before generation record publication")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(backup.os, "fsync", fail_staging_fsync)
+    with pytest.raises(backup.BackupHold, match="cannot durably publish backup-generation evidence"):
+        backup._record_backup_generation(
+            backup_file, "serial", "uuid", backup.hashlib.sha256(blob).hexdigest()
+        )
+    assert not list(backup.DEFAULT_AUTH_FILE.parent.glob(
+        backup.BACKUP_GENERATION_PREFIX + "*.json"
+    ))
+    assert not list(backup.DEFAULT_AUTH_FILE.parent.glob(
+        backup.BACKUP_GENERATION_TEMP_PREFIX + "*"
+    ))
+
+
+def test_generation_record_reconciles_crash_after_atomic_link_before_temp_cleanup(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    prepare_owner_auth_target(tmp_path, monkeypatch)
+    backup_dir = tmp_path / "usb" / "assistx-witness-backup"
+    backup_dir.mkdir(parents=True, mode=0o700)
+    backup_dir.chmod(0o700)
+    backup_file = backup_dir / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    backup._write_backup_file(backup_file, blob)
+    original_unlink = backup.os.unlink
+
+    def fail_generation_temp_unlink(path, *args, **kwargs):
+        if isinstance(path, str) and path.startswith(backup.BACKUP_GENERATION_TEMP_PREFIX):
+            raise OSError("simulated termination before staging-link cleanup")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(backup.os, "unlink", fail_generation_temp_unlink)
+    with pytest.raises(backup.BackupHold, match="cannot durably publish backup-generation evidence"):
+        backup._record_backup_generation(
+            backup_file, "serial", "uuid", backup.hashlib.sha256(blob).hexdigest()
+        )
+    monkeypatch.setattr(backup.os, "unlink", original_unlink)
+
+    # The final record was linked only after its contents were fsynced and
+    # read back. Recovery removes the recognized extra hard link and verifies
+    # the complete immutable record.
+    record = backup._require_current_backup_generation(
+        backup_file.read_bytes(), "serial", "uuid"
+    )
+    assert record["generation"] == 1
+    assert not list(backup.DEFAULT_AUTH_FILE.parent.glob(
+        backup.BACKUP_GENERATION_TEMP_PREFIX + "*"
+    ))
+    assert record["backup_sha256"] == backup.hashlib.sha256(blob).hexdigest()
+
+
+
 def test_backup_generation_journal_fails_closed_on_record_tampering(
     tmp_path, monkeypatch, root_owned_file_metadata,
 ):
