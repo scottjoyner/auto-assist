@@ -25,10 +25,18 @@ NV_EXTEND_INDEX = 0x01500043
 
 
 class FakeTPMTools:
-    def __init__(self, *, index=NV_INDEX, attributes="ownerread|ownerwrite|nt=counter", size=8):
+    def __init__(
+        self,
+        *,
+        index=NV_INDEX,
+        attributes="ownerread|ownerwrite|nt=counter",
+        size=8,
+        hash_algorithm_id="0xb",
+    ):
         self.index = index
         self.attributes = attributes
         self.size = size
+        self.hash_algorithm_id = hash_algorithm_id
         self.value = 0
         self.increment_error_before = False
         self.increment_error_after = False
@@ -43,7 +51,7 @@ class FakeTPMTools:
                 f"0x{self.index:08x}:\n"
                 "  hash algorithm:\n"
                 "    friendly: sha256\n"
-                "    value: 0xb\n"
+                f"    value: {self.hash_algorithm_id}\n"
                 "  attributes:\n"
                 f"    friendly: {self.attributes}\n"
                 "    value: 0x2000200\n"
@@ -106,12 +114,19 @@ class FakeExtendAccumulator:
 
 class FakeExtendTools:
     def __init__(
-        self, *, index=NV_EXTEND_INDEX, attributes="ownerread|ownerwrite|nt=extend", size=32, hash_algorithm="sha256"
+        self,
+        *,
+        index=NV_EXTEND_INDEX,
+        attributes="ownerread|ownerwrite|nt=extend",
+        size=32,
+        hash_algorithm="sha256",
+        hash_algorithm_id="0xb",
     ):
         self.index = index
         self.attributes = attributes
         self.size = size
         self.hash_algorithm = hash_algorithm
+        self.hash_algorithm_id = hash_algorithm_id
         self.value = bytes(32)
         self.read_width = 32
         self.extend_error_after = False
@@ -125,7 +140,7 @@ class FakeExtendTools:
                 f"0x{self.index:08x}:\n"
                 "  hash algorithm:\n"
                 f"    friendly: {self.hash_algorithm}\n"
-                "    value: 0xb\n"
+                f"    value: {self.hash_algorithm_id}\n"
                 "  attributes:\n"
                 f"    friendly: {self.attributes}\n"
                 "    value: 0x2000200\n"
@@ -201,6 +216,12 @@ def test_tpm_nv_extend_adapter_rejects_wrong_type_width_or_hash(tmp_path, attrib
         adapter.read()
 
 
+def test_tpm_nv_extend_adapter_rejects_sha256_name_algorithm_with_wrong_numeric_id(tmp_path):
+    adapter = make_extend_adapter(tmp_path, FakeExtendTools(hash_algorithm_id="0xC"))
+    with pytest.raises(QueueUnavailable, match="public definition"):
+        adapter.read()
+
+
 def test_tpm_nv_extend_adapter_rejects_wrong_input_or_read_width(tmp_path):
     runner = FakeExtendTools()
     adapter = make_extend_adapter(tmp_path, runner)
@@ -232,6 +253,7 @@ def test_tpm_nv_adapter_accepts_documented_numeric_counter_type(tmp_path):
     "attributes,size",
     [
         ("ownerread|ownerwrite|nt=ordinary", 8),
+        ("ownerread|ownerwrite|authread|nt=counter", 8),
         ("ownerread|nt=counter", 8),
         ("ownerwrite|nt=counter", 8),
         ("ownerread|ownerwrite|nt=counter|nt=ordinary", 8),
@@ -241,6 +263,12 @@ def test_tpm_nv_adapter_accepts_documented_numeric_counter_type(tmp_path):
 def test_tpm_nv_adapter_rejects_wrong_index_attributes_or_size(tmp_path, attributes, size):
     adapter = make_adapter(tmp_path, FakeTPMTools(attributes=attributes, size=size))
     with pytest.raises(QueueUnavailable):
+        adapter.read()
+
+
+def test_tpm_nv_counter_rejects_sha256_friendly_name_with_wrong_numeric_id(tmp_path):
+    adapter = make_adapter(tmp_path, FakeTPMTools(hash_algorithm_id="0xC"))
+    with pytest.raises(QueueUnavailable, match="public definition"):
         adapter.read()
 
 
