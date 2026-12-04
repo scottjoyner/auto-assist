@@ -1265,3 +1265,208 @@ def test_staging_replica_handoff_checks_actual_restored_objects(tmp_path, queue,
         with pytest.raises(QueueUnavailable, match=error):
             verify()
     assert not list(tmp_path.glob("assistx-staging-handoff-*"))
+
+
+@pytest.mark.parametrize("namespace", ["inbox_retired_event", "inbox_retired_task"])
+def test_inbox_archive_projection_derives_both_private_index_domains(tmp_path, queue, namespace):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_graph_inbox import _FINAL_STATUSES
+    from assistx.heavy_tombstone_continuity import verify_inbox_archive_projection
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    events = [
+        event
+        for batches in reader.segments()
+        for batch in batches
+        for event in batch["payload"]["events"]
+    ]
+    if namespace == "inbox_retired_event":
+        keys = [inbox_source._retired_event_key(event["event_id"]) for event in events]
+    else:
+        keys = [
+            inbox_source._task_key(event["task_ref"])
+            for event in events if event["status"] in _FINAL_STATUSES
+        ]
+    index = PartitionedExactTombstoneIndex(namespace)
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("BEGIN")
+        index.bind(db, binding=inbox_source.binding)
+        index.insert_many(db, keys)
+        audit = index.audit(db)
+    finally:
+        db.close()
+    payload = {
+        "schema": "heavy-tombstone-checkpoint.v3",
+        "namespace": namespace,
+        "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
+        "sequence": 0,
+        "previous_receipt_sha256": None,
+        "partition_count": 256,
+        "tombstone_count": audit["rows"],
+        "partition_counts": {
+            f"{partition:02x}": audit["partition_rows"].get(partition, 0)
+            for partition in range(256)
+        },
+        "partition_roots_sha256": audit["partition_roots_sha256"],
+        "content_root_sha256": audit["content_root_sha256"],
+        "archive_cursor": anchor["cursor"],
+        "archive_head_sha256": anchor["head"],
+        "retention_cursor": anchor["cursor"],
+        "retention_head_sha256": anchor["head"],
+        "replica_receipt_sha256": REPLICA_RECEIPT,
+        "cold_manifest_generation": None,
+        "cold_manifest_sha256": None,
+    }
+    evidence = verify_inbox_archive_projection(
+        reader, payload, inbox_binding=inbox_source.binding,
+        inbox_key=inbox_source.key, delivery_destination=delivery.destination,
+        scratch_root=tmp_path, max_keys=len(keys),
+    )
+    assert evidence.projected_keys == len(keys)
+    assert evidence.namespace == namespace
+    assert evidence.payload_sha256 == hashlib.sha256(_canonical(payload)).hexdigest()
+    assert not list(tmp_path.glob("assistx-inbox-archive-proof-*"))
+
+
+def test_inbox_archive_projection_rejects_wrong_identity_key_destination_and_boundary(tmp_path, queue):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_graph_inbox import _FINAL_STATUSES
+    from assistx.heavy_tombstone_continuity import verify_inbox_archive_projection
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    event_keys = [
+        inbox_source._retired_event_key(event["event_id"])
+        for batches in reader.segments()
+        for batch in batches
+        for event in batch["payload"]["events"]
+    ]
+    index = PartitionedExactTombstoneIndex("inbox_retired_event")
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("BEGIN")
+        index.bind(db, binding=inbox_source.binding)
+        index.insert_many(db, event_keys)
+        audit = index.audit(db)
+    finally:
+        db.close()
+    payload = {
+        "schema": "heavy-tombstone-checkpoint.v3",
+        "namespace": "inbox_retired_event",
+        "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
+        "sequence": 0,
+        "previous_receipt_sha256": None,
+        "partition_count": 256,
+        "tombstone_count": audit["rows"],
+        "partition_counts": {
+            f"{partition:02x}": audit["partition_rows"].get(partition, 0)
+            for partition in range(256)
+        },
+        "partition_roots_sha256": audit["partition_roots_sha256"],
+        "content_root_sha256": audit["content_root_sha256"],
+        "archive_cursor": anchor["cursor"],
+        "archive_head_sha256": anchor["head"],
+        "retention_cursor": anchor["cursor"],
+        "retention_head_sha256": anchor["head"],
+        "replica_receipt_sha256": REPLICA_RECEIPT,
+        "cold_manifest_generation": None,
+        "cold_manifest_sha256": None,
+    }
+    args = dict(
+        inbox_binding=inbox_source.binding, inbox_key=inbox_source.key,
+        delivery_destination=delivery.destination, scratch_root=tmp_path,
+        max_keys=len(event_keys),
+    )
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "delivery_destination": "wrong-destination"})
+    with pytest.raises(QueueUnavailable, match="identity mismatch"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "inbox_key": b"q" * 32})
+    with pytest.raises(QueueUnavailable, match="key limit"):
+        verify_inbox_archive_projection(reader, payload, **{**args, "max_keys": len(event_keys) - 1})
+    forged = dict(payload)
+    forged["partition_roots_sha256"] = dict(payload["partition_roots_sha256"])
+    forged_key = bytes([event_keys[0][0]]) + hashlib.sha256(b"coherent-inbox-substitution").digest()[1:]
+    forged_index = PartitionedExactTombstoneIndex("inbox_retired_event")
+    forged_db = sqlite3.connect(":memory:")
+    try:
+        forged_db.execute("BEGIN")
+        forged_index.bind(forged_db, binding=inbox_source.binding)
+        forged_index.insert_many(forged_db, [forged_key, *event_keys[1:]])
+        forged_audit = forged_index.audit(forged_db)
+    finally:
+        forged_db.close()
+    forged["partition_roots_sha256"] = forged_audit["partition_roots_sha256"]
+    forged["content_root_sha256"] = forged_audit["content_root_sha256"]
+    with pytest.raises(QueueUnavailable, match="root mismatch"):
+        verify_inbox_archive_projection(reader, forged, **args)
+    inside = dict(payload, retention_cursor=1, retention_head_sha256="ab" * 32)
+    with pytest.raises(QueueUnavailable, match="sealed archive boundary"):
+        verify_inbox_archive_projection(reader, inside, **args)
+    assert not list(tmp_path.glob("assistx-inbox-archive-proof-*"))
+
+
+def test_inbox_archive_projection_supports_empty_retention_prefix(tmp_path, queue):
+    from assistx.heavy_graph_restore import GraphArchiveReader
+    from assistx.heavy_tombstone_continuity import verify_inbox_archive_projection
+
+    inbox_source, delivery, sink, archive_root = setup_archive(queue)
+    archive = open_archive(sink, archive_root)
+    archive.tick()
+    anchor = archive.audit()
+    reader = GraphArchiveReader(
+        archive_root, source_binding=sink.binding, source_key=sink.key,
+        key=b"z" * 32, authorize=ALLOW, expected_cursor=anchor["cursor"],
+        expected_head=anchor["head"],
+    )
+    index = PartitionedExactTombstoneIndex("inbox_retired_event")
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("BEGIN")
+        index.bind(db, binding=inbox_source.binding)
+        audit = index.audit(db)
+    finally:
+        db.close()
+    payload = {
+        "schema": "heavy-tombstone-checkpoint.v3",
+        "namespace": "inbox_retired_event",
+        "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
+        "sequence": 0,
+        "previous_receipt_sha256": None,
+        "partition_count": 256,
+        "tombstone_count": 0,
+        "partition_counts": {f"{partition:02x}": 0 for partition in range(256)},
+        "partition_roots_sha256": audit["partition_roots_sha256"],
+        "content_root_sha256": audit["content_root_sha256"],
+        "archive_cursor": anchor["cursor"],
+        "archive_head_sha256": anchor["head"],
+        "retention_cursor": 0,
+        "retention_head_sha256": ZERO,
+        "replica_receipt_sha256": REPLICA_RECEIPT,
+        "cold_manifest_generation": None,
+        "cold_manifest_sha256": None,
+    }
+    evidence = verify_inbox_archive_projection(
+        reader, payload, inbox_binding=inbox_source.binding,
+        inbox_key=inbox_source.key, delivery_destination=delivery.destination,
+        scratch_root=tmp_path, max_keys=0,
+    )
+    assert evidence.projected_keys == 0
