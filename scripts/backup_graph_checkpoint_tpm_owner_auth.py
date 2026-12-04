@@ -388,6 +388,44 @@ def _read_backup_file(path: Path, *, directory_fd: int | None = None) -> bytes:
         os.close(fd)
 
 
+def _mount_id_for_fd(fd: int) -> int:
+    """Return the Linux mount ID for an open descriptor; fail closed if unavailable."""
+    try:
+        content = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii")
+    except OSError as exc:
+        raise BackupHold("cannot inspect pinned backup mount identity") from exc
+    matches = re.findall(r"^mnt_id:\s*([0-9]+)\s*$", content, flags=re.MULTILINE)
+    if len(matches) != 1:
+        raise BackupHold("pinned backup descriptor has no unique Linux mount ID")
+    return int(matches[0])
+
+
+def _verify_backup_directory_binding(directory: Path, directory_fd: int) -> int:
+    """Prove the pathname still resolves to the exact pinned directory mount."""
+    try:
+        current_fd = os.open(
+            directory,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except OSError as exc:
+        raise BackupHold("backup directory path changed while validating removable media") from exc
+    try:
+        pinned = os.fstat(directory_fd)
+        current = os.fstat(current_fd)
+        pinned_mount_id = _mount_id_for_fd(directory_fd)
+        current_mount_id = _mount_id_for_fd(current_fd)
+        if (
+            not stat.S_ISDIR(pinned.st_mode)
+            or not stat.S_ISDIR(current.st_mode)
+            or (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino)
+            or current_mount_id != pinned_mount_id
+        ):
+            raise BackupHold("backup directory mount identity changed during validation")
+        return pinned_mount_id
+    finally:
+        os.close(current_fd)
+
+
 def _open_backup_media_directory(
     directory: Path,
     expected_serial: str,
@@ -410,14 +448,12 @@ def _open_backup_media_directory(
         current_media = validate_removable_directory(
             directory, expected_serial, expected_uuid, create=False
         )
-        if expected_media is not None and current_media != expected_media:
+        mount_id = _verify_backup_directory_binding(directory, directory_fd)
+        current_media = {**current_media, "mount_id": mount_id}
+        if expected_media is not None and any(
+            current_media.get(key) != value for key, value in expected_media.items()
+        ):
             raise BackupHold("removable backup media identity changed during the operation")
-        try:
-            current_path = os.stat(directory)
-        except OSError as exc:
-            raise BackupHold("backup directory path changed during media validation") from exc
-        if (current_path.st_dev, current_path.st_ino) != (pinned.st_dev, pinned.st_ino):
-            raise BackupHold("backup directory changed while validating removable media")
         return directory_fd, current_media
     except BaseException:
         os.close(directory_fd)
@@ -442,20 +478,17 @@ def _revalidate_backup_media_and_read(
             expected_media=expected_media,
         )
     else:
-        pinned = os.fstat(directory_fd)
-        if not stat.S_ISDIR(pinned.st_mode):
-            raise BackupHold("backup directory is not a directory")
         current_media = validate_removable_directory(
             backup_file.parent, expected_serial, expected_uuid, create=False
         )
-        if expected_media is not None and current_media != expected_media:
+        mount_id = _verify_backup_directory_binding(
+            backup_file.parent, directory_fd
+        )
+        current_media = {**current_media, "mount_id": mount_id}
+        if expected_media is not None and any(
+            current_media.get(key) != value for key, value in expected_media.items()
+        ):
             raise BackupHold("removable backup media identity changed during the operation")
-        try:
-            current_path = os.stat(backup_file.parent)
-        except OSError as exc:
-            raise BackupHold("backup directory path changed during media revalidation") from exc
-        if (current_path.st_dev, current_path.st_ino) != (pinned.st_dev, pinned.st_ino):
-            raise BackupHold("backup directory changed while validating removable media")
 
     try:
         blob = _read_backup_file(backup_file, directory_fd=directory_fd)
@@ -466,15 +499,11 @@ def _revalidate_backup_media_and_read(
         after_media = validate_removable_directory(
             backup_file.parent, expected_serial, expected_uuid, create=False
         )
-        try:
-            after_path = os.stat(backup_file.parent)
-        except OSError as exc:
-            raise BackupHold("backup directory disappeared during media revalidation") from exc
-        pinned = os.fstat(directory_fd)
-        if (
-            after_media != current_media
-            or (after_path.st_dev, after_path.st_ino) != (pinned.st_dev, pinned.st_ino)
-        ):
+        after_mount_id = _verify_backup_directory_binding(
+            backup_file.parent, directory_fd
+        )
+        after_media = {**after_media, "mount_id": after_mount_id}
+        if after_media != current_media:
             raise BackupHold("removable backup media changed while reading the backup")
         return current_media, blob
     finally:
@@ -1044,7 +1073,7 @@ def backup_owner_auth(
         expected_uuid,
         hashlib.sha256(restored_blob).hexdigest(),
         witness=witness,
-        expected_media=media,
+        expected_media=pinned_media,
     )
     return {
         "action": "backup-owner-auth",

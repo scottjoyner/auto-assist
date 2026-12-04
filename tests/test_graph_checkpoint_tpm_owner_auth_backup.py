@@ -1257,6 +1257,30 @@ def test_restore_revalidates_pinned_media_after_staging_before_credential_link(
     assert (displaced / backup.BACKUP_FILENAME).is_file()
 
 
+
+def test_backup_directory_binding_rejects_same_inode_on_replaced_mount(
+    tmp_path, monkeypatch,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    pinned_fd = os.open(
+        directory,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+    )
+    try:
+        actual_mount_id = backup._mount_id_for_fd(pinned_fd)
+
+        def changed_mount_id(fd):
+            return actual_mount_id if fd == pinned_fd else actual_mount_id + 1
+
+        monkeypatch.setattr(backup, "_mount_id_for_fd", changed_mount_id)
+        with pytest.raises(backup.BackupHold, match="mount identity changed"):
+            backup._verify_backup_directory_binding(directory, pinned_fd)
+    finally:
+        os.close(pinned_fd)
+
+
+
 def test_backup_directory_rejects_wrong_media_before_creating_directory(tmp_path, monkeypatch):
     parent = tmp_path / "not-a-mount"
     parent.mkdir()
