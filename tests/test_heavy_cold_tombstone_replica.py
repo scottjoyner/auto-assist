@@ -2,6 +2,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import multiprocessing
 import os
 import sqlite3
 
@@ -58,6 +59,72 @@ def build_two_generations(tmp_path):
     second = snapshot(tmp_path / "cold", second_connection, second_index)
     second_connection.close()
     return first, second, old_keys + delta_keys
+
+
+
+def _kill_replication_after_first_object(source_root, replica_root, replica_id):
+    original = replica_module._copy_atomic
+
+    def terminate_after_copy(*args, **kwargs):
+        original(*args, **kwargs)
+        os._exit(86)
+
+    replica_module._copy_atomic = terminate_after_copy
+    replicate_cold_snapshot(
+        source_root,
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id=replica_id,
+    )
+
+
+def _kill_replication_before_receipt(source_root, replica_root, replica_id):
+    original = replica_module._write_atomic
+
+    def terminate_before_receipt(destination, content, **kwargs):
+        if destination.name == "RECEIPT.json":
+            os._exit(87)
+        return original(destination, content, **kwargs)
+
+    replica_module._write_atomic = terminate_before_receipt
+    replicate_cold_snapshot(
+        source_root,
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id=replica_id,
+    )
+
+
+def _kill_restore_after_first_object(replica_root, replica_id, destination):
+    original = replica_module._copy_atomic
+
+    def terminate_after_copy(*args, **kwargs):
+        original(*args, **kwargs)
+        os._exit(88)
+
+    replica_module._copy_atomic = terminate_after_copy
+    restore_cold_replica(
+        replica_root,
+        replica_id,
+        destination,
+        expected_manifest_sha256=os.environ["EXPECTED_MANIFEST"],
+        expected_receipt_sha256=os.environ["EXPECTED_RECEIPT"],
+    )
+
+
+def _join_killed_process(process, expected_exitcode):
+    process.start()
+    process.join(timeout=30)
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=5)
+        pytest.fail("process-kill qualification child did not exit")
+    assert process.exitcode == expected_exitcode
+
 
 
 def test_replica_readback_restore_and_exact_content_match(tmp_path):
@@ -502,3 +569,79 @@ def test_restore_destination_race_cannot_replace_existing_directory(
 
     assert marker.read_text(encoding="utf-8") == "preserve-existing-owner-data"
     assert not list(tmp_path.glob(".cold-restore-*"))
+
+
+def test_real_process_termination_preserves_replica_and_never_publishes_partial_restore(
+    tmp_path,
+):
+    connection, index = make_index(
+        tmp_path / "source.db", [key(0x01, 1), key(0x02, 2)]
+    )
+    cold = snapshot(tmp_path / "cold", connection, index)
+    connection.close()
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+
+    previous = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="7" * 32,
+    )
+
+    partial_id = "8" * 32
+    first_kill = multiprocessing.get_context("fork").Process(
+        target=_kill_replication_after_first_object,
+        args=(tmp_path / "cold", replica_root, partial_id),
+    )
+    _join_killed_process(first_kill, 86)
+    partial_dir = replica_root / "replicas" / partial_id
+    assert len(list((partial_dir / "objects").glob("*.blob"))) == 1
+    assert not (partial_dir / "RECEIPT.json").exists()
+    with pytest.raises(QueueUnavailable):
+        verify_cold_replica(replica_root, partial_id)
+
+    receipt_kill_id = "9" * 32
+    receipt_kill = multiprocessing.get_context("fork").Process(
+        target=_kill_replication_before_receipt,
+        args=(tmp_path / "cold", replica_root, receipt_kill_id),
+    )
+    _join_killed_process(receipt_kill, 87)
+    receipt_kill_dir = replica_root / "replicas" / receipt_kill_id
+    assert len(list((receipt_kill_dir / "objects").glob("*.blob"))) == 3
+    assert not (receipt_kill_dir / "RECEIPT.json").exists()
+    with pytest.raises(QueueUnavailable):
+        verify_cold_replica(replica_root, receipt_kill_id)
+
+    destination = tmp_path / "killed-restore"
+    restore_kill = multiprocessing.get_context("fork").Process(
+        target=_kill_restore_after_first_object,
+        args=(replica_root, previous.replica_id, destination),
+        kwargs={},
+    )
+    restore_kill.daemon = False
+    original_manifest = os.environ.get("EXPECTED_MANIFEST")
+    original_receipt = os.environ.get("EXPECTED_RECEIPT")
+    os.environ["EXPECTED_MANIFEST"] = cold.manifest_digest_sha256
+    os.environ["EXPECTED_RECEIPT"] = previous.receipt_sha256
+    try:
+        _join_killed_process(restore_kill, 88)
+    finally:
+        if original_manifest is None:
+            os.environ.pop("EXPECTED_MANIFEST", None)
+        else:
+            os.environ["EXPECTED_MANIFEST"] = original_manifest
+        if original_receipt is None:
+            os.environ.pop("EXPECTED_RECEIPT", None)
+        else:
+            os.environ["EXPECTED_RECEIPT"] = original_receipt
+
+    assert not destination.exists()
+    assert len(list(tmp_path.glob(".cold-restore-*"))) == 1
+    assert verify_cold_replica(
+        replica_root,
+        previous.replica_id,
+        expected_receipt_sha256=previous.receipt_sha256,
+    ) == previous
