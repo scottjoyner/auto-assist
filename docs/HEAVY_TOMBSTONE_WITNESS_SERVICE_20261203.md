@@ -97,11 +97,11 @@ embedded replica ID.
 
 ## Local qualification
 
-At review head `928912f4a7266d11e7f399785ae83c381457efcd`:
+At the PR #684 review candidate:
 
 - New witness-service integration tests: **6 passed**.
 - Expanded 13-module storage/continuity/custody regression: **186 passed in
-  65.69 s**.
+  44.89 s**.
 - Python compilation: PASS.
 - `git diff --check`: PASS.
 
