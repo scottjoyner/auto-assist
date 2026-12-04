@@ -11,7 +11,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-import backup_graph_checkpoint_tpm_owner_auth as backup
+import backup_graph_checkpoint_tpm_owner_auth as backup  # noqa: E402
 
 SOURCE_CREDENTIAL = b"X" * 32
 TEST_PHRASE = "unit-test-only-unit-test-only"
@@ -147,6 +147,467 @@ def test_encrypted_backup_is_created_exclusively_and_restore_tested(
     with pytest.raises(backup.BackupHold, match="refusing overwrite"):
         backup._write_backup_file(target, b"second copy")
     assert backup.decrypt_credential(target.read_bytes(), TEST_PHRASE) == SOURCE_CREDENTIAL
+
+
+def test_atomic_encrypted_backup_publication_links_only_a_fsynced_exact_stage(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    original_fsync = backup.os.fsync
+    original_link = backup.os.link
+    fsynced_inodes = set()
+    observed = []
+
+    def track_fsync(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size == len(blob):
+            fsynced_inodes.add((info.st_dev, info.st_ino))
+        return original_fsync(fd)
+
+    def inspect_link(source, destination, **kwargs):
+        assert destination == backup.BACKUP_FILENAME
+        assert not target.exists(), "final encrypted artifact appeared before publication"
+        source_fd = backup.os.open(
+            source,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=kwargs["src_dir_fd"],
+        )
+        try:
+            info = backup.os.fstat(source_fd)
+            assert info.st_size == len(blob)
+            assert backup.os.read(source_fd, len(blob) + 1) == blob
+            assert (info.st_dev, info.st_ino) in fsynced_inodes
+        finally:
+            backup.os.close(source_fd)
+        observed.append(destination)
+        return original_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(backup.os, "fsync", track_fsync)
+    monkeypatch.setattr(backup.os, "link", inspect_link)
+    backup._write_backup_file(target, blob)
+
+    assert observed == [backup.BACKUP_FILENAME]
+    assert target.read_bytes() == blob
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert target.stat().st_nlink == 1
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_atomic_encrypted_backup_short_writes_are_completed(tmp_path, monkeypatch, root_owned_file_metadata):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    original_write = backup.os.write
+    calls = []
+
+    def short_write(fd, value):
+        assert not target.exists(), "partial encrypted artifact became visible while staging"
+        calls.append(len(value))
+        return original_write(fd, value[:11])
+
+    monkeypatch.setattr(backup.os, "write", short_write)
+    backup._write_backup_file(target, blob)
+    assert len(calls) > 1
+    assert target.read_bytes() == blob
+    assert target.stat().st_nlink == 1
+
+def test_atomic_encrypted_backup_write_failure_never_exposes_final_target(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    monkeypatch.setattr(
+        backup.os,
+        "write",
+        lambda *_: (_ for _ in ()).throw(OSError("synthetic encrypted-backup ENOSPC")),
+    )
+    with pytest.raises(backup.BackupHold, match="cannot durably write encrypted-backup staging"):
+        backup._write_backup_file(target, b"synthetic-ciphertext")
+    assert not target.exists()
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_atomic_encrypted_backup_fsync_failure_before_link_leaves_no_final_target(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    original_fsync = backup.os.fsync
+
+    def fail_stage_fsync(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size == len(blob):
+            raise OSError("simulated power loss before artifact link")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(backup.os, "fsync", fail_stage_fsync)
+    with pytest.raises(backup.BackupHold, match="cannot durably write encrypted-backup staging"):
+        backup._write_backup_file(target, blob)
+    assert not target.exists()
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_atomic_encrypted_backup_recovers_orphaned_prepublication_stage_after_crash(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    stale = directory / (backup.BACKUP_ARTIFACT_TEMP_PREFIX + "a" * 32)
+    stale.write_bytes(b"partial-ciphertext-from-interrupted-write")
+    stale.chmod(0o600)
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+
+    backup._write_backup_file(target, blob)
+
+    assert target.read_bytes() == blob
+    assert not stale.exists()
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_atomic_encrypted_backup_recovers_postlink_crash_and_never_replaces_final(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    original_fsync = backup.os.fsync
+    failed = {"value": False}
+
+    def fail_directory_fsync_after_link(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and not failed["value"]:
+            failed["value"] = True
+            raise OSError("simulated crash after final hard link")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(backup.os, "fsync", fail_directory_fsync_after_link)
+    with pytest.raises(backup.BackupHold, match="cannot durably publish encrypted backup directory entry"):
+        backup._write_backup_file(target, blob)
+    assert target.read_bytes() == blob
+    staged = list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+    assert len(staged) == 1
+    assert target.stat().st_ino == staged[0].stat().st_ino
+    assert target.stat().st_nlink == 2
+
+    monkeypatch.setattr(backup.os, "fsync", original_fsync)
+    with pytest.raises(backup.BackupHold, match="already exists; refusing overwrite"):
+        backup._write_backup_file(target, b"replacement-must-not-win")
+    assert target.read_bytes() == blob
+    assert target.stat().st_nlink == 1
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_atomic_encrypted_backup_second_directory_fsync_failure_keeps_complete_final(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    original_fsync = backup.os.fsync
+    directory_syncs = {"count": 0}
+
+    def fail_after_stage_unlink(fd):
+        info = backup.os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            directory_syncs["count"] += 1
+            if directory_syncs["count"] == 2:
+                raise OSError("simulated crash after staging unlink")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(backup.os, "fsync", fail_after_stage_unlink)
+    with pytest.raises(backup.BackupHold, match="cannot durably publish encrypted backup directory entry"):
+        backup._write_backup_file(target, blob)
+    assert directory_syncs["count"] == 2
+    assert target.read_bytes() == blob
+    assert target.stat().st_nlink == 1
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_atomic_encrypted_backup_publication_lock_excludes_an_active_writer(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    backup.fcntl.flock(directory_fd, backup.fcntl.LOCK_EX | backup.fcntl.LOCK_NB)
+    try:
+        with pytest.raises(backup.BackupHold, match="publication is already in progress"):
+            backup._write_backup_file(target, b"synthetic-ciphertext")
+    finally:
+        backup.fcntl.flock(directory_fd, backup.fcntl.LOCK_UN)
+        os.close(directory_fd)
+    assert not target.exists()
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_subprocess_crash_after_stage_fsync_is_recovered_without_final_path(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    import base64
+    import signal
+
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    script = r"""
+import base64, os, signal, stat, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[4])
+import backup_graph_checkpoint_tpm_owner_auth as backup
+real_fstat = os.fstat
+real_fsync = os.fsync
+backup.os.fchown = lambda *args: None
+def fake_fstat(fd):
+    info = real_fstat(fd)
+    return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=0,
+        st_nlink=info.st_nlink, st_size=info.st_size,
+        st_dev=info.st_dev, st_ino=info.st_ino)
+backup.os.fstat = fake_fstat
+def crash_after_stage_fsync(fd):
+    info = real_fstat(fd)
+    real_fsync(fd)
+    if stat.S_ISREG(info.st_mode):
+        os.kill(os.getpid(), signal.SIGKILL)
+backup.os.fsync = crash_after_stage_fsync
+backup._write_backup_file(Path(sys.argv[1]), base64.b64decode(sys.argv[2]))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "scripts") + os.pathsep + str(ROOT / "src")
+    result = backup.subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(target),
+            base64.b64encode(blob).decode("ascii"),
+            "file",
+            str(ROOT / "scripts"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == -signal.SIGKILL
+    assert not target.exists()
+    stale = list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+    assert len(stale) == 1
+    assert stale[0].stat().st_size > 0
+
+    backup._write_backup_file(target, blob)
+    assert target.read_bytes() == blob
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_subprocess_crash_after_final_link_is_reconciled_as_complete_artifact(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    import base64
+    import signal
+
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    script = r"""
+import base64, os, signal, stat, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[4])
+import backup_graph_checkpoint_tpm_owner_auth as backup
+real_fstat = os.fstat
+real_fsync = os.fsync
+backup.os.fchown = lambda *args: None
+def fake_fstat(fd):
+    info = real_fstat(fd)
+    return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=0,
+        st_nlink=info.st_nlink, st_size=info.st_size,
+        st_dev=info.st_dev, st_ino=info.st_ino)
+backup.os.fstat = fake_fstat
+def crash_after_directory_fsync(fd):
+    info = real_fstat(fd)
+    real_fsync(fd)
+    if stat.S_ISDIR(info.st_mode):
+        os.kill(os.getpid(), signal.SIGKILL)
+backup.os.fsync = crash_after_directory_fsync
+backup._write_backup_file(Path(sys.argv[1]), base64.b64decode(sys.argv[2]))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "scripts") + os.pathsep + str(ROOT / "src")
+    result = backup.subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(target),
+            base64.b64encode(blob).decode("ascii"),
+            "directory",
+            str(ROOT / "scripts"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == -signal.SIGKILL
+    assert target.read_bytes() == blob
+    stale = list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+    assert len(stale) == 1
+    assert stale[0].stat().st_ino == target.stat().st_ino
+    assert target.stat().st_nlink == 2
+
+    with pytest.raises(backup.BackupHold, match="already exists; refusing overwrite"):
+        backup._write_backup_file(target, b"replacement-must-not-win")
+    assert target.read_bytes() == blob
+    assert target.stat().st_nlink == 1
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+def test_atomic_encrypted_backup_refuses_symlinked_stale_stage(tmp_path, monkeypatch, root_owned_file_metadata):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    stale = directory / (backup.BACKUP_ARTIFACT_TEMP_PREFIX + "b" * 32)
+    stale.symlink_to(target)
+    with pytest.raises(backup.BackupHold, match="cannot be opened safely"):
+        backup._write_backup_file(target, b"synthetic-ciphertext")
+    assert stale.is_symlink()
+    assert not target.exists()
+
+def test_atomic_encrypted_backup_no_replace_race_preserves_winning_artifact(
+    tmp_path,
+    monkeypatch,
+    root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    original_link = backup.os.link
+
+    def create_winner_then_link(source, destination, **kwargs):
+        winner_fd = backup.os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=kwargs["dst_dir_fd"],
+        )
+        try:
+            backup.os.write(winner_fd, b"winning-artifact")
+            backup.os.fchmod(winner_fd, 0o600)
+        finally:
+            backup.os.close(winner_fd)
+        return original_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(backup.os, "link", create_winner_then_link)
+    with pytest.raises(backup.BackupHold, match="already exists; refusing overwrite"):
+        backup._write_backup_file(target, b"losing-artifact")
+    assert target.read_bytes() == b"winning-artifact"
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
+
+
+def test_atomic_encrypted_backup_refuses_malformed_staging_name(tmp_path, monkeypatch, root_owned_file_metadata):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    stale = directory / (backup.BACKUP_ARTIFACT_TEMP_PREFIX + "not-a-random-id")
+    stale.write_bytes(b"partial")
+    stale.chmod(0o600)
+    with pytest.raises(backup.BackupHold, match="invalid name"):
+        backup._write_backup_file(target, b"synthetic-ciphertext")
+    assert stale.read_bytes() == b"partial"
+    assert not target.exists()
+
+
+def test_atomic_encrypted_backup_refuses_fifo_staging_entry_without_blocking(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    stale = directory / (backup.BACKUP_ARTIFACT_TEMP_PREFIX + "c" * 32)
+    os.mkfifo(stale, 0o600)
+    with pytest.raises(backup.BackupHold, match="unsafe metadata"):
+        backup._write_backup_file(target, b"synthetic-ciphertext")
+    assert stale.is_fifo()
+    assert not target.exists()
+
+
+def test_atomic_encrypted_backup_refuses_unrecognized_staging_hardlink(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    stale = directory / (backup.BACKUP_ARTIFACT_TEMP_PREFIX + "d" * 32)
+    other = directory / "unexpected-extra-link"
+    stale.write_bytes(b"partial-ciphertext")
+    stale.chmod(0o600)
+    os.link(stale, other)
+    with pytest.raises(backup.BackupHold, match="unexpected hard-link state"):
+        backup._write_backup_file(target, b"synthetic-ciphertext")
+    assert stale.stat().st_nlink == 2
+    assert other.stat().st_ino == stale.stat().st_ino
+    assert not target.exists()
+
+
+def test_atomic_encrypted_backup_stage_readback_mismatch_never_publishes(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.chmod(0o700)
+    target = directory / backup.BACKUP_FILENAME
+    blob = backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    original_pread = backup.os.pread
+
+    def changed_readback(fd, size, offset):
+        data = original_pread(fd, size, offset)
+        if stat.S_ISREG(backup.os.fstat(fd).st_mode) and len(data) == len(blob):
+            return bytes([data[0] ^ 1]) + data[1:]
+        return data
+
+    monkeypatch.setattr(backup.os, "pread", changed_readback)
+    with pytest.raises(backup.BackupHold, match="custody or readback validation"):
+        backup._write_backup_file(target, blob)
+    assert not target.exists()
+    assert not list(directory.glob(backup.BACKUP_ARTIFACT_TEMP_PREFIX + "*"))
 
 
 def test_verify_backup_requires_match_with_live_owner_auth(
@@ -1138,7 +1599,9 @@ def test_backup_directory_rejects_nested_mount_on_another_filesystem(
         )
 
 
-def test_backup_write_stays_on_pinned_media_after_mountpoint_swap(tmp_path, monkeypatch):
+def test_backup_write_stays_on_pinned_media_after_mountpoint_swap(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
     directory = tmp_path / "usb" / "assistx-witness-backup"
     directory.mkdir(parents=True, mode=0o700)
     displaced = directory.with_name("assistx-witness-backup.displaced")

@@ -71,6 +71,8 @@ DEFAULT_WITNESS_EPOCH = 1
 BACKUP_GENERATION_SCHEMA = "assistx.owner-auth-backup-generation.v1"
 BACKUP_GENERATION_PREFIX = ".owner.auth.backup-generation."
 BACKUP_GENERATION_TEMP_PREFIX = ".owner.auth.backup-publish."
+BACKUP_ARTIFACT_TEMP_PREFIX = ".owner.auth.backup-artifact."
+BACKUP_ARTIFACT_MAX_BYTES = 4096
 BACKUP_GENERATION_ZERO = "0" * 64
 BACKUP_GENERATION_MAX_BYTES = 4096
 
@@ -319,8 +321,7 @@ def _gpg_transform(operation: str, data: bytes, passphrase: str) -> bytes:
                 result = subprocess.run(
                     args,
                     input=data,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    capture_output=True,
                     timeout=60,
                     check=False,
                     close_fds=True,
@@ -376,11 +377,11 @@ def _read_backup_file(path: Path, *, directory_fd: int | None = None) -> bytes:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
-                or info.st_size > 4096):
+                or info.st_size > BACKUP_ARTIFACT_MAX_BYTES):
             raise BackupHold("encrypted backup file must be root:root mode 0600 and single-link")
         if (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino):
             raise BackupHold("encrypted backup path changed during secure open")
-        data = os.read(fd, 4097)
+        data = os.read(fd, BACKUP_ARTIFACT_MAX_BYTES + 1)
         if len(data) != info.st_size:
             raise BackupHold("encrypted backup changed while being read")
         return data
@@ -511,21 +512,155 @@ def _revalidate_backup_media_and_read(
             os.close(directory_fd)
 
 
-def _write_backup_file(
-    path: Path, blob: bytes, *, directory_fd: int | None = None
-) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+def _cleanup_backup_artifact_temps(directory_fd: int) -> None:
+    """Reconcile only private staging entries left by an interrupted publish.
+
+    A single-link stage is an uncommitted artifact and is discarded. A
+    two-link stage is accepted only when its other link is the exact final
+    backup inode; that is the recoverable post-link/pre-cleanup state.
+    Anything ambiguous is a hard HOLD.
+    """
+    removed = False
+    names = os.listdir(directory_fd)
+    for name in names:
+        if not name.startswith(BACKUP_ARTIFACT_TEMP_PREFIX):
+            continue
+        suffix = name[len(BACKUP_ARTIFACT_TEMP_PREFIX) :]
+        if not re.fullmatch(r"[0-9a-f]{32}", suffix):
+            raise BackupHold("stale encrypted-backup staging entry has an invalid name")
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise BackupHold("stale encrypted-backup staging entry cannot be opened safely") from exc
+        final_fd = None
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink not in (1, 2)
+                or info.st_size < 0
+                or info.st_size > BACKUP_ARTIFACT_MAX_BYTES
+            ):
+                raise BackupHold("stale encrypted-backup staging entry has unsafe metadata")
+            staged = os.pread(fd, info.st_size + 1, 0)
+            if len(staged) != info.st_size:
+                raise BackupHold("stale encrypted-backup staging entry changed while being read")
+
+            try:
+                final_fd = os.open(
+                    BACKUP_FILENAME,
+                    os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=directory_fd,
+                )
+            except FileNotFoundError:
+                final_info = None
+            except OSError as exc:
+                raise BackupHold("existing encrypted backup cannot be inspected safely") from exc
+            else:
+                final_info = os.fstat(final_fd)
+                if (
+                    not stat.S_ISREG(final_info.st_mode)
+                    or final_info.st_uid != 0
+                    or final_info.st_gid != 0
+                    or stat.S_IMODE(final_info.st_mode) != 0o600
+                    or final_info.st_size < 0
+                    or final_info.st_size > BACKUP_ARTIFACT_MAX_BYTES
+                    or final_info.st_nlink not in (1, 2)
+                ):
+                    raise BackupHold("existing encrypted backup has unsafe metadata")
+
+            same_inode = final_info is not None and (final_info.st_dev, final_info.st_ino) == (info.st_dev, info.st_ino)
+            if info.st_nlink == 2:
+                if (
+                    not same_inode
+                    or final_info.st_nlink != 2
+                    or not staged.startswith(MAGIC)
+                    or len(staged) <= len(MAGIC) + 32
+                ):
+                    raise BackupHold("stale encrypted-backup staging entry has an unexpected hard-link state")
+            elif same_inode or (final_info is not None and final_info.st_nlink != 1):
+                raise BackupHold("stale encrypted-backup staging entry conflicts with the final artifact")
+        finally:
+            if final_fd is not None:
+                os.close(final_fd)
+            os.close(fd)
+
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        except OSError as exc:
+            raise BackupHold("cannot remove stale encrypted-backup staging entry") from exc
+        removed = True
+
+    if removed:
+        try:
+            os.fsync(directory_fd)
+        except OSError as exc:
+            raise BackupHold("cannot durably clean encrypted-backup staging entries") from exc
+
+
+def _write_backup_file(path: Path, blob: bytes, *, directory_fd: int | None = None) -> None:
+    """Atomically publish one encrypted artifact without replacing an existing one."""
+    if not path.is_absolute() or path.name in ("", ".", "..") or path.parent.is_symlink():
+        raise BackupHold("encrypted backup path must be absolute and symlink-free")
     try:
-        if directory_fd is None:
-            fd = os.open(path, flags, 0o600)
-        else:
-            fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
-    except FileExistsError as exc:
-        raise BackupHold("encrypted backup already exists; refusing overwrite") from exc
+        if path.parent.resolve(strict=True) != path.parent:
+            raise BackupHold("encrypted backup parent must use its canonical path")
     except OSError as exc:
-        raise BackupHold("cannot create encrypted backup file safely") from exc
-    complete = False
+        raise BackupHold("encrypted backup parent cannot be resolved") from exc
+
+    owns_directory_fd = directory_fd is None
+    if directory_fd is None:
+        try:
+            directory_fd = os.open(
+                path.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as exc:
+            raise BackupHold("encrypted backup directory cannot be opened safely") from exc
+
+    fd = None
+    temp_name = BACKUP_ARTIFACT_TEMP_PREFIX + os.urandom(16).hex()
+    published = False
+    locked = False
     try:
+        directory_info = os.fstat(directory_fd)
+        if not stat.S_ISDIR(directory_info.st_mode):
+            raise BackupHold("encrypted backup parent is not a directory")
+        try:
+            fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError as exc:
+            raise BackupHold("another encrypted-backup publication is already in progress") from exc
+        except OSError as exc:
+            raise BackupHold("cannot acquire encrypted-backup publication lock") from exc
+        if owns_directory_fd:
+            try:
+                current_parent = os.stat(path.parent, follow_symlinks=False)
+            except OSError as exc:
+                raise BackupHold("encrypted backup parent changed before publication") from exc
+            if not stat.S_ISDIR(current_parent.st_mode) or (current_parent.st_dev, current_parent.st_ino) != (
+                directory_info.st_dev,
+                directory_info.st_ino,
+            ):
+                raise BackupHold("encrypted backup parent changed before publication")
+
+        _cleanup_backup_artifact_temps(directory_fd)
+        try:
+            fd = os.open(
+                temp_name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise BackupHold("cannot create private encrypted-backup staging file") from exc
         try:
             os.fchown(fd, 0, 0)
             os.fchmod(fd, 0o600)
@@ -533,55 +668,81 @@ def _write_backup_file(
             while view:
                 written = os.write(fd, view)
                 if written <= 0:
-                    raise BackupHold("short write creating encrypted backup")
+                    raise BackupHold("short write staging encrypted backup")
                 view = view[written:]
             os.fsync(fd)
-            complete = True
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+                or info.st_size != len(blob)
+                or info.st_size > BACKUP_ARTIFACT_MAX_BYTES
+                or os.pread(fd, len(blob) + 1, 0) != blob
+            ):
+                raise BackupHold("staged encrypted backup failed custody or readback validation")
         except BackupHold:
             raise
         except OSError as exc:
-            raise BackupHold("cannot durably write encrypted backup file") from exc
-    finally:
-        os.close(fd)
-        if not complete:
-            try:
-                if directory_fd is None:
-                    path.unlink()
-                else:
-                    os.unlink(path.name, dir_fd=directory_fd)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                raise BackupHold("cannot clean incomplete encrypted backup file") from exc
-            try:
-                if directory_fd is not None:
-                    os.fsync(directory_fd)
-                else:
-                    parent_fd = os.open(
-                        path.parent,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
-                    )
-                    try:
-                        os.fsync(parent_fd)
-                    finally:
-                        os.close(parent_fd)
-            except OSError as exc:
-                raise BackupHold("cannot durably clean incomplete encrypted backup entry") from exc
-    try:
-        if directory_fd is not None:
-            os.fsync(directory_fd)
-        else:
-            parent_fd = os.open(
-                path.parent,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
-            )
-            try:
-                os.fsync(parent_fd)
-            finally:
-                os.close(parent_fd)
-    except OSError as exc:
-        raise BackupHold("cannot durably publish encrypted backup directory entry") from exc
+            raise BackupHold("cannot durably write encrypted-backup staging file") from exc
 
+        try:
+            os.link(
+                temp_name,
+                path.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError as exc:
+            raise BackupHold("encrypted backup already exists; refusing overwrite") from exc
+        except OSError as exc:
+            raise BackupHold("cannot atomically publish encrypted backup") from exc
+        published = True
+
+        # If this fsync fails, preserve both names. The next invocation can
+        # prove they are the same complete inode and remove only the stage link.
+        try:
+            os.fsync(directory_fd)
+            os.unlink(temp_name, dir_fd=directory_fd)
+            temp_name = ""
+            os.fsync(directory_fd)
+        except OSError as exc:
+            raise BackupHold("cannot durably publish encrypted backup directory entry") from exc
+
+        readback = _read_backup_file(path, directory_fd=directory_fd)
+        if not hmac.compare_digest(readback, blob):
+            raise BackupHold("published encrypted backup failed exact readback validation")
+    finally:
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            try:
+                if temp_name and not published:
+                    try:
+                        os.unlink(temp_name, dir_fd=directory_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        raise BackupHold("cannot clean incomplete encrypted-backup staging file") from exc
+                    else:
+                        try:
+                            os.fsync(directory_fd)
+                        except OSError as exc:
+                            raise BackupHold("cannot durably clean incomplete encrypted-backup staging file") from exc
+            finally:
+                try:
+                    if locked:
+                        try:
+                            fcntl.flock(directory_fd, fcntl.LOCK_UN)
+                        except OSError as exc:
+                            raise BackupHold("cannot release encrypted-backup publication lock") from exc
+                finally:
+                    if owns_directory_fd:
+                        os.close(directory_fd)
 
 
 def _canonical_generation_json(value: dict) -> bytes:

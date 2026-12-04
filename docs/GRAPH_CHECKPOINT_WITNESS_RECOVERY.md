@@ -311,10 +311,38 @@ no agent autostart, no symmetric-key cache, and a private temporary home.
 The backup command requires the exact USB device serial and filesystem UUID,
 a writable ext4 mount, and an explicit confirmation token. It refuses network
 mounts, non-USB devices, mismatched media, symlinks, non-root-owned backup
-directories, and overwrites. It creates a dedicated `root:root` mode-0700
-directory and a single-link `root:root` mode-0600 encrypted file, fsyncs the
-file and directory, then decrypts the bytes read back from the media in memory
-and compares them to the source credential. No plaintext temp file is created.
+directories, and overwrites. It creates a dedicated `root:root` mode-0700 directory and publishes the
+single-link `root:root` mode-0600 encrypted artifact atomically. The ciphertext
+is written only to a unique same-directory staging file named with the
+`.owner.auth.backup-artifact.` prefix. Under a nonblocking exclusive `flock`
+on the already-pinned directory descriptor, the writer completes short writes,
+fsyncs the staging inode, validates its ownership/mode/link count/size, and
+reads back the exact ciphertext before publishing it with a no-replace hard
+link. It fsyncs the directory before removing the staging link and fsyncs the
+directory again afterward. There is no direct write to the final pathname, no
+overwrite path, and no plaintext temporary file.
+
+On restart, staging reconciliation is conservative. A private single-link
+staging file is treated as an uncommitted pre-publication remnant and discarded;
+it is never promoted automatically because there is no durable commit record
+for that candidate. A two-link staging entry is accepted only when the other
+link is the exact final backup pathname and both names resolve to the same
+root-owned, mode-0600 regular-file inode with a plausible OpenPGP container
+header. Recovery removes only the extra staging link and fsyncs the directory.
+Unexpected names, symlinks, special files, unsafe metadata, unknown hard links,
+or a mismatched final inode cause HOLD. If the process dies after the final
+hard link but before staging cleanup, the final artifact is already complete;
+recovery reconciles the extra link. If the first directory fsync after linking
+fails, or staging-link removal fails, the operation reports HOLD and preserves
+the staging link for that reconciliation path. If the final directory fsync
+after staging-link removal fails, the operation still reports HOLD with the
+complete final inode in place; after a power loss, recovery accepts either the
+single final link or the exact same-inode two-link state. After recovery, a
+subsequent backup attempt still refuses to overwrite the existing final
+artifact; the operator must verify it rather than silently replace it.
+
+After atomic publication, the command decrypts the bytes read back from the
+removable filesystem in memory and compares them to the source credential.
 The `verify` command performs the same in-memory restore test from a read-only
 mount after the drive has been unmounted and reconnected. The `restore` command
 is reserved for post-ceremony recovery: it requires the qualified Deathstar TPM
