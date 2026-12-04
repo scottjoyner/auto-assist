@@ -890,7 +890,20 @@ def verify_inbox_replica_handoff(
     ):
         raise QueueUnavailable("inbox handoff replica commitment or byte limit mismatch")
 
+    if not isinstance(archive_reader, GraphArchiveReader):
+        raise QueueUnavailable("inbox handoff requires an authenticated archive reader")
     before = _verify_archive_boundaries(archive_reader, old, proposed)
+    projection = verify_inbox_archive_projection(
+        archive_reader,
+        proposed,
+        inbox_binding=inbox_binding,
+        inbox_key=inbox_key,
+        inbox_source_id=inbox_source_id,
+        inbox_owner=inbox_owner,
+        delivery_destination=delivery_destination,
+        scratch_root=root,
+        max_keys=max_keys,
+    )
     try:
         with tempfile.TemporaryDirectory(
             prefix="assistx-inbox-handoff-", dir=root
@@ -955,17 +968,6 @@ def verify_inbox_replica_handoff(
                 pinned_key=pinned_key,
                 previous_partition=previous.iter_partition,
                 candidate_partition=restored.iter_partition,
-            )
-            projection = verify_inbox_archive_projection(
-                archive_reader,
-                proposed,
-                inbox_binding=inbox_binding,
-                inbox_key=inbox_key,
-                inbox_source_id=inbox_source_id,
-                inbox_owner=inbox_owner,
-                delivery_destination=delivery_destination,
-                scratch_root=Path(work),
-                max_keys=max_keys,
             )
             if projection.payload_sha256 != continuity.candidate_payload_sha256:
                 raise QueueUnavailable("inbox handoff evidence payload mismatch")
