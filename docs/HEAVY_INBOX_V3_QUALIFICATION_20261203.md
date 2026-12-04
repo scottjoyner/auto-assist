@@ -166,6 +166,50 @@ At review head `2382fc90803ce22dfcc636441954eb36554d086f`:
 - Implementer handoff: PASS.
 - PR #677 remains a mergeable draft.
 
+## 1,000,000-event optimized v3 local qualification
+
+Host: Deathstar XPS-8920. Scratch and replica were local NVMe. The run used
+`nice 19` and idle I/O priority on the same review code head
+`2382fc90803ce22dfcc636441954eb36554d086f`.
+
+| Measurement | Event index | Terminal-task index |
+| --- | ---: | ---: |
+| Projected keys | 1,000,000 | 333,333 |
+| Cold snapshot | 32.11 MB | 10.78 MB |
+| Candidate replica objects | 258 | 258 |
+| Replica read-back | 2.928 s | 1.988 s |
+| Archive projection | 37.046 s | 29.118 s |
+| Complete replica handoff | 64.223 s | 57.603 s |
+| Cold compaction | 4.905 s | 3.555 s |
+| SQLite integrity | PASS | PASS |
+| WAL checkpoint | PASS | PASS |
+| Exact continuity | PASS | PASS |
+| Restore | PASS | PASS |
+
+Additional measurements:
+
+- Staging ingest: 387.583 s.
+- Staging audit: 8.618 s.
+- Archive seal: 47.785 s.
+- Archive audit: 22.916 s.
+- Archive reader audit: 26.944 s.
+- Archive: 625 segments and 10,000 batches.
+- Archive size: 296.33 MB.
+- Staging SQLite: 898.62 MB.
+- Peak process RSS: 64.83 MiB.
+- Total benchmark runtime: 711.91 s (11 min 51.91 s).
+- Available RAM after run: approximately 15 GiB.
+- Swap after run: 16 GiB, unchanged from pre-run.
+- Run ID: `25baddee8f60b6d2d197e5d0`.
+- JSON report SHA-256:
+  `d9ae454dbd940a61ed394f3002b509ef32f7fc51a6a9ece3bf5023d91a0f11a1`.
+
+The report is retained at
+`/nas/assistx-qualification/inbox-v3-20261203-2136/benchmark-1m-local.json`.
+This million-event qualification uses a local replica target. The separate
+100k NAS qualification remains the real-CIFS publication and cross-host
+restore result; no million-event NAS throughput claim is made.
+
 ## Remaining qualification boundaries
 
 The current reports explicitly leave these false:
@@ -184,7 +228,8 @@ NAS server restart recovery, physical power-loss durability, independent
 witness custody, anti-rollback freshness, or completeness of a real production
 source archive.
 
-The 1,000,000-event run on this optimized v3 head is being qualified separately
-on Deathstar with local scratch. Its results will be appended only after the
-run and all integrity gates complete. Production retention and deletion remain
-disabled.
+The optimized v3 million-event local run is now complete and passed both
+namespaces, exact archive projection, continuity, replica read-back, restore,
+SQLite integrity, and WAL checkpoint checks. The NAS qualification remains at
+100k events with independent X1-370 verification and restore. The remaining
+gaps above still block production retention and deletion.
