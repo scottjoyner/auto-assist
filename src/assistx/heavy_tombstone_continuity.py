@@ -176,6 +176,19 @@ def verify_and_build_replica_successor(
         candidate_partition=candidate_partition,
     )
     frozen_candidate = json.loads(continuity.candidate_payload_json)
+    old = current.payload
+    old_generation = old["cold_manifest_generation"]
+    if (
+        old_generation is not None
+        and frozen_candidate["cold_manifest_generation"] == old_generation + 1
+        and replica.previous_manifest_sha256 != old["cold_manifest_sha256"]
+    ):
+        raise QueueUnavailable("replica does not extend witnessed manifest")
+    if (
+        old_generation is None
+        and replica.previous_manifest_sha256 is not None
+    ):
+        raise QueueUnavailable("initial replica has unexpected manifest predecessor")
     if (
         frozen_candidate["archive_cursor"] != archive_cursor
         or frozen_candidate["archive_head_sha256"] != archive_head_sha256
@@ -236,6 +249,18 @@ def verify_and_build_replica_successor_from_custodied_archive(
         or before["head"] != archive_reader.head
     ):
         raise QueueUnavailable("custodied archive audit identity invalid")
+    current = verify_signed_receipt(previous_receipt_raw, pinned_key=pinned_key)
+    # A valid newer prefix must extend the *signed* old archive head, not
+    # merely have a larger cursor and a different digest.
+    old = current.payload
+    try:
+        for _ in archive_reader.segments(
+            after=old["archive_cursor"], previous=old["archive_head_sha256"]
+        ):
+            pass
+    except Exception as exc:
+        raise QueueUnavailable("archive does not extend witnessed head") from exc
+
     verified = verify_and_build_replica_successor(
         previous_receipt_raw,
         candidate_payload,
