@@ -27,6 +27,7 @@ def main() -> int:
     parser.add_argument("--extend-index", required=True, type=lambda value: int(value, 0))
     parser.add_argument("--mode", choices=("reserve", "verify"), default="reserve")
     parser.add_argument("--owner-auth-file", required=True, type=Path)
+    parser.add_argument("--expected-extend-genesis-sha256")
     parser.add_argument("--tcti", default="device:/dev/tpmrm0")
     parser.add_argument("--executable-dir", type=Path)
     args = parser.parse_args()
@@ -38,6 +39,7 @@ def main() -> int:
             extend_index=args.extend_index,
             mode=args.mode,
             owner_auth_file=str(args.owner_auth_file),
+            expected_extend_genesis_sha256=args.expected_extend_genesis_sha256,
         )
     except (TPMPreflightInputError, QueueUnavailable, ValueError) as exc:
         report = {
