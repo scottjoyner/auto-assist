@@ -22,8 +22,11 @@ def _patch_tls_path_custody(monkeypatch, service_user_uid, service_user_gid):
         info = original_lstat(path)
         if stat.S_ISDIR(info.st_mode):
             return SimpleNamespace(
-                st_mode=info.st_mode, st_uid=0, st_gid=0,
-                st_nlink=info.st_nlink, st_size=info.st_size,
+                st_mode=info.st_mode | 0o010,
+                st_uid=0,
+                st_gid=service_user_gid,
+                st_nlink=info.st_nlink,
+                st_size=info.st_size,
             )
         if path.name == "server.key":
             uid, gid = service_user_uid, service_user_gid

@@ -114,10 +114,22 @@ def validate_tls_material(
     owner_gids: set[int],
     private: bool = False,
 ) -> Path:
-    """Validate TLS files and every containing directory before SSL opens them."""
+    """Validate TLS files and their root-controlled, service-traversable parents."""
     path = Path(value)
     if not path.is_absolute() or path.is_symlink():
         raise ValueError(f"{label} path must be absolute and symlink-free")
+    service_groups = {os.getegid(), *os.getgroups()}
+
+    def can_access(mode: int, uid: int, gid: int, *, execute: bool) -> bool:
+        owner_bit = 0o100 if execute else 0o400
+        group_bit = 0o010 if execute else 0o040
+        other_bit = 0o001 if execute else 0o004
+        if uid == os.geteuid():
+            return bool(mode & owner_bit)
+        if gid in service_groups:
+            return bool(mode & group_bit)
+        return bool(mode & other_bit)
+
     try:
         if path.parent.resolve(strict=True) != path.parent:
             raise ValueError(f"{label} parent path must be canonical")
@@ -130,10 +142,15 @@ def validate_tls_material(
             if (
                 not stat.S_ISDIR(directory.st_mode)
                 or directory.st_uid != 0
-                or directory.st_gid != 0
                 or (writable and not sticky)
+                or not can_access(
+                    stat.S_IMODE(directory.st_mode),
+                    directory.st_uid,
+                    directory.st_gid,
+                    execute=True,
+                )
             ):
-                raise ValueError(f"{label} parent directory custody is unsafe")
+                raise ValueError(f"{label} parent directory custody or service traversal is unsafe")
         info = path.lstat()
     except OSError as exc:
         raise ValueError(f"{label} file or parent directory is unavailable") from exc
@@ -143,6 +160,9 @@ def validate_tls_material(
         or info.st_gid not in owner_gids
         or info.st_nlink != 1
         or info.st_mode & 0o022
+        or not can_access(
+            stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, execute=False
+        )
         or not 1 <= info.st_size <= 64 * 1024
         or (private and stat.S_IMODE(info.st_mode) != 0o600)
     ):
