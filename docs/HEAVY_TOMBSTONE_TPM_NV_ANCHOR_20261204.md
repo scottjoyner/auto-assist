@@ -78,7 +78,10 @@ an increment or extend. Unexpected jumps or a nonmatching digest fail closed.
 - `tpm2_nvextend` to extend the index with one 32-byte anchor receipt digest.
 
 Both adapters use tpm2-tools' `file:` owner-authorization syntax, so the secret
-itself is never placed in process arguments. The command runner has an explicit
+itself is never placed in process arguments. The example auth file lives in a
+service-owned `0700` directory with an owner-only `0600` file; run the preflight
+as the eventual anchor service identity so the custody check evaluates the same
+UID that will execute the service. The command runner has an explicit
 allowlist, never invokes a shell, and pins both adapters to the same device TCTI.
 The code never defines, undefines, writes, or clears an NV index.
 
@@ -88,12 +91,12 @@ The service wiring is:
 runner = TPM2ToolsCommandRunner(tcti="device:/dev/tpmrm0")
 counter = TPMNVMonotonicCounter(
     nv_index=0x01500042,  # example only; reserve after full inventory
-    owner_auth_file="/etc/assistx/tpm-owner.auth",
+    owner_auth_file="/var/lib/assistx-anchor/private/tpm-owner.auth",
     runner=runner,
 )
 accumulator = TPMNVExtendAccumulator(
     nv_index=0x01500043,  # example only; reserve after full inventory
-    owner_auth_file="/etc/assistx/tpm-owner.auth",
+    owner_auth_file="/var/lib/assistx-anchor/private/tpm-owner.auth",
     runner=runner,
 )
 guarded_store = TPMGuardedMonotonicAnchor(
@@ -109,9 +112,15 @@ TPM's complete NV inventory and reserving two collision-free handles.
 
 ## Explicit provisioning procedure — not executed
 
-The adapter intentionally does not provision the TPM. After an administrator
-has approved two free owner NV handles and established a private owner
-authorization file, the operator procedure is:
+The adapter intentionally does not provision the TPM. Run the read-only
+`scripts/heavy-tombstone-tpm-enrollment-preflight.py` first, supplying both
+candidate handles and the private owner-authorization file. `--mode reserve`
+requires both handles to be absent; `--mode verify` checks public metadata but
+still requires authenticated NV value readback. The preflight never writes to
+the TPM and never grants production authorization. After an administrator has
+approved two free owner NV handles and established the private owner auth file
+under `/var/lib/assistx-anchor/private` (owned by the dedicated anchor service
+identity, directory mode `0700`, file mode `0600`), the operator procedure is:
 
 1. Verify the TPM identity and the complete `tpm2_nvreadpublic` inventory.
 2. Confirm both handles are absent and not reserved by firmware, the OS,
@@ -120,8 +129,9 @@ authorization file, the operator procedure is:
 
    ```sh
    tpm2_nvdefine --hierarchy o \
-     --hierarchy-auth file:/etc/assistx/tpm-owner.auth \
-     --size 8 --attributes 'ownerread|ownerwrite|nt=counter' \
+     --hierarchy-auth file:/var/lib/assistx-anchor/private/tpm-owner.auth \
+     --size 8 --hash-algorithm sha256 \
+     --attributes 'ownerread|ownerwrite|nt=counter' \
      0x01XXXXXX
    ```
 
@@ -129,7 +139,7 @@ authorization file, the operator procedure is:
 
    ```sh
    tpm2_nvdefine --hierarchy o \
-     --hierarchy-auth file:/etc/assistx/tpm-owner.auth \
+     --hierarchy-auth file:/var/lib/assistx-anchor/private/tpm-owner.auth \
      --size 32 --hash-algorithm sha256 \
      --attributes 'ownerread|ownerwrite|nt=extend' \
      0x01YYYYYY
@@ -139,7 +149,10 @@ authorization file, the operator procedure is:
    the extend value must be 32 zero bytes.
 6. Pin both handles in service configuration and restrict device access to the
    dedicated anchor service identity.
-7. Enroll the anchor at witness/anchor genesis sequence zero. Do not attach new
+7. Re-run preflight with `--mode verify` and confirm both public definitions.
+8. Separately perform authenticated reads to prove the counter is zero and the
+   extend value is 32 zero bytes. Public metadata alone is not enough.
+9. Enroll the anchor at witness/anchor genesis sequence zero. Do not attach new
    zero-valued TPM indices to an already advanced anchor history.
 
 Do not use `tpm2_clear`, `tpm2_nvundefine`, or an NV redefine as a recovery
@@ -159,7 +172,8 @@ Noninteractive sudo is unavailable. No NV inventory was read, no NV handle was
 selected, and no NV index was defined or modified.
 
 The focused tests use deterministic fake TPM command runners. They qualify
-public-index validation, exact widths and algorithms, increment/extend ordering,
+public-index validation, read-only inventory parsing, handle collision checks,
+auth-file custody, exact widths and algorithms, increment/extend ordering,
 ambiguous command-response recovery, interrupted anchor/TPM commit, stale
 backup detection, and same-sequence fork detection. They do not constitute live
 TPM qualification.
@@ -182,3 +196,14 @@ operator authorization.
 
 Production retention remains HOLD. This module changes no production database,
 NAS data, retention setting, or garbage-collection path.
+
+
+## Enrollment preflight execution — 2026-12-04
+
+The new CLI was executed against the actual X1-370 `/dev/tpmrm0` device using
+the user-extracted tpm2-tools 5.7 binary. It returned a machine-readable HOLD
+with `tpm_inventory_or_configuration_unavailable`, exit code 2,
+`nv_indices_modified=false`, and `production_enablement_authorized=false`. The
+underlying device remains inaccessible to the current Fleet Commander identity.
+The temporary auth-custody marker was non-secret and was removed after the
+probe. No TPM write command was invoked.
