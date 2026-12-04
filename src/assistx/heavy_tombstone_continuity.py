@@ -14,11 +14,13 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .heavy_cold_tombstone_replica import VerifiedColdReplica
 from .heavy_task_queue import QueueUnavailable
 from .heavy_tombstone_witness import (
     PinnedWitnessKey,
     _canonical,
     _validate_successor,
+    build_successor_payload_from_verified_replica,
     verify_signed_receipt,
 )
 
@@ -126,4 +128,76 @@ def verify_exact_set_successor(
         previous_rows=old["tombstone_count"],
         candidate_rows=candidate["tombstone_count"],
         added_rows=candidate["tombstone_count"] - old["tombstone_count"],
+    )
+
+
+
+@dataclass(frozen=True)
+class VerifiedReplicaSuccessor:
+    """Exact immutable bytes that passed continuity and replica binding checks."""
+
+    continuity: ExactContinuityEvidence
+    payload_json: bytes
+    payload_sha256: str
+
+
+def verify_and_build_replica_successor(
+    previous_receipt_raw: bytes,
+    candidate_payload: Mapping[str, Any],
+    *,
+    pinned_key: PinnedWitnessKey,
+    previous_partition: PartitionReader,
+    candidate_partition: PartitionReader,
+    index_audit: Mapping[str, Any],
+    archive_cursor: int,
+    archive_head_sha256: str,
+    replica: VerifiedColdReplica,
+) -> VerifiedReplicaSuccessor:
+    """Combine exact-set continuity and verified-replica binding before handoff.
+
+    This client-side gate freezes the exact proposed payload, proves that every
+    prior key exists in the candidate partition streams, and independently
+    rebuilds the successor from the supplied exact cold audit and verified
+    replica result. The rebuilt canonical bytes must exactly equal the proposal
+    that passed continuity.
+
+    This does not verify source-owner archive completeness or create an
+    independent witness. The witness service must repeat continuity using
+    witness-owned readers and independently validate archive and replica
+    custody before durable CAS and signing.
+    """
+    current = verify_signed_receipt(previous_receipt_raw, pinned_key=pinned_key)
+    continuity = verify_exact_set_successor(
+        previous_receipt_raw,
+        candidate_payload,
+        pinned_key=pinned_key,
+        previous_partition=previous_partition,
+        candidate_partition=candidate_partition,
+    )
+    frozen_candidate = json.loads(continuity.candidate_payload_json)
+    if (
+        frozen_candidate["archive_cursor"] != archive_cursor
+        or frozen_candidate["archive_head_sha256"] != archive_head_sha256
+    ):
+        raise QueueUnavailable("archive evidence differs from continuity proposal")
+
+    rebuilt = build_successor_payload_from_verified_replica(
+        current,
+        namespace=current.payload["namespace"],
+        binding=current.payload["binding"],
+        key_epoch=current.payload["key_epoch"],
+        index_audit=index_audit,
+        archive_cursor=archive_cursor,
+        archive_head_sha256=archive_head_sha256,
+        replica=replica,
+    )
+    rebuilt_json = _canonical(rebuilt)
+    if rebuilt_json != continuity.candidate_payload_json:
+        raise QueueUnavailable(
+            "replica-bound checkpoint differs from exact continuity proposal"
+        )
+    return VerifiedReplicaSuccessor(
+        continuity=continuity,
+        payload_json=rebuilt_json,
+        payload_sha256=hashlib.sha256(rebuilt_json).hexdigest(),
     )
