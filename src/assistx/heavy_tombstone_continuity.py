@@ -575,3 +575,210 @@ def verify_staging_replica_handoff(
         replica_receipt_sha256=proposed["replica_receipt_sha256"],
         manifest_sha256=proposed["cold_manifest_sha256"],
     )
+
+
+@dataclass(frozen=True)
+class InboxArchiveProjectionEvidence:
+    payload_sha256: str
+    archive_cursor: int
+    retention_cursor: int
+    projected_keys: int
+    namespace: str
+
+
+def verify_inbox_archive_projection(
+    archive_reader: GraphArchiveReader,
+    candidate_payload: Mapping[str, Any],
+    *,
+    inbox_binding: str,
+    inbox_key: bytes,
+    delivery_destination: str,
+    scratch_root: Path,
+    max_keys: int,
+) -> InboxArchiveProjectionEvidence:
+    """Re-derive inbox replay tombstones from the authenticated graph archive.
+
+    The archive is downstream of GraphDelivery, so its transport key is not the
+    inbox key. The caller must provide the separately custodied inbox key and
+    binding. Their relationship to this archive is checked by recomputing the
+    delivery binding from the archive reader's source key and destination.
+    Only the inbox's retired-event and retired-terminal-task indexes are
+    supported. This proves archive projection, not source completeness or
+    independent key custody.
+    """
+    from .heavy_graph_delivery import _mac as delivery_mac
+    from .heavy_graph_inbox import ExecutionProjectionInbox, _FINAL_STATUSES
+
+    candidate = _validate_payload(json.loads(_canonical(dict(candidate_payload))))
+    if (
+        not isinstance(archive_reader, GraphArchiveReader)
+        or candidate["namespace"] not in ("inbox_retired_event", "inbox_retired_task")
+        or not isinstance(inbox_binding, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", inbox_binding)
+        or candidate["binding"] != inbox_binding
+        or type(inbox_key) is not bytes
+        or len(inbox_key) < 32
+        or hmac.compare_digest(inbox_key, archive_reader.source_key)
+        or not isinstance(delivery_destination, str)
+        or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", delivery_destination) is None
+        or delivery_mac(
+            archive_reader.source_key,
+            "heavy-delivery-binding.v1",
+            {"source": inbox_binding, "destination": delivery_destination},
+        ) != archive_reader.source_binding
+    ):
+        raise QueueUnavailable("inbox archive projection identity mismatch")
+    if (
+        type(max_keys) is not int
+        or max_keys < 0
+        or candidate["tombstone_count"] > max_keys
+    ):
+        raise QueueUnavailable("inbox archive projection key limit exceeded")
+    root = Path(scratch_root)
+    try:
+        info = root.lstat()
+    except OSError as exc:
+        raise QueueUnavailable("inbox archive projection scratch unavailable") from exc
+    if (
+        not root.is_absolute()
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_mode & 0o077
+    ):
+        raise QueueUnavailable("inbox archive projection scratch custody invalid")
+
+    event_index_key = hmac.new(
+        inbox_key,
+        b"heavy-inbox-retired-event-index.v1\0" + bytes.fromhex(inbox_binding),
+        hashlib.sha256,
+    ).digest()
+    task_index_key = hmac.new(
+        inbox_key,
+        b"heavy-inbox-task-index.v1\0" + bytes.fromhex(inbox_binding),
+        hashlib.sha256,
+    ).digest()
+
+    def retired_event_key(event_id: str) -> bytes:
+        if not isinstance(event_id, str) or re.fullmatch(r"[0-9a-f]{64}", event_id) is None:
+            raise QueueUnavailable("invalid archived inbox event identity")
+        return hmac.new(
+            event_index_key,
+            b"heavy-inbox-retired-event.v1\0" + bytes.fromhex(event_id),
+            hashlib.sha256,
+        ).digest()
+
+    def retired_task_key(task_ref: str) -> bytes:
+        if not isinstance(task_ref, str) or re.fullmatch(r"[0-9a-f]{64}", task_ref) is None:
+            raise QueueUnavailable("invalid archived inbox task identity")
+        return hmac.new(
+            task_index_key,
+            b"heavy-inbox-task.v1\0" + bytes.fromhex(task_ref),
+            hashlib.sha256,
+        ).digest()
+
+    cursor = 0
+    head = "0" * 64
+    boundary_seen = candidate["retention_cursor"] == 0
+    count = 0
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="assistx-inbox-archive-proof-", dir=root
+        ) as work:
+            conn = sqlite3.connect(Path(work) / "keys.sqlite")
+            try:
+                conn.execute("PRAGMA cache_size=-8192")
+                conn.execute("PRAGMA temp_store=FILE")
+                conn.execute("CREATE TABLE keys (key BLOB PRIMARY KEY) WITHOUT ROWID")
+                for batches in archive_reader.segments():
+                    segment = archive_reader._payload(cursor, head, batches)
+                    for batch in batches:
+                        for event in batch["payload"]["events"]:
+                            ExecutionProjectionInbox._event(event)
+                            cursor += 1
+                            if cursor > candidate["retention_cursor"]:
+                                continue
+                            if candidate["namespace"] == "inbox_retired_event":
+                                keys = (retired_event_key(event["event_id"]),)
+                            elif event["status"] in _FINAL_STATUSES:
+                                keys = (retired_task_key(event["task_ref"]),)
+                            else:
+                                keys = ()
+                            for key in keys:
+                                count += 1
+                                if count > max_keys or count > candidate["tombstone_count"]:
+                                    raise QueueUnavailable(
+                                        "inbox archive projection exceeds committed key limit"
+                                    )
+                                try:
+                                    conn.execute("INSERT INTO keys VALUES(?)", (key,))
+                                except sqlite3.IntegrityError as exc:
+                                    raise QueueUnavailable(
+                                        "duplicate inbox archive tombstone identity"
+                                    ) from exc
+                    head = hashlib.sha256(
+                        _archive_canonical({
+                            "payload": segment,
+                            "mac": _mac(
+                                archive_reader.key,
+                                "heavy-archive-segment.v1",
+                                segment,
+                            ),
+                        }).encode()
+                    ).hexdigest()
+                    cursor = segment["through"]
+                    if cursor == candidate["retention_cursor"]:
+                        if head != candidate["retention_head_sha256"]:
+                            raise QueueUnavailable(
+                                "inbox archive projection retention boundary mismatch"
+                            )
+                        boundary_seen = True
+                if (
+                    not boundary_seen
+                    or (cursor, head)
+                    != (candidate["archive_cursor"], candidate["archive_head_sha256"])
+                ):
+                    raise QueueUnavailable(
+                        "inbox archive projection sealed archive boundary mismatch"
+                    )
+                if count != candidate["tombstone_count"]:
+                    raise QueueUnavailable("inbox archive projection key count mismatch")
+                conn.commit()
+
+                def partition_reader(partition: int) -> Iterator[bytes]:
+                    lower = bytes((partition,)) + b"\0" * 31
+                    if partition < 255:
+                        upper = bytes((partition + 1,)) + b"\0" * 31
+                        rows = conn.execute(
+                            "SELECT key FROM keys WHERE key>=? AND key<? ORDER BY key",
+                            (lower, upper),
+                        )
+                    else:
+                        rows = conn.execute(
+                            "SELECT key FROM keys WHERE key>=? ORDER BY key",
+                            (lower,),
+                        )
+                    try:
+                        for row in rows:
+                            yield row[0]
+                    finally:
+                        rows.close()
+
+                for partition in range(256):
+                    for _ in _verified_partition(partition_reader, partition, candidate):
+                        pass
+            finally:
+                conn.close()
+    except QueueUnavailable:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        raise QueueUnavailable(
+            "inbox archive projection unavailable or duplicate key"
+        ) from exc
+
+    return InboxArchiveProjectionEvidence(
+        payload_sha256=hashlib.sha256(_canonical(candidate)).hexdigest(),
+        archive_cursor=cursor,
+        retention_cursor=candidate["retention_cursor"],
+        projected_keys=count,
+        namespace=candidate["namespace"],
+    )
