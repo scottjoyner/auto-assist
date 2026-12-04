@@ -274,7 +274,8 @@ def test_deployment_templates_enforce_dedicated_tpm_and_proxy_boundaries():
     assert "/dev/tpmrm0 rw" in apparmor
     assert "deny /dev/tpm0 rw" in apparmor
     assert "unix (accept, send, receive) type=stream" in apparmor
-    assert "/usr/bin/tpm2_createek rix" in apparmor
+    assert "/{usr/,}bin/tpm2_createek rix" in apparmor
+    assert "/{usr/,}sbin/tpm2_createek rix" in apparmor
     assert "deny /var/lib/assistx-anchor/private/** w" in apparmor
     assert "g assistx-tpm" in sysusers and "g assistx-anchor-proxy" in sysusers
     assert "ssl_verify_client on" in nginx

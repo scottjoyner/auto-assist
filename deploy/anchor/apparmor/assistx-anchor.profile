@@ -10,11 +10,16 @@ profile assistx-anchor flags=(attach_disconnected,mediate_deleted) {
   /opt/assistx/auto-assist/src/** r,
 
   # Only the TPM2 tools used by the adapter; children inherit this profile.
-  /usr/bin/tpm2_createek rix,
-  /usr/bin/tpm2_nvreadpublic rix,
-  /usr/bin/tpm2_nvread rix,
-  /usr/bin/tpm2_nvincrement rix,
-  /usr/bin/tpm2_nvextend rix,
+  /{usr/,}bin/tpm2_createek rix,
+  /{usr/,}bin/tpm2_nvreadpublic rix,
+  /{usr/,}bin/tpm2_nvread rix,
+  /{usr/,}bin/tpm2_nvincrement rix,
+  /{usr/,}bin/tpm2_nvextend rix,
+  /{usr/,}sbin/tpm2_createek rix,
+  /{usr/,}sbin/tpm2_nvreadpublic rix,
+  /{usr/,}sbin/tpm2_nvread rix,
+  /{usr/,}sbin/tpm2_nvincrement rix,
+  /{usr/,}sbin/tpm2_nvextend rix,
 
   # Root-managed, read-only trust configuration.
   /etc/assistx-anchor/ r,
