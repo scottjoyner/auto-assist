@@ -243,6 +243,7 @@ def test_deployment_templates_enforce_dedicated_tpm_and_proxy_boundaries():
     unit = (root / "systemd" / "assistx-anchor.service").read_text()
     socket_unit = (root / "systemd" / "assistx-anchor.socket").read_text()
     udev = (root / "udev" / "70-assistx-anchor-tpm.rules").read_text()
+    apparmor = (root / "apparmor" / "assistx-anchor.profile").read_text()
     sysusers = (root / "sysusers.d" / "assistx-anchor.conf").read_text()
     nginx = (root / "nginx" / "assistx-anchor.conf.example").read_text()
     config_example = json.loads((root / "config" / "anchor.json.example").read_text())
@@ -252,6 +253,8 @@ def test_deployment_templates_enforce_dedicated_tpm_and_proxy_boundaries():
         "Group=assistx-anchor",
         "RefuseManualStart=yes",
         "SupplementaryGroups=assistx-tpm",
+        "AppArmorProfile=assistx-anchor",
+        "Environment=PYTHONDONTWRITEBYTECODE=1",
         "PrivateDevices=no",
         "DevicePolicy=closed",
         "DeviceAllow=/dev/tpmrm0 rw",
@@ -267,6 +270,11 @@ def test_deployment_templates_enforce_dedicated_tpm_and_proxy_boundaries():
     assert "SocketMode=0660" in socket_unit
     assert 'SUBSYSTEM=="tpmrm", KERNEL=="tpmrm0", GROUP="assistx-tpm", MODE="0660"' in udev
     assert 'KERNEL=="tpm0"' not in udev
+    assert "/dev/tpmrm0 rw" in apparmor
+    assert "deny /dev/tpm0 rw" in apparmor
+    assert "unix (accept, send, receive) type=stream" in apparmor
+    assert "/usr/bin/tpm2_createek rix" in apparmor
+    assert "deny /var/lib/assistx-anchor/private/** w" in apparmor
     assert "g assistx-tpm" in sysusers and "g assistx-anchor-proxy" in sysusers
     assert "ssl_verify_client on" in nginx
     assert "$ssl_client_escaped_cert" in nginx and "$ssl_client_verify" in nginx

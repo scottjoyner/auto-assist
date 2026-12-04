@@ -18,6 +18,11 @@ has been copied into `/etc`, `/usr/lib`, `/run`, or `/var/lib` on the live host.
   `assistx-anchor:assistx-anchor-proxy`. Add the reverse-proxy account (for
   example `www-data`) to `assistx-anchor-proxy`; do not expose the Python server
   on a TCP listener.
+- The dedicated AppArmor profile allows the service Python runtime and only the
+  five TPM tools used by the adapter, restricts writes to anchor state/temp
+  paths, keeps the private key/auth directory read-only, allows `/dev/tpmrm0`,
+  and explicitly denies `/dev/tpm0`. It permits AF_UNIX stream acceptance only;
+  systemd independently denies IP address families.
 - Nginx terminates mTLS, requires a client certificate, and overwrites both
   identity headers. The app independently parses the forwarded certificate
   and compares its SHA-256 fingerprint with the root-managed pin. The app also
@@ -58,28 +63,32 @@ The service account cannot edit this file.
    `systemd-tmpfiles --create`, reload udev rules, and trigger only the `tpmrm`
    subsystem. Inspect the resulting `/dev/tpmrm0` owner/group/mode before any
    service start.
-4. Add the reverse-proxy account to `assistx-anchor-proxy`, then restart the
+4. Install the AppArmor profile as `/etc/apparmor.d/assistx-anchor` and load it
+   with `apparmor_parser -r /etc/apparmor.d/assistx-anchor` before starting the
+   service. The unit explicitly selects this profile and fails closed if it is
+   unavailable. It permits `/dev/tpmrm0` but denies `/dev/tpm0`.
+5. Add the reverse-proxy account to `assistx-anchor-proxy`, then restart the
    proxy. Install and review the Nginx server block, TLS server certificate and
    a dedicated client CA that issues only the intended witness client identity.
-5. Create `/etc/assistx-anchor/anchor.json` as `root:assistx-anchor` mode `0640`.
+6. Create `/etc/assistx-anchor/anchor.json` as `root:assistx-anchor` mode `0640`.
    Run the preflight in `identify` mode, verify its EK SPKI SHA-256 against the
    manufacturer EK certificate or independent hardware inventory, then pin
    that value in config. Replace every other placeholder with independently
    verified values. Keep `tpm_advancement_authorized` false.
-6. Provision the service-owned private key and owner-auth files in
+7. Provision the service-owned private key and owner-auth files in
    `/var/lib/assistx-anchor/private` with mode `0600`; verify the parent is
    `assistx-anchor:assistx-anchor` mode `0700`. Do not put the TPM owner auth in
    environment variables, command-line arguments, backups, or logs.
-7. Complete the read-only TPM inventory and authenticated initial-value
+8. Complete the read-only TPM inventory and authenticated initial-value
    preflight. Confirm the pinned nonzero genesis digest and the approved
    counter/extend handles. Do not enable service advancement merely because the
    preflight passes.
-8. Enable `assistx-anchor.socket` only after the config, database, keys, TLS
-   boundary, and udev result have been independently reviewed. Confirm the
-   backend socket is absent from all TCP listeners and is accessible only to
-   the proxy group.
-9. Keep advancement disabled until an explicit operator approval authorizes
-   persistent TPM increments/extensions. Production retention remains HOLD.
+9. Enable `assistx-anchor.socket` only after the config, database, keys, TLS
+   boundary, AppArmor profile and udev result have been independently reviewed.
+   Confirm the backend socket is absent from all TCP listeners and is
+   accessible only to the proxy group.
+10. Keep advancement disabled until an explicit operator approval authorizes
+    persistent TPM increments/extensions. Production retention remains HOLD.
 
 The current X1-370 device reports `/dev/tpmrm0` as `0660 nobody:nogroup`, and
 its ACL grants read/write to that group; the Fleet Commander process is already

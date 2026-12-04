@@ -14,9 +14,11 @@ Type=simple
 User=assistx-anchor
 Group=assistx-anchor
 SupplementaryGroups=assistx-tpm
+AppArmorProfile=assistx-anchor
 WorkingDirectory=/opt/assistx/auto-assist
 Environment=PYTHONPATH=/opt/assistx/auto-assist/src
 Environment=ASSISTX_ANCHOR_CONFIG=/etc/assistx-anchor/anchor.json
+Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/opt/assistx/auto-assist/venv/bin/python -m assistx.heavy_tombstone_anchor_service
 Restart=on-failure
 RestartSec=5
