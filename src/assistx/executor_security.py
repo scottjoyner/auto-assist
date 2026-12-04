@@ -223,7 +223,10 @@ def _mobile_claim_scope(task: Mapping[str, Any], payload: dict[str, Any], genera
     resolved = _resolve_mobile_model_handle(projection, handle)
     if not resolved or resolved.get("artifact_fingerprint") != fingerprint:
         raise ExecutorTokenError("mobile artifact is not currently admitted")
-    return {"model_handle": handle, "artifact_fingerprint": fingerprint}
+    from .mobile_request_digest import WIRE_FIELDS, mobile_request_digest
+    wire = {key: payload[key] for key in WIRE_FIELDS if key in payload}
+    return {"model_handle": handle, "artifact_fingerprint": fingerprint,
+            "request_sha256": mobile_request_digest(wire)}
 
 
 def _bearer(headers: list[tuple[bytes, bytes]]) -> str:
