@@ -513,6 +513,14 @@ or persistent objects were created. This simulator test validates the
 `/dev/tpmrm0` resource-manager cleanup check above. Results are preserved in
 the evidence JSON under `software_tpm_owner_auth_integration`.
 
+The bootstrap order matters because the TPM-anchored witness requires a
+non-empty owner authorization and a separately provisioned TPM NV guard. The
+first encrypted backup must therefore be created and restore-tested with the
+explicit local-only qualification flag; it is not yet protected against
+whole-disk rollback. After the owner-auth ceremony and separate witness
+provisioning, anchor that exact first generation before treating the backup
+history as rollback-protected.
+
 The two-stage operator invocation is deliberately not executed by this PR:
 
 ```sh
@@ -524,22 +532,39 @@ sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py backup \
   --directory /mnt/assistx-backup-audit-ro/assistx-witness-backup \
   --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
   --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
-  --confirm-removable-backup ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB
+  --confirm-removable-backup ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB \
+  --allow-local-only
 # Unmount and physically disconnect the drive. Reconnect and mount it
 # read-only, then verify the encrypted backup before changing the TPM.
 sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py verify \
   --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.gpg \
   --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
-  --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5
+  --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
+  --allow-local-only
 sudo python3 scripts/set_graph_checkpoint_tpm_owner_auth.py set \
   --confirm-owner-auth-change SET-EMPTY-OWNER-AUTH-ON-DEATHSTAR \
   --confirm-offline-backup OFFLINE-BACKUP-VERIFIED
+# Only after the independent TPM-guarded witness is provisioned, register
+# the immutable scope, install its mTLS client config, then anchor generation 1.
+sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py anchor \
+  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.gpg \
+  --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
+  --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
+  --witness-config /etc/assistx-witness/owner-auth-backup-witness.json \
+  --confirm-witness-anchor ANCHOR-OWNER-AUTH-BACKUP-GENERATION
+# Future verification and restoration require the TPM-anchored witness config.
+sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py verify \
+  --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.gpg \
+  --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
+  --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
+  --witness-config /etc/assistx-witness/owner-auth-backup-witness.json
 # If the local owner-auth file is later lost, restore it without overwriting.
 sudo python3 scripts/backup_graph_checkpoint_tpm_owner_auth.py restore \
   --backup-file /mnt/assistx-backup-audit-ro/assistx-witness-backup/deathstar-owner-auth.gpg \
   --expected-device-serial Seagate_Ultra_Slim_MT_NA95EK0P-0:0 \
   --expected-filesystem-uuid 7d918e0b-d116-4349-9961-2250df6657b5 \
-  --confirm-restore-owner-auth RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP
+  --confirm-restore-owner-auth RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP \
+  --witness-config /etc/assistx-witness/owner-auth-backup-witness.json
 ```
 
 No owner credential has been generated and no TPM hierarchy authorization has
