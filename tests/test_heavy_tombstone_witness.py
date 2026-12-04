@@ -869,20 +869,27 @@ def test_verified_replica_successor_rejects_growth_that_replaces_old_key(
         tmp_path,
         cold_root,
         "replacement",
-        [replacement_a, replacement_b],
+        [old_key, replacement_a, replacement_b],
     )
     replica = _build_replica_for_cold(
         tmp_path, second, "b" * 32
     )
-    proposed = build_successor_payload_from_verified_replica(
+
+    # Model a compromised/corrupt candidate audit that substitutes two new
+    # keys for the old key while claiming the real replica receipt and the
+    # real next manifest generation. The cold snapshot itself remains intact.
+    substituted_audit = audit_for([replacement_a, replacement_b])
+    substituted_audit["manifest_generation"] = second_audit["manifest_generation"]
+    substituted_audit["manifest_sha256"] = second_audit["manifest_sha256"]
+    proposed = build_successor_payload(
         verify_signed_receipt(witness.latest, pinned_key=pinned),
         namespace=NAMESPACE,
         binding=BINDING,
         key_epoch=KEY_EPOCH,
-        index_audit=second_audit,
+        index_audit=substituted_audit,
         archive_cursor=10,
         archive_head_sha256="34" * 32,
-        replica=replica,
+        replica_receipt_sha256=replica.receipt_sha256,
     )
 
     # The ordinary monotonic builder accepts net growth; the combined handoff
@@ -894,7 +901,9 @@ def test_verified_replica_successor_rejects_growth_that_replaces_old_key(
             proposed,
             pinned_key=pinned,
             previous_partition=first.iter_partition,
-            candidate_partition=second.iter_partition,
+            candidate_partition=partition_reader(
+                [replacement_a, replacement_b]
+            ),
             index_audit=second_audit,
             archive_cursor=10,
             archive_head_sha256="34" * 32,
