@@ -12,12 +12,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src"))
 
 from assistx.owner_auth_backup_witness import (
+    ZERO_DIGEST,
     OwnerAuthBackupWitness,
     OwnerAuthBackupWitnessHold,
-    ZERO_DIGEST,
     build_identity_sha256,
 )
-
 
 IDENTITY = "a" * 64
 
@@ -244,6 +243,34 @@ def test_root_file_reader_rejects_symlink_and_group_writable_file(tmp_path, monk
 
 
 
+def test_root_directory_chain_accepts_sticky_ancestor_owned_by_untrusted_user(
+    tmp_path, monkeypatch,
+):
+    import assistx.owner_auth_backup_witness as witness_module
+
+    _pretend_root_owned_directory_chain(monkeypatch)
+    original_lstat = Path.lstat
+
+    def sticky_untrusted_lstat(path):
+        info = original_lstat(path)
+        if path == tmp_path:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o1777,
+                st_uid=65534,
+                st_gid=65534,
+                st_nlink=info.st_nlink,
+                st_size=info.st_size,
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", sticky_untrusted_lstat)
+    child = tmp_path / "root-owned-child"
+    child.mkdir(mode=0o700)
+    witness_module._validate_root_directory_chain(
+        child, label="test witness configuration"
+    )
+
+
 def test_root_file_reader_rejects_group_writable_parent_directory(
     tmp_path, monkeypatch,
 ):
@@ -438,6 +465,7 @@ def test_cli_requires_witness_unless_local_only_is_explicit(monkeypatch, capsys)
 
 def test_witness_identity_cli_prints_registration_digest(capsys):
     import json
+
     import backup_graph_checkpoint_tpm_owner_auth as backup
 
     rc = backup.main(["witness-identity"])
@@ -500,7 +528,7 @@ def test_anchor_refuses_unset_tpm_owner_auth_before_advancing_witness(
         "validate_removable_directory",
         lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
     )
-    monkeypatch.setattr(backup, "_read_backup_file", lambda path: b"encrypted")
+    monkeypatch.setattr(backup, "_read_backup_file", lambda path, **kwargs: b"encrypted")
     monkeypatch.setattr(backup, "decrypt_credential", lambda blob, phrase: b"X" * 32)
     monkeypatch.setattr(backup, "_read_owner_auth", lambda: b"X" * 32)
     monkeypatch.setattr(backup, "read_physical_preflight", lambda device: {"read_only": True})
@@ -545,7 +573,7 @@ def test_anchor_proves_tpm_auth_and_serializes_remote_cas_under_local_lock(
         "validate_removable_directory",
         lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
     )
-    monkeypatch.setattr(backup, "_read_backup_file", lambda path: blob)
+    monkeypatch.setattr(backup, "_read_backup_file", lambda path, **kwargs: blob)
     monkeypatch.setattr(backup, "decrypt_credential", lambda value, phrase: secret)
     monkeypatch.setattr(backup, "_read_owner_auth", lambda: secret)
     monkeypatch.setattr(backup, "read_physical_preflight", lambda device: {"qualified": True})
@@ -598,6 +626,56 @@ def test_anchor_proves_tpm_auth_and_serializes_remote_cas_under_local_lock(
     assert events == ["tpm-auth-proof", "lock", "witness-cas", "unlock"]
 
 
+def test_anchor_refuses_media_identity_change_during_tpm_proof(
+    tmp_path, monkeypatch,
+):
+    import backup_graph_checkpoint_tpm_owner_auth as backup
+
+    secret = b"X" * 32
+    blob = b"encrypted-owner-auth-backup"
+    record = generation(1, ZERO_DIGEST, "c" * 64)
+    first_media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial-1"}
+    changed_media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial-2"}
+    media_state = {"value": first_media}
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "validate_removable_directory",
+        lambda *args, **kwargs: media_state["value"],
+    )
+    monkeypatch.setattr(backup, "_read_backup_file", lambda path, **kwargs: blob)
+    monkeypatch.setattr(backup, "decrypt_credential", lambda value, phrase: secret)
+    monkeypatch.setattr(backup, "_read_owner_auth", lambda: secret)
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: {"qualified": True})
+    monkeypatch.setattr(
+        backup, "validate_deathstar_tpm_identity",
+        lambda preflight: {"owner_auth_set": True},
+    )
+
+    def change_media(candidate, env):
+        assert candidate == secret
+        media_state["value"] = changed_media
+
+    monkeypatch.setattr(backup, "verify_owner_auth_bytes_works", change_media)
+    monkeypatch.setattr(backup, "_env", lambda device: {})
+    monkeypatch.setattr(backup, "_open_backup_generation_lock", lambda: (10, 11))
+    monkeypatch.setattr(backup, "_close_backup_generation_lock", lambda *args: None)
+    monkeypatch.setattr(
+        backup, "_require_current_backup_generation_at",
+        lambda *args: record,
+    )
+
+    binding = FakeBinding()
+    witness = make_witness(binding)
+    with pytest.raises(backup.BackupHold, match="media identity changed"):
+        backup.anchor_owner_auth_backup(
+            tmp_path / backup.BACKUP_FILENAME,
+            "serial", "uuid", "test-passphrase", witness=witness,
+        )
+    assert binding.head is None
+
+
 def test_anchor_refuses_removable_backup_change_during_tpm_proof(
     tmp_path, monkeypatch,
 ):
@@ -616,7 +694,7 @@ def test_anchor_refuses_removable_backup_change_during_tpm_proof(
         lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
     )
     monkeypatch.setattr(
-        backup, "_read_backup_file", lambda path: next(reads)
+        backup, "_read_backup_file", lambda path, **kwargs: next(reads)
     )
     monkeypatch.setattr(
         backup, "decrypt_credential", lambda blob, phrase: secret

@@ -19,16 +19,27 @@ PREFLIGHT_UNIT = ROOT / "deploy/systemd/assistx-graph-checkpoint-tpm-preflight.s
 
 
 
-def _patch_tls_path_custody(monkeypatch, service_user_uid, service_user_gid):
+def _patch_tls_path_custody(
+    monkeypatch, service_user_uid, service_user_gid, *, unsafe_directory=None
+):
     original_lstat = Path.lstat
 
     def fake_lstat(path):
         info = original_lstat(path)
         if stat.S_ISDIR(info.st_mode):
+            if path == Path("/tmp"):
+                mode = info.st_mode
+                uid, gid = 65534, 65534
+            elif path == unsafe_directory:
+                mode = info.st_mode | 0o010
+                uid, gid = 0, service_user_gid
+            else:
+                mode = (info.st_mode & ~0o022) | 0o010
+                uid, gid = 0, service_user_gid
             return SimpleNamespace(
-                st_mode=info.st_mode | 0o010,
-                st_uid=0,
-                st_gid=service_user_gid,
+                st_mode=mode,
+                st_uid=uid,
+                st_gid=gid,
                 st_nlink=info.st_nlink,
                 st_size=info.st_size,
             )
@@ -86,7 +97,9 @@ def test_tls_material_rejects_group_writable_parent_and_non_private_key(
     key = parent / "server.key"
     key.write_bytes(b"private-key")
     key.chmod(0o600)
-    _patch_tls_path_custody(monkeypatch, os.geteuid(), os.getegid())
+    _patch_tls_path_custody(
+        monkeypatch, os.geteuid(), os.getegid(), unsafe_directory=parent
+    )
 
     with pytest.raises(ValueError, match="parent directory custody"):
         witness_service.validate_tls_material(

@@ -4,10 +4,10 @@ import shutil
 import socket
 import stat
 import subprocess
-from types import SimpleNamespace
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,13 +89,29 @@ def test_counter_auth_file_rejects_parent_owned_by_untrusted_account(
         TPM2ToolsNvCounter._private_auth_file(auth)
 
 
-def test_counter_auth_file_accepts_root_sticky_tmp_ancestor(tmp_path):
+def test_counter_auth_file_accepts_sticky_ancestor_owned_by_untrusted_user(
+    tmp_path, monkeypatch,
+):
     auth_dir = tmp_path / "index-auth"
     auth_dir.mkdir(mode=0o700)
     auth = auth_dir / "counter.auth"
     auth.write_bytes(b"private-index-auth")
     auth.chmod(0o600)
+    original_lstat = Path.lstat
 
+    def fake_lstat(path):
+        info = original_lstat(path)
+        if path == tmp_path:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o1777,
+                st_uid=os.geteuid() + 1,
+                st_gid=os.getegid() + 1,
+                st_nlink=info.st_nlink,
+                st_size=info.st_size,
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
     assert TPM2ToolsNvCounter._private_auth_file(auth) == auth
 
 

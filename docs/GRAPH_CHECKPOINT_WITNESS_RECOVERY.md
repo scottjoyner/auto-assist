@@ -69,7 +69,9 @@ The client verifies a signed response containing the exact scope, identity
 digest, fresh challenge, and witness head. Redirects are disabled. The service
 requires a client certificate whose SHA-256 fingerprint is explicitly
 allowlisted. It binds to one literal loopback, RFC1918, ULA, or Tailscale
-interface address; wildcard and public binds are rejected.
+interface address; wildcard and public binds are rejected. TLS path custody
+permits sticky world-writable ancestors such as `/tmp` even when they are owned
+by a dedicated system account; non-sticky writable ancestors remain rejected.
 
 The scope is registered locally on the witness host before the execution host
 can use it. Registration pins the checkpoint ID, epoch, complete identity
@@ -344,7 +346,13 @@ generation and the exact ciphertext/media identity; older, uncommitted, or
 untracked backup files are rejected. Restore checks the generation before TPM
 proof and rechecks it under the same exclusive publication lock immediately
 before the credential pathname can appear. A crash before the local record is
-durably published leaves an uncommitted backup that cannot be restored.
+durably published leaves an uncommitted backup that cannot be restored. The
+backup directory itself must remain on the same block-device filesystem as its
+qualified parent; nested mounts are rejected. Backup reads use nonblocking
+opens so a raced FIFO or special file cannot hang the operator workflow. The
+USB serial, filesystem UUID, mount identity, and exact ciphertext are
+revalidated after backup publication, after TPM proof, and immediately before
+credential publication or witness advancement.
 
 This journal detects stale removable-media copies while the local generation
 history remains intact. By itself it is not a hardware anti-rollback anchor: a

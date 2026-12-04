@@ -781,6 +781,42 @@ def test_restore_rechecks_backup_generation_under_credential_publication_lock(
 
 
 
+def test_restore_refuses_media_identity_change_after_tpm_proof(
+    tmp_path, monkeypatch, root_owned_file_metadata,
+):
+    auth_file = prepare_owner_auth_target(tmp_path, monkeypatch)
+    backup_dir = tmp_path / "usb-one" / "assistx-witness-backup"
+    backup_dir.mkdir(parents=True, mode=0o700)
+    backup_dir.chmod(0o700)
+    backup_file = backup_dir / backup.BACKUP_FILENAME
+    write_registered_backup(
+        backup_file, backup.encrypt_credential(SOURCE_CREDENTIAL, TEST_PHRASE)
+    )
+    first_media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial-1"}
+    changed_media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial-2"}
+    media_state = {"value": first_media}
+
+    monkeypatch.setattr(backup, "_check_root", lambda: None)
+    monkeypatch.setattr(backup, "_check_host", lambda: None)
+    monkeypatch.setattr(
+        backup, "validate_removable_directory",
+        lambda *args, **kwargs: media_state["value"],
+    )
+    monkeypatch.setattr(backup, "read_physical_preflight", lambda device: deathstar_preflight())
+
+    def swap_media_after_tpm_proof(secret, env):
+        media_state["value"] = changed_media
+
+    monkeypatch.setattr(
+        backup, "verify_owner_auth_bytes_works", swap_media_after_tpm_proof
+    )
+    with pytest.raises(backup.BackupHold, match="media identity changed"):
+        backup.restore_owner_auth_backup(
+            backup_file, "serial", "uuid", TEST_PHRASE
+        )
+    assert not auth_file.exists()
+
+
 def test_generation_record_refuses_ciphertext_changed_after_restore_test(
     tmp_path, monkeypatch, root_owned_file_metadata,
 ):
@@ -907,7 +943,7 @@ def test_verify_holds_generation_lock_across_local_and_remote_head_checks(
         lambda *args, **kwargs: {"filesystem": "ext4", "device_bus": "usb"},
     )
     monkeypatch.setattr(backup, "_read_owner_auth", lambda: SOURCE_CREDENTIAL)
-    monkeypatch.setattr(backup, "_read_backup_file", lambda path: b"encrypted-backup")
+    monkeypatch.setattr(backup, "_read_backup_file", lambda path, **kwargs: b"encrypted-backup")
     monkeypatch.setattr(
         backup, "decrypt_credential",
         lambda blob, passphrase: SOURCE_CREDENTIAL,
@@ -988,6 +1024,127 @@ def test_backup_file_reader_rejects_symlink(tmp_path):
     link.symlink_to(target)
     with pytest.raises(backup.BackupHold, match="symlink-free"):
         backup._read_backup_file(link)
+
+
+def test_backup_file_reader_rejects_fifo_without_blocking(tmp_path):
+    fifo = tmp_path / backup.BACKUP_FILENAME
+    os.mkfifo(fifo, 0o600)
+    with pytest.raises(backup.BackupHold, match="regular file"):
+        backup._read_backup_file(fifo)
+
+
+def test_backup_directory_rejects_nested_mount_on_another_filesystem(
+    tmp_path, monkeypatch,
+):
+    parent = tmp_path / "usb"
+    parent.mkdir()
+    directory = parent / "assistx-witness-backup"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    mount = {"filesystems": [{
+        "source": "/dev/sdd1", "fstype": "ext4",
+        "options": "ro,relatime,norecovery", "target": str(parent),
+    }]}
+
+    def fake(argv):
+        if argv[0] == "findmnt":
+            return json.dumps(mount)
+        if argv[0] == "blkid":
+            return "expected-uuid"
+        if argv[0] == "lsblk":
+            return "sdd"
+        if argv[0] == "udevadm":
+            return "ID_BUS=usb\nID_SERIAL=expected-drive"
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(backup, "_run_capture", fake)
+    original_stat = backup.os.stat
+
+    def fake_stat(path, *args, **kwargs):
+        if str(path) == "/dev/sdd1":
+            return SimpleNamespace(st_mode=stat.S_IFBLK, st_dev=1)
+        if Path(path) == directory:
+            info = original_stat(path, *args, **kwargs)
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_dev=info.st_dev + 1,
+                st_uid=info.st_uid, st_gid=info.st_gid,
+                st_nlink=info.st_nlink, st_size=info.st_size,
+                st_ino=info.st_ino,
+            )
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(backup.os, "stat", fake_stat)
+    original_lstat = Path.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        info = original_lstat(path, *args, **kwargs)
+        if path == directory:
+            return SimpleNamespace(
+                st_mode=info.st_mode, st_uid=0, st_gid=0,
+                st_nlink=info.st_nlink, st_size=info.st_size,
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    with pytest.raises(backup.BackupHold, match="nested mount"):
+        backup.validate_removable_directory(
+            directory, "expected-drive", "expected-uuid", create=False
+        )
+
+
+def test_backup_write_stays_on_pinned_media_after_mountpoint_swap(tmp_path, monkeypatch):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    displaced = directory.with_name("assistx-witness-backup.displaced")
+    backup_file = directory / backup.BACKUP_FILENAME
+    media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial"}
+    monkeypatch.setattr(backup, "validate_removable_directory", lambda *args, **kwargs: media)
+    monkeypatch.setattr(backup.os, "fchown", lambda *args: None)
+
+    directory_fd, pinned_media = backup._open_backup_media_directory(
+        directory, "serial", "uuid", expected_media=media
+    )
+    try:
+        directory.rename(displaced)
+        directory.mkdir(mode=0o700)
+        backup._write_backup_file(
+            backup_file, b"synthetic-encrypted-backup", directory_fd=directory_fd
+        )
+        assert (displaced / backup.BACKUP_FILENAME).read_bytes() == b"synthetic-encrypted-backup"
+        assert not backup_file.exists()
+        with pytest.raises(backup.BackupHold, match="directory changed while validating"):
+            backup._revalidate_backup_media_and_read(
+                backup_file, "serial", "uuid",
+                expected_media=pinned_media,
+                directory_fd=directory_fd,
+            )
+    finally:
+        os.close(directory_fd)
+
+
+def test_media_revalidation_detects_backup_directory_replacement(tmp_path, monkeypatch):
+    directory = tmp_path / "usb" / "assistx-witness-backup"
+    directory.mkdir(parents=True, mode=0o700)
+    backup_file = directory / backup.BACKUP_FILENAME
+    displaced = directory.with_name("assistx-witness-backup.displaced")
+    media = {"filesystem": "ext4", "device_bus": "usb", "device_serial": "serial"}
+    calls = []
+
+    def replace_mountpoint(path, serial, uuid, *, create):
+        calls.append((path, serial, uuid, create))
+        assert create is False
+        directory.rename(displaced)
+        directory.mkdir(mode=0o700)
+        return media
+
+    monkeypatch.setattr(backup, "validate_removable_directory", replace_mountpoint)
+    with pytest.raises(backup.BackupHold, match="directory changed while validating"):
+        backup._revalidate_backup_media_and_read(
+            backup_file, "serial", "uuid"
+        )
+    assert len(calls) == 1
+    assert displaced.is_dir()
+    assert directory.is_dir()
 
 
 def test_backup_directory_rejects_wrong_media_before_creating_directory(tmp_path, monkeypatch):

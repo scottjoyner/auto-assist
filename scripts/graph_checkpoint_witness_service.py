@@ -143,9 +143,10 @@ def validate_tls_material(
             directory = current.lstat()
             writable = bool(directory.st_mode & 0o022)
             sticky = bool(directory.st_mode & stat.S_ISVTX)
+            sticky_public_ancestor = writable and sticky
             if (
                 not stat.S_ISDIR(directory.st_mode)
-                or directory.st_uid != 0
+                or (directory.st_uid != 0 and not sticky_public_ancestor)
                 or (writable and not sticky)
                 or not can_access(
                     stat.S_IMODE(directory.st_mode),

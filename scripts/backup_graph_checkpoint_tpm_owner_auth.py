@@ -29,11 +29,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src"))
 
-from assistx.owner_auth_backup_witness import (  # noqa: E402
-    OwnerAuthBackupWitnessHold,
-    build_identity_sha256,
-    load_owner_auth_backup_witness,
-)
 from set_graph_checkpoint_tpm_owner_auth import (  # noqa: E402
     AUTH_BYTES,
     DEFAULT_AUTH_FILE,
@@ -41,16 +36,22 @@ from set_graph_checkpoint_tpm_owner_auth import (  # noqa: E402
     OWNER_AUTH_LOCK_FILENAME,
     OWNER_AUTH_TEMP_PREFIX,
     CeremonyHold,
-    _open_owner_auth_lock,
     _check_credential_directory,
     _check_host,
     _check_root,
     _env,
+    _open_owner_auth_lock,
     _publish_owner_auth_file,
     read_physical_preflight,
     validate_deathstar_tpm_identity,
     validate_owner_auth_stat,
     verify_owner_auth_bytes_works,
+)
+
+from assistx.owner_auth_backup_witness import (  # noqa: E402
+    OwnerAuthBackupWitnessHold,
+    build_identity_sha256,
+    load_owner_auth_backup_witness,
 )
 
 MAGIC = b"ASSTX-TPM-OWNER-AUTH-GPG\x01"
@@ -144,8 +145,9 @@ def validate_removable_directory(
         raise BackupHold("backup directory parent must use its canonical path")
 
     try:
+        mount_probe = directory if directory.exists() else parent
         mount_json = json.loads(_run_capture([
-            "findmnt", "--json", "--target", str(parent),
+            "findmnt", "--json", "--target", str(mount_probe),
             "--output", "SOURCE,FSTYPE,OPTIONS,TARGET",
         ]))
         mounts = mount_json.get("filesystems", [])
@@ -164,7 +166,7 @@ def validate_removable_directory(
     if (not source.startswith("/dev/") or fstype != "ext4"
             or (create and not writable) or (not create and not readable)
             or target == Path("/")
-            or not (parent == target or target in parent.parents)):
+            or not (mount_probe == target or target in mount_probe.parents)):
         requirement = "writable" if create else "readable"
         raise BackupHold(
             f"backup destination must be a {requirement} ext4 filesystem on a separate block device"
@@ -196,10 +198,13 @@ def validate_removable_directory(
     try:
         mount_stat = os.stat(target)
         parent_stat = os.stat(parent)
+        directory_stat = os.stat(directory) if directory.exists() else None
     except OSError as exc:
         raise BackupHold("backup mountpoint is unavailable") from exc
     if mount_stat.st_dev != parent_stat.st_dev:
-        raise BackupHold("backup directory is not on the identified filesystem")
+        raise BackupHold("backup directory parent is not on the identified filesystem")
+    if directory_stat is not None and directory_stat.st_dev != parent_stat.st_dev:
+        raise BackupHold("backup directory is a nested mount on a different filesystem")
 
     if directory.exists():
         info = directory.lstat()
@@ -214,6 +219,8 @@ def validate_removable_directory(
             if (not stat.S_ISDIR(created_info.st_mode) or created_info.st_uid != 0
                     or created_info.st_gid != 0 or stat.S_IMODE(created_info.st_mode) != 0o700):
                 raise BackupHold("created backup directory did not retain root-only custody")
+            if os.stat(directory).st_dev != parent_stat.st_dev:
+                raise BackupHold("created backup directory is not on the confirmed removable filesystem")
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
             try:
                 os.fsync(fd)
@@ -346,11 +353,23 @@ def decrypt_credential(blob: bytes, passphrase: str) -> bytes:
     return plaintext
 
 
-def _read_backup_file(path: Path) -> bytes:
-    if not path.is_absolute() or path.is_symlink():
+def _read_backup_file(path: Path, *, directory_fd: int | None = None) -> bytes:
+    if not path.is_absolute() or (directory_fd is None and path.is_symlink()):
         raise BackupHold("encrypted backup path must be absolute and symlink-free")
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        if directory_fd is None:
+            path_info = path.lstat()
+            if not stat.S_ISREG(path_info.st_mode):
+                raise BackupHold("encrypted backup file must be a regular file")
+            fd = os.open(path, flags)
+        else:
+            path_info = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+            if not stat.S_ISREG(path_info.st_mode):
+                raise BackupHold("encrypted backup file must be a regular file")
+            fd = os.open(path.name, flags, dir_fd=directory_fd)
+    except BackupHold:
+        raise
     except OSError as exc:
         raise BackupHold("encrypted backup file cannot be opened safely") from exc
     try:
@@ -359,6 +378,8 @@ def _read_backup_file(path: Path) -> bytes:
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
                 or info.st_size > 4096):
             raise BackupHold("encrypted backup file must be root:root mode 0600 and single-link")
+        if (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise BackupHold("encrypted backup path changed during secure open")
         data = os.read(fd, 4097)
         if len(data) != info.st_size:
             raise BackupHold("encrypted backup changed while being read")
@@ -367,38 +388,170 @@ def _read_backup_file(path: Path) -> bytes:
         os.close(fd)
 
 
-def _write_backup_file(path: Path, blob: bytes) -> None:
+def _open_backup_media_directory(
+    directory: Path,
+    expected_serial: str,
+    expected_uuid: str,
+    *,
+    expected_media: dict | None = None,
+) -> tuple[int, dict]:
+    """Open and validate one removable-media directory before any file write."""
+    try:
+        directory_fd = os.open(
+            directory,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except OSError as exc:
+        raise BackupHold("backup directory cannot be pinned for media validation") from exc
+    try:
+        pinned = os.fstat(directory_fd)
+        if not stat.S_ISDIR(pinned.st_mode):
+            raise BackupHold("backup directory is not a directory")
+        current_media = validate_removable_directory(
+            directory, expected_serial, expected_uuid, create=False
+        )
+        if expected_media is not None and current_media != expected_media:
+            raise BackupHold("removable backup media identity changed during the operation")
+        try:
+            current_path = os.stat(directory)
+        except OSError as exc:
+            raise BackupHold("backup directory path changed during media validation") from exc
+        if (current_path.st_dev, current_path.st_ino) != (pinned.st_dev, pinned.st_ino):
+            raise BackupHold("backup directory changed while validating removable media")
+        return directory_fd, current_media
+    except BaseException:
+        os.close(directory_fd)
+        raise
+
+
+def _revalidate_backup_media_and_read(
+    backup_file: Path,
+    expected_serial: str,
+    expected_uuid: str,
+    *,
+    expected_media: dict | None = None,
+    directory_fd: int | None = None,
+) -> tuple[dict, bytes]:
+    """Pin the backup directory while rechecking USB identity and ciphertext."""
+    owns_directory_fd = directory_fd is None
+    if directory_fd is None:
+        directory_fd, current_media = _open_backup_media_directory(
+            backup_file.parent,
+            expected_serial,
+            expected_uuid,
+            expected_media=expected_media,
+        )
+    else:
+        pinned = os.fstat(directory_fd)
+        if not stat.S_ISDIR(pinned.st_mode):
+            raise BackupHold("backup directory is not a directory")
+        current_media = validate_removable_directory(
+            backup_file.parent, expected_serial, expected_uuid, create=False
+        )
+        if expected_media is not None and current_media != expected_media:
+            raise BackupHold("removable backup media identity changed during the operation")
+        try:
+            current_path = os.stat(backup_file.parent)
+        except OSError as exc:
+            raise BackupHold("backup directory path changed during media revalidation") from exc
+        if (current_path.st_dev, current_path.st_ino) != (pinned.st_dev, pinned.st_ino):
+            raise BackupHold("backup directory changed while validating removable media")
+
+    try:
+        blob = _read_backup_file(backup_file, directory_fd=directory_fd)
+
+        # Recheck after the openat read. If the mountpoint was replaced while
+        # reading, the descriptor still references the original directory but
+        # the pathname now resolves elsewhere; do not accept that split view.
+        after_media = validate_removable_directory(
+            backup_file.parent, expected_serial, expected_uuid, create=False
+        )
+        try:
+            after_path = os.stat(backup_file.parent)
+        except OSError as exc:
+            raise BackupHold("backup directory disappeared during media revalidation") from exc
+        pinned = os.fstat(directory_fd)
+        if (
+            after_media != current_media
+            or (after_path.st_dev, after_path.st_ino) != (pinned.st_dev, pinned.st_ino)
+        ):
+            raise BackupHold("removable backup media changed while reading the backup")
+        return current_media, blob
+    finally:
+        if owns_directory_fd:
+            os.close(directory_fd)
+
+
+def _write_backup_file(
+    path: Path, blob: bytes, *, directory_fd: int | None = None
+) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags, 0o600)
+        if directory_fd is None:
+            fd = os.open(path, flags, 0o600)
+        else:
+            fd = os.open(path.name, flags, 0o600, dir_fd=directory_fd)
     except FileExistsError as exc:
         raise BackupHold("encrypted backup already exists; refusing overwrite") from exc
     except OSError as exc:
         raise BackupHold("cannot create encrypted backup file safely") from exc
     complete = False
     try:
-        os.fchown(fd, 0, 0)
-        os.fchmod(fd, 0o600)
-        view = memoryview(blob)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise BackupHold("short write creating encrypted backup")
-            view = view[written:]
-        os.fsync(fd)
-        complete = True
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            view = memoryview(blob)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise BackupHold("short write creating encrypted backup")
+                view = view[written:]
+            os.fsync(fd)
+            complete = True
+        except BackupHold:
+            raise
+        except OSError as exc:
+            raise BackupHold("cannot durably write encrypted backup file") from exc
     finally:
         os.close(fd)
         if not complete:
             try:
-                path.unlink()
+                if directory_fd is None:
+                    path.unlink()
+                else:
+                    os.unlink(path.name, dir_fd=directory_fd)
             except FileNotFoundError:
                 pass
-    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            except OSError as exc:
+                raise BackupHold("cannot clean incomplete encrypted backup file") from exc
+            try:
+                if directory_fd is not None:
+                    os.fsync(directory_fd)
+                else:
+                    parent_fd = os.open(
+                        path.parent,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    )
+                    try:
+                        os.fsync(parent_fd)
+                    finally:
+                        os.close(parent_fd)
+            except OSError as exc:
+                raise BackupHold("cannot durably clean incomplete encrypted backup entry") from exc
     try:
-        os.fsync(parent_fd)
-    finally:
-        os.close(parent_fd)
+        if directory_fd is not None:
+            os.fsync(directory_fd)
+        else:
+            parent_fd = os.open(
+                path.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    except OSError as exc:
+        raise BackupHold("cannot durably publish encrypted backup directory entry") from exc
 
 
 
@@ -677,11 +830,18 @@ def _record_backup_generation(
     expected_backup_sha256: str,
     *,
     witness=None,
+    expected_media: dict | None = None,
 ) -> dict:
     directory_fd, lock_fd = _open_backup_generation_lock()
     try:
         _cleanup_backup_generation_temps(directory_fd)
-        blob = _read_backup_file(backup_file)
+        if expected_media is not None:
+            _, blob = _revalidate_backup_media_and_read(
+                backup_file, expected_serial, expected_uuid,
+                expected_media=expected_media,
+            )
+        else:
+            blob = _read_backup_file(backup_file)
         backup_digest = hashlib.sha256(blob).hexdigest()
         if not hmac.compare_digest(backup_digest, expected_backup_sha256):
             raise BackupHold("encrypted backup changed after its successful restore-test")
@@ -715,12 +875,25 @@ def _record_backup_generation(
             ).hexdigest(),
         }
         _publish_backup_generation_record(directory_fd, record)
-        readback = _read_backup_file(backup_file)
+        if expected_media is not None:
+            _, readback = _revalidate_backup_media_and_read(
+                backup_file, expected_serial, expected_uuid,
+                expected_media=expected_media,
+            )
+        else:
+            readback = _read_backup_file(backup_file)
         if not hmac.compare_digest(
             hashlib.sha256(readback).hexdigest(), record["backup_sha256"]
         ):
             raise BackupHold("encrypted backup changed during generation publication")
         if witness is not None:
+            if expected_media is not None:
+                _, current_blob = _revalidate_backup_media_and_read(
+                    backup_file, expected_serial, expected_uuid,
+                    expected_media=expected_media,
+                )
+                if not hmac.compare_digest(current_blob, readback):
+                    raise BackupHold("encrypted backup changed before witness advancement")
             try:
                 witness.advance_generation(record)
             except OwnerAuthBackupWitnessHold as exc:
@@ -848,11 +1021,20 @@ def backup_owner_auth(
     secret = _read_owner_auth()
     destination = directory / BACKUP_FILENAME
     blob = encrypt_credential(secret, passphrase)
-    _write_backup_file(destination, blob)
+    directory_fd, pinned_media = _open_backup_media_directory(
+        directory, expected_serial, expected_uuid, expected_media=media
+    )
+    try:
+        _write_backup_file(destination, blob, directory_fd=directory_fd)
+        _, restored_blob = _revalidate_backup_media_and_read(
+            destination, expected_serial, expected_uuid,
+            expected_media=pinned_media, directory_fd=directory_fd,
+        )
+    finally:
+        os.close(directory_fd)
 
     # Restore-test from the bytes read back off the removable filesystem. The
     # plaintext exists only in memory and is compared without logging it.
-    restored_blob = _read_backup_file(destination)
     restored_secret = decrypt_credential(restored_blob, passphrase)
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("encrypted backup restore-test did not match the source credential")
@@ -862,6 +1044,7 @@ def backup_owner_auth(
         expected_uuid,
         hashlib.sha256(restored_blob).hexdigest(),
         witness=witness,
+        expected_media=media,
     )
     return {
         "action": "backup-owner-auth",
@@ -894,14 +1077,18 @@ def verify_owner_auth_backup(
         raise BackupHold("encrypted backup filename does not match the supported format")
     _check_root()
     _check_host()
-    media = validate_removable_directory(
-        backup_file.parent, expected_serial, expected_uuid, create=False
+    media, blob = _revalidate_backup_media_and_read(
+        backup_file, expected_serial, expected_uuid
     )
     secret = _read_owner_auth()
-    blob = _read_backup_file(backup_file)
     generation_record = _require_current_backup_generation_and_witness(
         blob, expected_serial, expected_uuid, witness
     )
+    _, current_blob = _revalidate_backup_media_and_read(
+        backup_file, expected_serial, expected_uuid, expected_media=media
+    )
+    if not hmac.compare_digest(current_blob, blob):
+        raise BackupHold("encrypted backup changed during verification")
     restored_secret = decrypt_credential(blob, passphrase)
     if not hmac.compare_digest(secret, restored_secret):
         raise BackupHold("restored credential does not match the root-only source credential")
@@ -950,10 +1137,9 @@ def restore_owner_auth_backup(
         raise BackupHold("encrypted backup filename does not match the supported format")
     _check_root()
     _check_host()
-    media = validate_removable_directory(
-        backup_file.parent, expected_serial, expected_uuid, create=False
+    media, blob = _revalidate_backup_media_and_read(
+        backup_file, expected_serial, expected_uuid
     )
-    blob = _read_backup_file(backup_file)
     secret = decrypt_credential(blob, passphrase)
     generation_record = _require_current_backup_generation_and_witness(
         blob, expected_serial, expected_uuid, witness
@@ -979,6 +1165,11 @@ def restore_owner_auth_backup(
         ) from exc
 
     def pre_publish_check(directory_fd):
+        _, current_blob = _revalidate_backup_media_and_read(
+            backup_file, expected_serial, expected_uuid, expected_media=media
+        )
+        if not hmac.compare_digest(current_blob, blob):
+            raise BackupHold("encrypted backup changed before credential publication")
         current = _require_current_backup_generation_at(
             directory_fd, blob, expected_serial, expected_uuid
         )
@@ -1055,10 +1246,9 @@ def anchor_owner_auth_backup(
         raise BackupHold("TPM-anchored witness configuration is required")
     _check_root()
     _check_host()
-    media = validate_removable_directory(
-        backup_file.parent, expected_serial, expected_uuid, create=False
+    media, blob = _revalidate_backup_media_and_read(
+        backup_file, expected_serial, expected_uuid
     )
-    blob = _read_backup_file(backup_file)
     secret = decrypt_credential(blob, passphrase)
     source_secret = _read_owner_auth()
     if not hmac.compare_digest(secret, source_secret):
@@ -1094,15 +1284,12 @@ def anchor_owner_auth_backup(
             directory_fd, blob, expected_serial, expected_uuid
         )
 
-        # The selected removable-media pathname may have changed while the TPM
-        # proof was running. Re-read the exact encrypted object under the same
-        # local serialization lock immediately before the remote witness CAS.
-        try:
-            current_blob = _read_backup_file(backup_file)
-        except BackupHold as exc:
-            raise BackupHold(
-                "encrypted backup could not be re-read after TPM proof; witness was not advanced"
-            ) from exc
+        # The selected removable-media pathname or mount may have changed
+        # while TPM proof was running. Revalidate the USB identity and reread
+        # the exact encrypted object under the local lock before remote CAS.
+        _, current_blob = _revalidate_backup_media_and_read(
+            backup_file, expected_serial, expected_uuid, expected_media=media
+        )
         if not hmac.compare_digest(current_blob, blob):
             raise BackupHold(
                 "encrypted backup changed during TPM proof; witness was not advanced"

@@ -94,11 +94,14 @@ def _validate_root_directory_chain(parent: Path, *, label: str) -> None:
             ) from exc
         writable = bool(info.st_mode & 0o022)
         sticky = bool(info.st_mode & stat.S_ISVTX)
+        sticky_public_ancestor = writable and sticky
         if (
             not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != 0
-            or info.st_gid != 0
             or (writable and not sticky)
+            or (
+                not sticky_public_ancestor
+                and (info.st_uid != 0 or info.st_gid != 0)
+            )
         ):
             raise OwnerAuthBackupWitnessHold(
                 f"{label} parent directory custody is unsafe"
