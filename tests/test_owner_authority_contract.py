@@ -101,6 +101,7 @@ class FakeTx:
                 "owner_issuer":props["owner_issuer"],
                 "owner_subject":props["owner_subject"],
                 "kind":props.get("kind"),
+                "status":props.get("status"),
                 "mobile_request_sha256":props.get("mobile_request_sha256"),
                 "mobile_wire_sha256":props.get("mobile_wire_sha256"),
             }
@@ -112,6 +113,13 @@ class FakeSession:
     def __enter__(self):return self
     def __exit__(self,*args):return False
     def run(self,query,params):
+        if "RETURN t.status AS status" in query:
+            assert "t.payload_json" not in query
+            row=self.store.rows.get(params["key"])
+            if (row and row["owner_issuer"]==params["issuer"] and row["owner_subject"]==params["subject"]
+                    and row["kind"]=="mobile_model_inference_v1" and row.get("mobile_wire_sha256") and row.get("mobile_request_sha256")):
+                return FakeResult({"status":row["status"]})
+            return FakeResult(None)
         assert "SHOW CONSTRAINTS" in query
         if self.store.constraint_type is None:return FakeResult(None)
         return FakeResult({"name":"task_owner_idempotency_unique",

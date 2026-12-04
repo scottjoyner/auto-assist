@@ -6,6 +6,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import stat
 from pathlib import Path
 import time
@@ -47,6 +48,12 @@ class MobileModelChatIn(BaseModel):
     stream: bool = True
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_tokens: int = Field(default=4096, ge=1, le=32768)
+
+
+class MobileStagedRequestIn(MobileModelChatIn):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern=r"^kmr:[0-9a-f]{32}$")
+    stream: bool = False
 
 
 def _decode_identity_header(value: str) -> str:
@@ -782,6 +789,66 @@ def register_mobile_agent_routes(
                 status_code=503,
                 detail={"error": "runtime_catalog_unavailable"},
             ) from exc
+
+    def staged_owner(request: Request, user: str) -> dict[str, str]:
+        from .owner_identity import authenticated_owner, owner_required, TaskOwnerError
+        _require_evidence_peer(request)
+        if _tailnet_identity(request) is None:
+            raise HTTPException(status_code=403, detail={"error": "tailnet_identity_required"})
+        if not owner_required() or os.getenv("KIPNERTER_MOBILE_STAGING_ENABLED", "").lower() != "true":
+            raise HTTPException(status_code=503, detail={"error": "mobile_staging_unavailable"})
+        try:
+            return authenticated_owner(request.scope, user)
+        except TaskOwnerError:
+            raise HTTPException(status_code=403, detail={"error": "verified_owner_required"}) from None
+
+    def staged_status(request_id: str, owner: dict[str, str]):
+        if not re.fullmatch(r"kmr:[0-9a-f]{32}", request_id):
+            raise HTTPException(status_code=404, detail={"error": "mobile_request_not_found"})
+        if fleet_evidence_factory is None:
+            raise HTTPException(status_code=503, detail={"error": "mobile_staging_unavailable"})
+        try:
+            status = fleet_evidence_factory().get_owned_mobile_request_status(owner=owner, request_id=request_id)
+        except Exception:
+            raise HTTPException(status_code=503, detail={"error": "mobile_staging_unavailable"}) from None
+        if status is None:
+            raise HTTPException(status_code=404, detail={"error": "mobile_request_not_found"})
+        # A terminal graph task flag does not establish a verified completion.
+        state = {"PAUSED": "staged", "READY": "queued", "CLAIMED": "running", "RUNNING": "running",
+                 "DONE": "completion_unverified", "FAILED": "failed", "CANCELLED": "cancelled"}.get(status, "hold")
+        return {"schema_version": 1, "request_id": request_id, "state": state,
+                "completion_verified": False, "execution_authorized": False}
+
+    @router.post("/api/v1/model/requests", tags=["kipnerter-mobile"], status_code=202)
+    def stage_mobile_request(body: MobileStagedRequestIn, request: Request, user: str = Depends(mobile_auth)):
+        owner = staged_owner(request, user)
+        if body.stream:
+            raise HTTPException(status_code=409, detail={"error": "staging_requires_nonstreaming"})
+        if fleet_evidence_factory is None:
+            raise HTTPException(status_code=503, detail={"error": "mobile_staging_unavailable"})
+        try:
+            resolved = _resolve_mobile_model_handle(_current_runtime_projection(), body.model_handle)
+        except Exception:
+            raise HTTPException(status_code=503, detail={"error": "runtime_projection_unavailable"}) from None
+        if resolved is None:
+            raise HTTPException(status_code=409, detail={"error": "model_handle_not_ready"})
+        payload = _mobile_model_router_payload(body, resolved, mobile_request_id=body.request_id)
+        try:
+            fleet_evidence_factory().create_owned_task(title="Mobile inference request", task_type="inference",
+                status="PAUSED", kind="mobile_model_inference_v1", required_capabilities=["llm"],
+                target_agent_id=None, priority="HIGH", payload=payload, idempotency_key=body.request_id,
+                preemptible=False, max_migrations=0, owner=owner, notify_dispatch=False)
+        except ValueError as exc:
+            if str(exc) == "mobile request id already binds a different request: NO_GO":
+                raise HTTPException(status_code=409, detail={"error": "mobile_request_conflict"}) from None
+            raise HTTPException(status_code=503, detail={"error": "mobile_staging_unavailable"}) from None
+        except Exception:
+            raise HTTPException(status_code=503, detail={"error": "mobile_staging_unavailable"}) from None
+        return JSONResponse(staged_status(body.request_id, owner), status_code=202, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/v1/model/requests/{request_id}", tags=["kipnerter-mobile"])
+    def read_mobile_request(request_id: str, request: Request, user: str = Depends(mobile_auth)):
+        return JSONResponse(staged_status(request_id, staged_owner(request, user)), headers={"Cache-Control": "no-store"})
 
     @router.post("/api/v1/model/chat/completions", tags=["kipnerter-mobile"])
     async def mobile_model_chat(
