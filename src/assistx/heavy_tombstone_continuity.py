@@ -663,10 +663,13 @@ def verify_inbox_archive_projection(
             ),
             archive_reader.source_binding,
         )
-        or (candidate["archive_cursor"], candidate["archive_head_sha256"])
-        != (archive_reader.cursor, archive_reader.head)
     ):
-        raise QueueUnavailable("inbox archive projection identity or anchor mismatch")
+        raise QueueUnavailable("inbox archive projection identity mismatch")
+    if (candidate["archive_cursor"], candidate["archive_head_sha256"]) != (
+        archive_reader.cursor,
+        archive_reader.head,
+    ):
+        raise QueueUnavailable("inbox archive projection anchor mismatch")
     if (
         type(max_keys) is not int
         or max_keys < 0
