@@ -15,6 +15,7 @@ from assistx.heavy_tombstone_witness import (
     _content_root_sha256,
     _validate_successor,
     build_successor_payload,
+    build_successor_payload_from_verified_replica,
     publish_successor,
     verify_index_audit_matches_receipt,
     verify_local_checkpoint_is_latest,
@@ -455,6 +456,7 @@ def test_witness_receipt_binds_cold_manifest_and_detects_local_manifest_rollback
     tmp_path,
 ):
     from assistx.heavy_cold_tombstone import compact_partitioned_index_to_cold
+from assistx.heavy_cold_tombstone_replica import replicate_cold_snapshot
 
     connection, index = make_cold_source(
         tmp_path / "source.db", [b"\x0b" + b"p" * 31]
@@ -691,3 +693,61 @@ def test_exact_continuity_reads_real_cold_snapshots(tmp_path):
     assert proof.added_rows == 1
     first_conn.close()
     second_conn.close()
+
+
+def test_builder_binds_actual_verified_replica_receipt_to_witness_payload(
+    tmp_path,
+):
+    keys = [b"\x11" + b"r" * 31, b"\x21" + b"s" * 31]
+    connection, index = make_cold_source(tmp_path / "source.db", keys)
+    connection.execute("BEGIN")
+    cold = compact_partitioned_index_to_cold(
+        tmp_path / "cold", index, connection, key_epoch=KEY_EPOCH
+    )
+    connection.commit()
+    audit = cold.audit()
+    connection.close()
+
+    replica_root = tmp_path / "nas"
+    replica_root.mkdir()
+    replica = replicate_cold_snapshot(
+        tmp_path / "cold",
+        replica_root,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        replica_id="6" * 32,
+    )
+    _, key, witness, _, current = setup()
+    payload = build_successor_payload_from_verified_replica(
+        current,
+        namespace=NAMESPACE,
+        binding=BINDING,
+        key_epoch=KEY_EPOCH,
+        index_audit=audit,
+        archive_cursor=10,
+        archive_head_sha256="34" * 32,
+        replica=replica,
+    )
+
+    assert payload["replica_receipt_sha256"] == replica.receipt_sha256
+    assert payload["cold_manifest_sha256"] == replica.manifest_sha256
+    assert payload["cold_manifest_generation"] == replica.manifest_generation
+    assert payload["content_root_sha256"] == replica.content_root_sha256
+
+    committed = publish_successor(witness, payload, pinned_key=key)
+    assert committed.payload["replica_receipt_sha256"] == replica.receipt_sha256
+
+    mismatched_audit = dict(audit)
+    mismatched_audit["manifest_sha256"] = "ff" * 32
+    with pytest.raises(QueueUnavailable, match="differs from cold manifest audit"):
+        build_successor_payload_from_verified_replica(
+            committed,
+            namespace=NAMESPACE,
+            binding=BINDING,
+            key_epoch=KEY_EPOCH,
+            index_audit=mismatched_audit,
+            archive_cursor=10,
+            archive_head_sha256="34" * 32,
+            replica=replica,
+        )
