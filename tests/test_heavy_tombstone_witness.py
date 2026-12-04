@@ -1468,7 +1468,7 @@ def test_inbox_archive_projection_supports_empty_retention_prefix(tmp_path, queu
     }
     evidence = verify_inbox_archive_projection(
         reader, payload, inbox_binding=inbox_source.binding,
-        inbox_key=inbox_source.key, delivery_destination=delivery.destination,
-        scratch_root=tmp_path, max_keys=0,
+        inbox_key=inbox_source.key, inbox_source_id="source1", inbox_owner="a",
+        delivery_destination=delivery.destination, scratch_root=tmp_path, max_keys=0,
     )
     assert evidence.projected_keys == 0
