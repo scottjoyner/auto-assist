@@ -391,8 +391,10 @@ the inbox key. The integrated handoff restores the actual cold replica,
 checks predecessor manifest ancestry, streams exact continuity, and
 re-derives the tombstones from authenticated archive events.
 
-At X1-370, 16 focused inbox projection/handoff cases passed; the broader
-related 12-module suite passed 169 tests in 40.05 seconds. This is synthetic
+At X1-370, 16 focused inbox projection/handoff cases passed, including
+wrong source ID, owner, inbox key, and delivery destination; the broader
+related 12-module suite passed 169 tests in 42.73 seconds at
+`b5a0647aca1e9e1401d82934cf0be6119d6be1b2`. This is synthetic
 functional qualification, not a million-key v3 inbox performance benchmark.
 Independent key custody, source completeness, external witness CAS, physical
 NAS interruption/restart qualification, and production retention remain
