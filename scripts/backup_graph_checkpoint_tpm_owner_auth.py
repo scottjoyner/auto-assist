@@ -11,13 +11,11 @@ in argv, the environment, or logs.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import getpass
 import hashlib
 import hmac
 import json
 import os
-import secrets
 import shutil
 import stat
 import subprocess
@@ -32,11 +30,14 @@ from set_graph_checkpoint_tpm_owner_auth import (  # noqa: E402
     AUTH_BYTES,
     DEFAULT_AUTH_FILE,
     EXPECTED_HOSTNAME,
+    OWNER_AUTH_LOCK_FILENAME,
+    OWNER_AUTH_TEMP_PREFIX,
     CeremonyHold,
     _check_credential_directory,
     _check_host,
     _check_root,
     _env,
+    _publish_owner_auth_file,
     read_physical_preflight,
     validate_deathstar_tpm_identity,
     validate_owner_auth_stat,
@@ -50,8 +51,8 @@ MAX_PASSPHRASE_BYTES = 1024
 ENCRYPTION_DESCRIPTION = "OpenPGP symmetric AES-256; SHA-512 S2K; MDC integrity"
 BACKUP_FILENAME = "deathstar-owner-auth.gpg"
 TPM_DEVICE = "/dev/tpmrm0"
-RESTORE_LOCK_FILENAME = ".owner.auth.lock"
-RESTORE_TEMP_PREFIX = ".owner.auth.restore."
+RESTORE_LOCK_FILENAME = OWNER_AUTH_LOCK_FILENAME
+RESTORE_TEMP_PREFIX = OWNER_AUTH_TEMP_PREFIX
 BACKUP_CONFIRMATION = "ENCRYPT-OWNER-AUTH-TO-REMOVABLE-USB"
 RESTORE_CONFIRMATION = "RESTORE-OWNER-AUTH-FROM-ENCRYPTED-BACKUP"
 
@@ -462,204 +463,18 @@ def verify_owner_auth_backup(
     }
 
 
-def _open_restore_lock(directory_fd: int) -> int:
-    try:
-        fd = os.open(
-            RESTORE_LOCK_FILENAME,
-            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
-            dir_fd=directory_fd,
-        )
-    except OSError as exc:
-        raise BackupHold("cannot open the private owner-auth restore lock") from exc
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
-                or info.st_size != 0):
-            raise BackupHold("owner-auth restore lock metadata is invalid")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise BackupHold("another owner-auth restore is already in progress") from exc
-        except OSError as exc:
-            raise BackupHold("cannot acquire the owner-auth restore lock") from exc
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _cleanup_stale_restore_temps(directory_fd: int) -> None:
-    removed = False
-    for name in os.listdir(directory_fd):
-        if not name.startswith(RESTORE_TEMP_PREFIX):
-            continue
-        suffix = name[len(RESTORE_TEMP_PREFIX):]
-        if len(suffix) != 32 or any(character not in "0123456789abcdef" for character in suffix):
-            continue
-        try:
-            fd = os.open(
-                name,
-                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=directory_fd,
-            )
-        except OSError as exc:
-            raise BackupHold("a stale owner-auth publication entry cannot be opened safely") from exc
-        try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink not in (1, 2)
-                    or info.st_size > AUTH_BYTES):
-                raise BackupHold("a stale owner-auth publication entry has unsafe metadata")
-            try:
-                target_info = os.stat(
-                    DEFAULT_AUTH_FILE.name,
-                    dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
-            except FileNotFoundError:
-                target_info = None
-            is_published_target = (
-                target_info is not None
-                and (target_info.st_dev, target_info.st_ino) == (info.st_dev, info.st_ino)
-            )
-            if (is_published_target and info.st_nlink != 2) or (
-                not is_published_target and info.st_nlink != 1
-            ):
-                raise BackupHold("a stale owner-auth publication entry has unexpected hard links")
-        finally:
-            os.close(fd)
-        try:
-            os.unlink(name, dir_fd=directory_fd)
-        except OSError as exc:
-            raise BackupHold("cannot remove a stale owner-auth publication entry") from exc
-        removed = True
-    if removed:
-        try:
-            os.fsync(directory_fd)
-        except OSError as exc:
-            raise BackupHold("cannot durably clean stale owner-auth publication entries") from exc
-
-
-def _fsync_owner_auth_file(directory_fd: int) -> None:
-    try:
-        fd = os.open(
-            DEFAULT_AUTH_FILE.name,
-            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=directory_fd,
-        )
-    except OSError as exc:
-        raise BackupHold("published owner authorization cannot be reopened safely") from exc
-    try:
-        try:
-            validate_owner_auth_stat(os.fstat(fd))
-        except CeremonyHold as exc:
-            raise BackupHold("published owner authorization metadata is invalid") from exc
-        os.fsync(fd)
-        os.fsync(directory_fd)
-    except OSError as exc:
-        raise BackupHold("cannot confirm durable owner authorization publication") from exc
-    finally:
-        os.close(fd)
-
-
 def _write_owner_auth_file(secret: bytes) -> bool:
-    """Atomically publish a TPM-proven credential; return whether a file was created."""
-    if len(secret) != AUTH_BYTES:
-        raise BackupHold("restored owner authorization must be exactly 32 bytes")
+    """Use the same atomic publisher as initial credential generation."""
     try:
-        _check_credential_directory(create=True)
-        directory_fd = os.open(
-            DEFAULT_AUTH_FILE.parent,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        return _publish_owner_auth_file(
+            secret,
+            allow_matching_existing=True,
+            auth_file=DEFAULT_AUTH_FILE,
+            check_directory=_check_credential_directory,
+            hold_type=BackupHold,
         )
-    except (CeremonyHold, OSError) as exc:
-        raise BackupHold("cannot establish the root-only owner authorization directory") from exc
-
-    lock_fd = None
-    try:
-        lock_fd = _open_restore_lock(directory_fd)
-        _cleanup_stale_restore_temps(directory_fd)
-
-        try:
-            DEFAULT_AUTH_FILE.lstat()
-        except FileNotFoundError:
-            existing = None
-        except OSError as exc:
-            raise BackupHold("owner authorization path cannot be inspected safely") from exc
-        else:
-            existing = _read_owner_auth()
-            if not hmac.compare_digest(secret, existing):
-                raise BackupHold(
-                    "owner authorization file already exists; refusing overwrite because contents differ"
-                )
-            _fsync_owner_auth_file(directory_fd)
-            return False
-
-        temp_name = RESTORE_TEMP_PREFIX + secrets.token_hex(16)
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
-        try:
-            fd = os.open(temp_name, flags, 0o600, dir_fd=directory_fd)
-        except OSError as exc:
-            raise BackupHold("cannot create a private owner-auth publication file") from exc
-        try:
-            os.fchown(fd, 0, 0)
-            os.fchmod(fd, 0o600)
-            view = memoryview(secret)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    raise BackupHold("short write staging owner authorization")
-                view = view[written:]
-            os.fsync(fd)
-            try:
-                validate_owner_auth_stat(os.fstat(fd))
-            except CeremonyHold as exc:
-                raise BackupHold("staged owner authorization metadata is invalid") from exc
-            if not hmac.compare_digest(os.pread(fd, AUTH_BYTES + 1, 0), secret):
-                raise BackupHold("staged owner authorization failed its pre-publication readback")
-            try:
-                os.link(
-                    temp_name,
-                    DEFAULT_AUTH_FILE.name,
-                    src_dir_fd=directory_fd,
-                    dst_dir_fd=directory_fd,
-                    follow_symlinks=False,
-                )
-            except FileExistsError as exc:
-                raise BackupHold("owner authorization appeared during restore; refusing overwrite") from exc
-            os.fsync(directory_fd)
-            os.unlink(temp_name, dir_fd=directory_fd)
-            temp_name = ""
-            os.fsync(directory_fd)
-            return True
-        except BackupHold:
-            raise
-        except OSError as exc:
-            raise BackupHold("cannot durably publish the verified owner authorization") from exc
-        finally:
-            if temp_name:
-                try:
-                    os.unlink(temp_name, dir_fd=directory_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    # A later locked restore will validate and remove this
-                    # private orphan before considering the published path.
-                    pass
-            os.close(fd)
-    except BackupHold:
-        raise
-    except OSError as exc:
-        raise BackupHold("cannot safely inspect or publish the owner authorization") from exc
-    finally:
-        if lock_fd is not None:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
-        os.close(directory_fd)
+    except CeremonyHold as exc:
+        raise BackupHold(str(exc)) from exc
 
 
 def restore_owner_auth_backup(

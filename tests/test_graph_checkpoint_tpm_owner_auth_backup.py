@@ -374,7 +374,7 @@ def test_restore_no_replace_link_wins_race_without_overwriting_new_file(
         return original_link(source, destination, **kwargs)
 
     monkeypatch.setattr(backup.os, "link", create_racing_target)
-    with pytest.raises(backup.BackupHold, match="appeared during restore"):
+    with pytest.raises(backup.BackupHold, match="appeared during publication"):
         backup._write_owner_auth_file(SOURCE_CREDENTIAL)
     assert auth_file.read_bytes() == b"Y" * backup.AUTH_BYTES
 

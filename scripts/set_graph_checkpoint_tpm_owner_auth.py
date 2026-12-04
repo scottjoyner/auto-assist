@@ -11,6 +11,8 @@ never defines or modifies NV, and never installs a service.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hmac
 import json
 import os
 import platform
@@ -48,6 +50,9 @@ AUTH_BYTES = 32
 GENERATE_CONFIRMATION = "CREATE-ROOT-ONLY-OWNER-AUTH"
 SET_CONFIRMATION = "SET-EMPTY-OWNER-AUTH-ON-DEATHSTAR"
 BACKUP_CONFIRMATION = "OFFLINE-BACKUP-VERIFIED"
+OWNER_AUTH_LOCK_FILENAME = ".owner.auth.lock"
+OWNER_AUTH_TEMP_PREFIX = ".owner.auth.publish."
+OWNER_AUTH_LEGACY_TEMP_PREFIXES = (".owner.auth.restore.",)
 
 
 class CeremonyHold(RuntimeError):
@@ -106,45 +111,8 @@ def _check_credential_directory(*, create: bool) -> None:
 def generate_owner_auth_file() -> dict:
     _check_root()
     _check_host()
-    _check_credential_directory(create=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
-    try:
-        fd = os.open(DEFAULT_AUTH_FILE, flags, 0o600)
-    except FileExistsError as exc:
-        raise CeremonyHold("owner authorization file already exists; refusing overwrite") from exc
-    except OSError as exc:
-        raise CeremonyHold("cannot create owner authorization file safely") from exc
-
-    created = False
-    try:
-        os.fchown(fd, 0, 0)
-        os.fchmod(fd, 0o600)
-        secret = secrets.token_bytes(AUTH_BYTES)
-        view = memoryview(secret)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise CeremonyHold("short write creating owner authorization file")
-            view = view[written:]
-        os.fsync(fd)
-        created = True
-    finally:
-        os.close(fd)
-        if not created:
-            try:
-                DEFAULT_AUTH_FILE.unlink()
-            except FileNotFoundError:
-                pass
-
-    directory_fd = os.open(
-        DEFAULT_AUTH_FILE.parent,
-        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
-    )
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
-
+    secret = secrets.token_bytes(AUTH_BYTES)
+    _publish_owner_auth_file(secret)
     return {
         "action": "generate-owner-auth",
         "status": "PASS",
@@ -156,6 +124,8 @@ def generate_owner_auth_file() -> dict:
         "directory_owner": "root:root",
         "directory_mode": "0700",
         "overwrite": False,
+        "credential_publication": "fsynced same-directory temporary plus atomic no-replace hard link",
+        "credential_lock": "exclusive flock",
         "secret_contents_recorded": False,
     }
 
@@ -167,6 +137,246 @@ def validate_owner_auth_stat(info) -> None:
         raise CeremonyHold(
             "owner authorization file must be root:root, mode 0600, single-link, exactly 32 bytes"
         )
+
+
+def _open_owner_auth_lock(directory_fd: int, hold_type: type[Exception]) -> int:
+    try:
+        fd = os.open(
+            OWNER_AUTH_LOCK_FILENAME,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory_fd,
+        )
+    except OSError as exc:
+        raise hold_type("cannot open the private owner-auth publication lock") from exc
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size != 0):
+            raise hold_type("owner-auth publication lock metadata is invalid")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise hold_type("another owner-auth publication is already in progress") from exc
+        except OSError as exc:
+            raise hold_type("cannot acquire the owner-auth publication lock") from exc
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _cleanup_stale_owner_auth_temps(
+    directory_fd: int, auth_name: str, hold_type: type[Exception]
+) -> None:
+    removed = False
+    prefixes = (OWNER_AUTH_TEMP_PREFIX, *OWNER_AUTH_LEGACY_TEMP_PREFIXES)
+    for name in os.listdir(directory_fd):
+        prefix = next((item for item in prefixes if name.startswith(item)), None)
+        if prefix is None:
+            continue
+        suffix = name[len(prefix):]
+        if len(suffix) != 32 or any(character not in "0123456789abcdef" for character in suffix):
+            raise hold_type("a stale owner-auth publication entry has an invalid name")
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory_fd,
+            )
+        except OSError as exc:
+            raise hold_type("a stale owner-auth publication entry cannot be opened safely") from exc
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink not in (1, 2)
+                    or info.st_size > AUTH_BYTES):
+                raise hold_type("a stale owner-auth publication entry has unsafe metadata")
+            try:
+                target_info = os.stat(auth_name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                target_info = None
+            is_published_target = (
+                target_info is not None
+                and (target_info.st_dev, target_info.st_ino) == (info.st_dev, info.st_ino)
+            )
+            if (is_published_target and info.st_nlink != 2) or (
+                not is_published_target and info.st_nlink != 1
+            ):
+                raise hold_type("a stale owner-auth publication entry has unexpected hard links")
+        finally:
+            os.close(fd)
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        except OSError as exc:
+            raise hold_type("cannot remove a stale owner-auth publication entry") from exc
+        removed = True
+    if removed:
+        try:
+            os.fsync(directory_fd)
+        except OSError as exc:
+            raise hold_type("cannot durably clean stale owner-auth publication entries") from exc
+
+
+def _read_owner_auth_at(
+    directory_fd: int, auth_name: str, hold_type: type[Exception]
+) -> bytes:
+    try:
+        path_info = os.stat(auth_name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise hold_type("owner authorization path cannot be inspected safely") from exc
+    if not stat.S_ISREG(path_info.st_mode):
+        raise hold_type("owner authorization path is not a regular file")
+    try:
+        fd = os.open(
+            auth_name,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory_fd,
+        )
+    except OSError as exc:
+        raise hold_type("owner authorization file cannot be opened safely") from exc
+    try:
+        info = os.fstat(fd)
+        try:
+            validate_owner_auth_stat(info)
+        except CeremonyHold as exc:
+            raise hold_type("owner authorization file metadata is invalid") from exc
+        if (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise hold_type("owner authorization path changed during secure open")
+        value = os.read(fd, AUTH_BYTES + 1)
+        if len(value) != AUTH_BYTES:
+            raise hold_type("owner authorization length changed during secure read")
+        return value
+    finally:
+        os.close(fd)
+
+
+def _fsync_published_owner_auth(
+    directory_fd: int, auth_name: str, hold_type: type[Exception]
+) -> None:
+    try:
+        fd = os.open(
+            auth_name,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory_fd,
+        )
+    except OSError as exc:
+        raise hold_type("published owner authorization cannot be reopened safely") from exc
+    try:
+        try:
+            validate_owner_auth_stat(os.fstat(fd))
+        except CeremonyHold as exc:
+            raise hold_type("published owner authorization metadata is invalid") from exc
+        os.fsync(fd)
+        os.fsync(directory_fd)
+    except OSError as exc:
+        raise hold_type("cannot confirm durable owner authorization publication") from exc
+    finally:
+        os.close(fd)
+
+
+def _publish_owner_auth_file(
+    secret: bytes,
+    *,
+    allow_matching_existing: bool = False,
+    auth_file: Path | None = None,
+    check_directory=None,
+    hold_type: type[Exception] = CeremonyHold,
+) -> bool:
+    """Durably publish one 32-byte credential without exposing partial bytes."""
+    target = DEFAULT_AUTH_FILE if auth_file is None else auth_file
+    directory_check = _check_credential_directory if check_directory is None else check_directory
+    if len(secret) != AUTH_BYTES:
+        raise hold_type("owner authorization must be exactly 32 bytes")
+    try:
+        directory_check(create=True)
+        directory_fd = os.open(
+            target.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except (CeremonyHold, OSError) as exc:
+        raise hold_type("cannot establish the root-only owner authorization directory") from exc
+
+    lock_fd = None
+    try:
+        lock_fd = _open_owner_auth_lock(directory_fd, hold_type)
+        _cleanup_stale_owner_auth_temps(directory_fd, target.name, hold_type)
+        try:
+            existing = _read_owner_auth_at(directory_fd, target.name, hold_type)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if allow_matching_existing and hmac.compare_digest(secret, existing):
+                _fsync_published_owner_auth(directory_fd, target.name, hold_type)
+                return False
+            raise hold_type("owner authorization file already exists; refusing overwrite")
+
+        temp_name = OWNER_AUTH_TEMP_PREFIX + secrets.token_hex(16)
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+        try:
+            fd = os.open(temp_name, flags, 0o600, dir_fd=directory_fd)
+        except OSError as exc:
+            raise hold_type("cannot create a private owner-auth publication file") from exc
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            view = memoryview(secret)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise hold_type("short write staging owner authorization")
+                view = view[written:]
+            os.fsync(fd)
+            try:
+                validate_owner_auth_stat(os.fstat(fd))
+            except CeremonyHold as exc:
+                raise hold_type("staged owner authorization metadata is invalid") from exc
+            if not hmac.compare_digest(os.pread(fd, AUTH_BYTES + 1, 0), secret):
+                raise hold_type("staged owner authorization failed its pre-publication readback")
+            try:
+                os.link(
+                    temp_name,
+                    target.name,
+                    src_dir_fd=directory_fd,
+                    dst_dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError as exc:
+                raise hold_type("owner authorization appeared during publication; refusing overwrite") from exc
+            os.fsync(directory_fd)
+            os.unlink(temp_name, dir_fd=directory_fd)
+            temp_name = ""
+            os.fsync(directory_fd)
+            return True
+        except hold_type:
+            raise
+        except OSError as exc:
+            raise hold_type("cannot durably publish the verified owner authorization") from exc
+        finally:
+            if temp_name:
+                try:
+                    os.unlink(temp_name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # A later locked publication validates and removes this
+                    # private orphan before considering the final path.
+                    pass
+            os.close(fd)
+    except hold_type:
+        raise
+    except OSError as exc:
+        raise hold_type("cannot safely inspect or publish the owner authorization") from exc
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+        os.close(directory_fd)
 
 
 def validate_owner_auth_file(path: Path) -> Path:

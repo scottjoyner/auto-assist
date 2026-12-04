@@ -320,14 +320,16 @@ to report `ownerAuthSet=1`, validates TPM identity and lockout state without
 requiring an empty NV application range, and proves the decrypted credential
 against the TPM before publishing it. The proof uses an anonymous memory-backed
 file descriptor passed only to `tpm2_createprimary`; no plaintext credential
-temporary path is created during TPM proof. Publication is serialized with the persistent root-only
-`.owner.auth.lock` exclusive `flock` (the kernel releases it if the process
-exits). The credential is written to a unique 0600 temporary file in the
-protected credential directory, read back, and `fsync`ed before an atomic
+temporary path is created during TPM proof. Initial credential generation and encrypted-backup restoration use the
+same publication primitive. Publication is serialized with the persistent
+root-only `.owner.auth.lock` exclusive `flock` (the kernel releases it if the
+process exits). The credential is written to a unique 0600 temporary file in
+the protected credential directory, read back, and `fsync`ed before an atomic
 no-replace hard link exposes the final path. The directory is `fsync`ed
 before and after temporary-link cleanup. A restart removes only recognized,
-root-owned publication remnants; it can distinguish a pre-publication orphan
-from the second hard link left by a crash after publication. The final path is
+root-owned publication remnants (including the prior restore-temp naming
+scheme); it can distinguish a pre-publication orphan from the second hard
+link left by a crash after publication. The final path is
 never visible while partial bytes are being written. A matching existing
 credential is a no-op after durable re-verification, while a different or
 malformed existing credential is never overwritten. If TPM proof fails, no

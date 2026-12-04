@@ -95,6 +95,185 @@ def test_validate_owner_auth_stat_requires_root_private_single_link_32_bytes():
             ceremony.validate_owner_auth_stat(bad)
 
 
+def prepare_atomic_generator_target(tmp_path, monkeypatch):
+    auth_file = tmp_path / "assistx-witness" / "owner.auth"
+    monkeypatch.setattr(ceremony, "DEFAULT_AUTH_FILE", auth_file)
+    monkeypatch.setattr(ceremony, "_check_root", lambda: None)
+    monkeypatch.setattr(ceremony, "_check_host", lambda: None)
+
+    def prepare_directory(*, create):
+        assert create is True
+        auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        auth_file.parent.chmod(0o700)
+
+    monkeypatch.setattr(ceremony, "_check_credential_directory", prepare_directory)
+    monkeypatch.setattr(ceremony.os, "fchown", lambda fd, uid, gid: None)
+    original_fstat = ceremony.os.fstat
+
+    def root_owned_fstat(fd):
+        info = original_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode, st_uid=0, st_gid=0,
+            st_nlink=info.st_nlink, st_size=info.st_size,
+            st_dev=info.st_dev, st_ino=info.st_ino,
+        )
+
+    monkeypatch.setattr(ceremony.os, "fstat", root_owned_fstat)
+    return auth_file
+
+
+def test_generate_owner_auth_publishes_only_after_fsync_and_readback(
+    tmp_path, monkeypatch,
+):
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    original_fsync = ceremony.os.fsync
+    original_link = ceremony.os.link
+    fsynced_inodes = set()
+    observed = []
+
+    def track_fsync(fd):
+        info = ceremony.os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size == ceremony.AUTH_BYTES:
+            fsynced_inodes.add((info.st_dev, info.st_ino))
+        return original_fsync(fd)
+
+    def inspect_link(source, destination, **kwargs):
+        assert not auth_file.exists(), "final credential path became visible before publication"
+        source_fd = ceremony.os.open(
+            source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=kwargs["src_dir_fd"],
+        )
+        try:
+            info = ceremony.os.fstat(source_fd)
+            assert info.st_size == ceremony.AUTH_BYTES
+            staged = ceremony.os.read(source_fd, ceremony.AUTH_BYTES + 1)
+            assert len(staged) == ceremony.AUTH_BYTES
+            assert (info.st_dev, info.st_ino) in fsynced_inodes
+        finally:
+            ceremony.os.close(source_fd)
+        observed.append(destination)
+        return original_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(ceremony.os, "fsync", track_fsync)
+    monkeypatch.setattr(ceremony.os, "link", inspect_link)
+    report = ceremony.generate_owner_auth_file()
+    assert observed == [auth_file.name]
+    assert len(auth_file.read_bytes()) == ceremony.AUTH_BYTES
+    assert auth_file.stat().st_nlink == 1
+    assert report["credential_publication"].startswith("fsynced same-directory temporary")
+    assert report["credential_lock"] == "exclusive flock"
+    assert not list(auth_file.parent.glob(ceremony.OWNER_AUTH_TEMP_PREFIX + "[0-9a-f]" * 32))
+
+
+def test_generate_owner_auth_handles_short_writes_without_exposing_partial_file(
+    tmp_path, monkeypatch,
+):
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    original_write = ceremony.os.write
+    calls = []
+
+    def short_write(fd, value):
+        assert not auth_file.exists()
+        calls.append(len(value))
+        return original_write(fd, value[:5])
+
+    monkeypatch.setattr(ceremony.os, "write", short_write)
+    ceremony.generate_owner_auth_file()
+    assert len(calls) > 1
+    assert len(auth_file.read_bytes()) == ceremony.AUTH_BYTES
+
+
+def test_generate_owner_auth_write_failure_leaves_no_final_path_or_temp(
+    tmp_path, monkeypatch,
+):
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        ceremony.os, "write",
+        lambda *_: (_ for _ in ()).throw(OSError("synthetic ENOSPC")),
+    )
+    with pytest.raises(ceremony.CeremonyHold, match="cannot durably publish"):
+        ceremony.generate_owner_auth_file()
+    assert not auth_file.exists()
+    assert not list(auth_file.parent.glob(ceremony.OWNER_AUTH_TEMP_PREFIX + "[0-9a-f]" * 32))
+
+
+def test_generate_owner_auth_fsync_failure_before_link_leaves_no_final_path(
+    tmp_path, monkeypatch,
+):
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    original_fsync = ceremony.os.fsync
+
+    def fail_credential_fsync(fd):
+        info = ceremony.os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size == ceremony.AUTH_BYTES:
+            raise OSError("synthetic file fsync failure")
+        return original_fsync(fd)
+
+    monkeypatch.setattr(ceremony.os, "fsync", fail_credential_fsync)
+    with pytest.raises(ceremony.CeremonyHold, match="cannot durably publish"):
+        ceremony.generate_owner_auth_file()
+    assert not auth_file.exists()
+    assert not list(auth_file.parent.glob(ceremony.OWNER_AUTH_TEMP_PREFIX + "[0-9a-f]" * 32))
+
+
+def test_generate_owner_auth_cleans_prepublication_orphan_after_restart(
+    tmp_path, monkeypatch,
+):
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stale = auth_file.parent / (ceremony.OWNER_AUTH_TEMP_PREFIX + "e" * 32)
+    stale.write_bytes(b"partial")
+    stale.chmod(0o600)
+    ceremony.generate_owner_auth_file()
+    assert len(auth_file.read_bytes()) == ceremony.AUTH_BYTES
+    assert not stale.exists()
+
+
+def test_generate_owner_auth_cleans_legacy_restore_temp_after_upgrade(
+    tmp_path, monkeypatch,
+):
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    legacy_prefix = ceremony.OWNER_AUTH_LEGACY_TEMP_PREFIXES[0]
+    stale = auth_file.parent / (legacy_prefix + "f" * 32)
+    stale.write_bytes(b"partial")
+    stale.chmod(0o600)
+    ceremony.generate_owner_auth_file()
+    assert len(auth_file.read_bytes()) == ceremony.AUTH_BYTES
+    assert not stale.exists()
+
+
+def test_generate_owner_auth_never_overwrites_even_matching_existing_bytes(
+    tmp_path, monkeypatch,
+):
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    existing = b"Z" * ceremony.AUTH_BYTES
+    auth_file.write_bytes(existing)
+    auth_file.chmod(0o600)
+    monkeypatch.setattr(ceremony.secrets, "token_bytes", lambda size: existing)
+    with pytest.raises(ceremony.CeremonyHold, match="already exists; refusing overwrite"):
+        ceremony.generate_owner_auth_file()
+    assert auth_file.read_bytes() == existing
+
+
+def test_generate_owner_auth_serializes_concurrent_publishers(tmp_path, monkeypatch):
+    import fcntl
+
+    auth_file = prepare_atomic_generator_target(tmp_path, monkeypatch)
+    auth_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = auth_file.parent / ceremony.OWNER_AUTH_LOCK_FILENAME
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ceremony.CeremonyHold, match="already in progress"):
+            ceremony.generate_owner_auth_file()
+        assert not auth_file.exists()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def test_generate_owner_auth_creates_random_32_byte_file_without_overwrite(
     tmp_path, monkeypatch,
 ):
@@ -110,6 +289,17 @@ def test_generate_owner_auth_creates_random_32_byte_file_without_overwrite(
 
     monkeypatch.setattr(ceremony, "_check_credential_directory", prepare_directory)
     monkeypatch.setattr(ceremony.os, "fchown", lambda fd, uid, gid: None)
+    original_fstat = ceremony.os.fstat
+
+    def root_owned_fstat(fd):
+        info = original_fstat(fd)
+        return SimpleNamespace(
+            st_mode=info.st_mode, st_uid=0, st_gid=0,
+            st_nlink=info.st_nlink, st_size=info.st_size,
+            st_dev=info.st_dev, st_ino=info.st_ino,
+        )
+
+    monkeypatch.setattr(ceremony.os, "fstat", root_owned_fstat)
 
     first = ceremony.generate_owner_auth_file()
     secret = auth_file.read_bytes()
