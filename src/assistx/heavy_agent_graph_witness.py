@@ -801,7 +801,9 @@ class TPMAnchoredSQLiteWitnessAuthority:
             f"SELECT singleton,counter_value FROM {self.STATE_TABLE}"
         ).fetchall()
         if len(state_rows)!=1 or state_rows[0][0]!=1:
-            raise ValueError("TPM witness counter state missing or duplicated")
+            raise ValueError(
+                "TPM witness counter state row cardinality or singleton invalid"
+            )
         pending_rows=db.execute(
             f"SELECT singleton FROM {self.PENDING_TABLE}"
         ).fetchall()
