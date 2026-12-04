@@ -55,6 +55,26 @@ validate source-owner archive completeness and replica custody before its
 durable CAS and signature. The client helper cannot establish independent
 administration or prove that all source events entered the original index.
 
+### Custodied archive binding
+
+A second entry point,
+`verify_and_build_replica_successor_from_custodied_archive()`, now accepts
+only a `GraphArchiveReader` created from the separately pinned archive-custody
+path. It audits the complete trusted archive prefix before and after the
+partition/replica handoff and derives the candidate archive cursor and head
+from that audit rather than accepting free-standing cursor/head strings.
+
+The integration test creates a real graph archive, separate custody directory,
+distinct transport/archive keys, and a pinned anchor digest; it then binds that
+audited archive head to a real cold snapshot and replica. The archive is
+re-audited after the handoff to detect a changed trusted prefix.
+
+This proves the client payload is tied to a locally verified, separately
+anchored archive reader. It does not prove the anchor was provisioned by an
+independent administrator, that the archive contains every required source
+event, or that the remote witness independently checked it. Those remain
+source-owner and witness-service responsibilities.
+
 ## Integration boundary
 
 This is a pure evidence verifier for a future independently administered
