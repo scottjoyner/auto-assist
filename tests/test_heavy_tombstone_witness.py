@@ -1577,6 +1577,7 @@ def test_inbox_replica_handoff_restores_and_rederives_archive_projection(
         "source_id": "source1",
         "owner": "a",
         "binding": inbox_source.binding,
+        "key_epoch": KEY_EPOCH,
     }
     (custody_root / "inbox.identity.json").write_bytes(
         delivery_canonical(identity).encode()
