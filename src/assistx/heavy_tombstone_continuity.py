@@ -9,9 +9,13 @@ retention, verify archive custody, or establish independent administration.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import sqlite3
+import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .heavy_cold_tombstone_replica import VerifiedColdReplica
@@ -21,6 +25,7 @@ from .heavy_task_queue import QueueUnavailable
 from .heavy_tombstone_witness import (
     PinnedWitnessKey,
     _canonical,
+    _validate_payload,
     _validate_successor,
     build_successor_payload_from_verified_replica,
     verify_signed_receipt,
@@ -289,3 +294,138 @@ def verify_and_build_replica_successor_from_custodied_archive(
     if after != before:
         raise QueueUnavailable("custodied archive changed during checkpoint handoff")
     return verified
+
+
+
+@dataclass(frozen=True)
+class StagingArchiveProjectionEvidence:
+    payload_sha256: str
+    archive_cursor: int
+    retention_cursor: int
+    projected_keys: int
+
+
+def verify_staging_archive_projection(
+    archive_reader: GraphArchiveReader,
+    candidate_payload: Mapping[str, Any],
+    *,
+    scratch_root: Path,
+    max_keys: int,
+) -> StagingArchiveProjectionEvidence:
+    """Re-derive the retired staging-node set from the authenticated archive.
+
+    Only staging_retired_node is supported. Its binding and HMAC derivation
+    are directly tied to the graph archive transport identity. The inbox
+    namespaces use a different key/binding and must not reuse this verifier.
+
+    A bounded, disposable disk-backed sort avoids keeping the historical
+    key set in Python memory. This reads the archive without modifying it;
+    it does not establish source-owner completeness or authorize retirement.
+    """
+    candidate = _validate_payload(json.loads(_canonical(dict(candidate_payload))))
+    if (
+        not isinstance(archive_reader, GraphArchiveReader)
+        or candidate["namespace"] != "staging_retired_node"
+        or candidate["binding"] != archive_reader.source_binding
+        or (candidate["archive_cursor"], candidate["archive_head_sha256"])
+        != (archive_reader.cursor, archive_reader.head)
+    ):
+        raise QueueUnavailable("staging archive projection identity mismatch")
+    if (
+        type(max_keys) is not int
+        or max_keys < 0
+        or candidate["tombstone_count"] > max_keys
+    ):
+        raise QueueUnavailable("staging archive projection key limit exceeded")
+    root = Path(scratch_root)
+    if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+        raise QueueUnavailable("staging archive projection scratch unavailable")
+
+    retired_key = hmac.new(
+        archive_reader.source_key,
+        b"heavy-staging-retired-node-index.v1\0"
+        + bytes.fromhex(candidate["binding"]),
+        hashlib.sha256,
+    ).digest()
+
+    def derive(node_id: str) -> bytes:
+        return hmac.new(
+            retired_key,
+            b"heavy-staging-retired-node.v1\0" + node_id.encode(),
+            hashlib.sha256,
+        ).digest()
+
+    cursor, head = 0, "0" * 64
+    boundary_seen = candidate["retention_cursor"] == 0
+    count = 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="assistx-archive-proof-", dir=root) as work:
+            conn = sqlite3.connect(Path(work) / "keys.sqlite")
+            try:
+                conn.execute("PRAGMA cache_size=-8192")
+                conn.execute("PRAGMA temp_store=FILE")
+                conn.execute("CREATE TABLE keys (key BLOB PRIMARY KEY) WITHOUT ROWID")
+                for batches in archive_reader.segments():
+                    segment = archive_reader._payload(cursor, head, batches)
+                    head = hashlib.sha256(_archive_canonical({
+                        "payload": segment,
+                        "mac": _mac(archive_reader.key, "heavy-archive-segment.v1", segment),
+                    }).encode()).hexdigest()
+                    for batch in batches:
+                        for event in batch["payload"]["events"]:
+                            cursor += 1
+                            if cursor > candidate["retention_cursor"]:
+                                continue
+                            keys = [derive("transition:" + event["event_id"])]
+                            if "artifact_ref" in event:
+                                keys.append(derive("artifact:" + event["artifact_ref"]))
+                            count += len(keys)
+                            if count > candidate["tombstone_count"]:
+                                raise QueueUnavailable("archive projection exceeds committed key count")
+                            conn.executemany("INSERT INTO keys VALUES(?)", ((key,) for key in keys))
+                    if cursor == candidate["retention_cursor"]:
+                        if head != candidate["retention_head_sha256"]:
+                            raise QueueUnavailable("archive projection retention digest mismatch")
+                        boundary_seen = True
+                if not boundary_seen or (cursor, head) != (
+                    candidate["archive_cursor"], candidate["archive_head_sha256"]
+                ):
+                    raise QueueUnavailable("archive projection sealed boundary mismatch")
+                if count != candidate["tombstone_count"]:
+                    raise QueueUnavailable("archive projection key count mismatch")
+                conn.commit()
+
+                def partition_reader(partition: int) -> Iterator[bytes]:
+                    lower = bytes((partition,)) + b"\0" * 31
+                    if partition < 255:
+                        upper = bytes((partition + 1,)) + b"\0" * 31
+                        rows = conn.execute(
+                            "SELECT key FROM keys WHERE key>=? AND key<? ORDER BY key",
+                            (lower, upper),
+                        )
+                    else:
+                        rows = conn.execute(
+                            "SELECT key FROM keys WHERE key>=? ORDER BY key", (lower,)
+                        )
+                    try:
+                        for row in rows:
+                            yield row[0]
+                    finally:
+                        rows.close()
+
+                for partition in range(256):
+                    for _ in _verified_partition(partition_reader, partition, candidate):
+                        pass
+            finally:
+                conn.close()
+    except QueueUnavailable:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        raise QueueUnavailable("staging archive projection unavailable or duplicate key") from exc
+
+    return StagingArchiveProjectionEvidence(
+        payload_sha256=hashlib.sha256(_canonical(candidate)).hexdigest(),
+        archive_cursor=cursor,
+        retention_cursor=candidate["retention_cursor"],
+        projected_keys=count,
+    )
