@@ -71,7 +71,7 @@ def _service_roots(tmp_path, queue):
         "payload": anchor_payload,
         "mac": _mac(archive_key, "heavy-archive-anchor.v1", anchor_payload),
     }
-    anchor_raw = delivery_canonical(anchor_envelope)
+    anchor_raw = delivery_canonical(anchor_envelope).encode("utf-8")
     _write_private(archive_custody / "anchor.json", anchor_raw)
 
     _write_private(inbox_custody / "inbox.key", inbox.key)
