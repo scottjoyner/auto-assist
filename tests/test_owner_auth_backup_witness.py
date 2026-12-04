@@ -1,7 +1,6 @@
 """Tests for TPM-anchored owner-auth backup-generation witness behavior."""
 
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -179,8 +178,6 @@ def test_generation_advance_is_idempotent_after_lost_response():
     record = generation(1, ZERO_DIGEST, "c" * 64)
     assert witness.advance_generation(record) == "anchored_after_ambiguous_response"
     assert witness.advance_generation(record) == "already_anchored"
-
-
 
 
 @pytest.mark.parametrize(

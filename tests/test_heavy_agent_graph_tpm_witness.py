@@ -1,5 +1,6 @@
 """TPM-anchored witness state-machine tests with a deterministic counter double."""
 import base64
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -113,8 +114,6 @@ def test_tpm_anchored_authority_rejects_tampered_pending_intent(tmp_path):
     reopened=SQLiteWitnessAuthority(root, allow_tpm_guard=True)
     with pytest.raises(ValueError,match="pending intent signature invalid"):
         TPMAnchoredSQLiteWitnessAuthority(reopened,counter)
-
-
 
 
 @pytest.mark.parametrize(
