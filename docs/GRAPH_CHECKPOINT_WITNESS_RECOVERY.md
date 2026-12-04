@@ -475,8 +475,11 @@ The authority-side TPM guard has its own durable intent protocol: the signed
 pending intent is committed before the NV increment. On restart, an unchanged
 counter means the exact pending increment can be performed once; a counter
 already advanced by one means the exact pending SQLite head update can be
-completed without another increment. A counter advanced by any other amount,
-or a missing/invalid pending intent, remains a hard HOLD. Regression tests
+completed without another increment. The only accepted hardware values are
+the pending intent's exact old counter or its exact old-plus-one value; a
+rollback, multi-step advance, missing/invalid intent, or mismatched witness
+predecessor remains a hard HOLD without modifying the pending evidence.
+Regression tests
 terminate real subprocesses immediately before and immediately after the
 simulated NV increment to exercise both recovery branches.
 

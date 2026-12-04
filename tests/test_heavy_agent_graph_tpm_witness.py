@@ -265,6 +265,46 @@ binding.advance(identity, None, {"sequence": 1, "checksum": "9" * 64})
     assert pending == 0
     assert counter_value == 2
 
+
+
+@pytest.mark.parametrize("divergent_counter", [0, 3])
+def test_tpm_pending_intent_holds_on_counter_rollback_or_multi_step_advance(
+    tmp_path, divergent_counter,
+):
+    root, base, counter, _, binding, identity = make(tmp_path)
+    proposed = {"sequence": 1, "checksum": "8" * 64}
+    counter.fail_before = True
+    with pytest.raises(ValueError, match="pending intent retained"):
+        binding.advance(identity, None, proposed)
+    assert counter.value == 1
+
+    # The pending intent permits exactly two states: the old counter (so the
+    # increment can be completed) or old+1 (so SQLite can be finalized).
+    # A rollback or a multi-step advance is neither state and must remain HOLD.
+    counter.fail_before = False
+    counter.value = divergent_counter
+    with pytest.raises(
+        ValueError,
+        match="counter does not match the pending intent's old or next value",
+    ):
+        binding.read(identity)
+    assert counter.value == divergent_counter
+
+    db = sqlite3.connect(base.db_path)
+    try:
+        pending = db.execute(
+            "SELECT COUNT(*) FROM witness_tpm_counter_pending"
+        ).fetchone()[0]
+        state = db.execute(
+            "SELECT counter_value FROM witness_tpm_counter_state WHERE singleton=1"
+        ).fetchone()[0]
+        heads = db.execute("SELECT COUNT(*) FROM witness_heads").fetchone()[0]
+    finally:
+        db.close()
+    assert pending == 1
+    assert state == 1
+    assert heads == 0
+
 def test_tpm_counter_ahead_without_pending_intent_is_rollback_hold(tmp_path):
     _,_,counter,authority,binding,identity=make(tmp_path)
     counter.value+=1
