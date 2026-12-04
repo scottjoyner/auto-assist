@@ -23,7 +23,8 @@ from .heavy_cold_tombstone_replica import VerifiedColdReplica
 from .heavy_task_queue import QueueUnavailable
 
 _RECEIPT_SCHEMA = "heavy-tombstone-witness-receipt.v1"
-_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v2"
+_PAYLOAD_SCHEMA = "heavy-tombstone-checkpoint.v3"
+_ZERO = "0" * 64
 _PARTITIONS = 256
 _MAX_COUNTER = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -44,6 +45,8 @@ _PAYLOAD_FIELDS = frozenset(
         "content_root_sha256",
         "archive_cursor",
         "archive_head_sha256",
+        "retention_cursor",
+        "retention_head_sha256",
         "replica_receipt_sha256",
         "cold_manifest_generation",
         "cold_manifest_sha256",
@@ -134,6 +137,10 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
         or payload["archive_cursor"] < 0
         or payload["archive_cursor"] > _MAX_COUNTER
         or not _is_digest(payload["archive_head_sha256"])
+        or type(payload["retention_cursor"]) is not int
+        or not 0 <= payload["retention_cursor"] <= payload["archive_cursor"]
+        or not _is_digest(payload["retention_head_sha256"])
+        or ((payload["retention_cursor"] == 0) != (payload["retention_head_sha256"] == _ZERO))
         or not _is_digest(payload["replica_receipt_sha256"])
         or not _is_digest(payload["content_root_sha256"])
     ):
@@ -324,6 +331,17 @@ def _validate_successor(
             "archive advancement lacks a new head or replica receipt"
         )
 
+    if candidate["retention_cursor"] < previous["retention_cursor"]:
+        raise QueueUnavailable("retention cursor regressed")
+    if candidate["retention_cursor"] == previous["retention_cursor"] and (
+        candidate["retention_head_sha256"] != previous["retention_head_sha256"]
+    ):
+        raise QueueUnavailable("retention head changed without cursor advancement")
+    if candidate["retention_cursor"] > previous["retention_cursor"] and (
+        candidate["retention_head_sha256"] == previous["retention_head_sha256"]
+    ):
+        raise QueueUnavailable("retention cursor advanced without boundary change")
+
     old_counts = previous["partition_counts"]
     new_counts = candidate["partition_counts"]
     old_roots = previous["partition_roots_sha256"]
@@ -416,6 +434,15 @@ def build_successor_payload(
         or index_audit["rows"] > _MAX_COUNTER
     ):
         raise QueueUnavailable("partition audit row count invalid")
+    retention_cursor = index_audit.get("retention_cursor")
+    retention_head_sha256 = index_audit.get("retention_head_sha256")
+    if (
+        type(retention_cursor) is not int
+        or not 0 <= retention_cursor <= archive_cursor
+        or not _is_digest(retention_head_sha256)
+        or ((retention_cursor == 0) != (retention_head_sha256 == _ZERO))
+    ):
+        raise QueueUnavailable("exact retention boundary audit required")
     cold_manifest_digest = index_audit.get("manifest_sha256")
     cold_manifest_generation = index_audit.get("manifest_generation")
     if (
@@ -444,6 +471,8 @@ def build_successor_payload(
         "content_root_sha256": index_audit.get("content_root_sha256"),
         "archive_cursor": archive_cursor,
         "archive_head_sha256": archive_head_sha256,
+        "retention_cursor": retention_cursor,
+        "retention_head_sha256": retention_head_sha256,
         "replica_receipt_sha256": replica_receipt_sha256,
         "cold_manifest_generation": cold_manifest_generation,
         "cold_manifest_sha256": cold_manifest_digest,
@@ -547,6 +576,8 @@ def verify_index_audit_matches_receipt(
         or counts != payload["partition_counts"]
         or dict(roots) != payload["partition_roots_sha256"]
         or index_audit.get("content_root_sha256") != payload["content_root_sha256"]
+        or index_audit.get("retention_cursor") != payload["retention_cursor"]
+        or index_audit.get("retention_head_sha256") != payload["retention_head_sha256"]
         or manifest_digest != payload["cold_manifest_sha256"]
         or manifest_generation != payload["cold_manifest_generation"]
     ):
