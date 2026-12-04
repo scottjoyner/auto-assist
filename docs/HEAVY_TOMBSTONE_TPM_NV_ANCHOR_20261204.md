@@ -146,6 +146,10 @@ approved two free owner NV handles and established the private owner auth file
 under `/var/lib/assistx-anchor/private` (owned by the dedicated anchor service
 identity, directory mode `0700`, file mode `0600`), the operator procedure is:
 
+```sh
+export TPM2TOOLS_TCTI=device:/dev/tpmrm0
+```
+
 1. Verify the intended host and TPM device against independent hardware
    inventory, then inspect the complete `tpm2_nvreadpublic` inventory. This
    software pins the one-time NV genesis state; it does not derive a unique EK
