@@ -16,7 +16,7 @@ from assistx.mobile_broker_admission import (
 )
 from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease
 from test_mobile_broker_admission import harness  # noqa: F401
-from test_witnessed_mobile_permit_storage import ledger  # noqa: F401
+from test_witnessed_mobile_permit_storage import ledger, witnessed  # noqa: F401
 from assistx.mobile_physical_execution import (
     MobileExecutionHold,
     MobilePhysicalEffectLease,
