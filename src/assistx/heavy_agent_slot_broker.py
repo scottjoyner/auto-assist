@@ -257,7 +257,7 @@ class HeavySlotBroker:
                         os.fsync(fd)
                     else:
                         physical_effect=self.effect_lease_factory(lease,call,profile,planned)
-                        if (physical_effect.lease!=lease
+                        if (physical_effect.lease!=lease or physical_effect.ledger is not self.ledger
                                 or Path(physical_effect.root).resolve(strict=True)!=self.root.resolve(strict=True)
                                 or physical_effect.target.runtime_id!=self.target.pin.runtime_instance_id
                                 or physical_effect.target.runtime_generation!=self.target.generation
