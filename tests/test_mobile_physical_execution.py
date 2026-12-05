@@ -396,6 +396,7 @@ def test_real_mobile_physical_lease_checker_uses_held_effect_lock(monkeypatch, t
     response = token_response(TestClient(app), claim="claim-alpha")
     assert response.status_code == 200, response.text
     token = response.json()["token"]
+    now = int(time.time() * 1000)
     target = MobileTarget("runtime-a", 3, artifact)
     identity = identity_from_claim(
         token=token, verifier=verifier, payload=payload, target=target, now_ms=now
