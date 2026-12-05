@@ -15,6 +15,11 @@ _ACCOUNT = re.compile(r"tailscale:[0-9a-f]{24}")
 _LOOP = re.compile(r"agentloop:[0-9a-f]{64}")
 _MODEL = re.compile(r"model:v1:[0-9a-f]{32}")
 _PROFILE_LIMITS = {"lfm3": 2, "inkling": 4, "qwen": 6, "ornith": 4, "omni": 2, "omni_text": 2}
+_KINDS = frozenset({"agentloop.inference.started", "agentloop.inference.received", "agentloop.inference.unconfirmed",
+    "agentloop.tool.started", "agentloop.tool.received", "agentloop.tool.unconfirmed",
+    "agentloop.run.completed", "agentloop.run.publication_denied", "agentloop.run.denied",
+    "agentloop.run.invalid_result", "agentloop.run.invalid_tool_result", "agentloop.run.tool_rejected",
+    "agentloop.run.budget_exhausted", "agentloop.run.repeated_tool"})
 _BINDING = ("node_id", "runtime_instance_id", "model_instance_id", "provider_model", "artifact_fingerprint")
 _USAGE = ("prompt_tokens", "completion_tokens", "total_tokens")
 MAX_SELECTIONS = 64
@@ -97,7 +102,7 @@ def _specialist(account, correlation, raw):
             _require("agent_loop" not in event)
             continue
         loop = event.get("agent_loop")
-        _require(type(loop) is dict)
+        _require(kind in _KINDS and type(loop) is dict)
         profile, model, rnd = (loop.get(k) for k in ("profile", "model_handle", "round"))
         _require(isinstance(profile, str) and profile in _PROFILE_LIMITS
                  and isinstance(model, str) and 1 <= len(model) <= 256
@@ -144,6 +149,7 @@ def reconcile_selected_executions(*, mobile=(), specialist=()):
     _require(type(mobile) in (tuple, list) and type(specialist) in (tuple, list)
              and len(mobile) + len(specialist) <= MAX_SELECTIONS)
     buckets = defaultdict(set)
+    logical_ids = defaultdict(set)
     observations = unattributed = 0
     for selections, reader in ((mobile, _mobile), (specialist, _specialist)):
         for selection in selections:
@@ -154,10 +160,12 @@ def reconcile_selected_executions(*, mobile=(), specialist=()):
                     unattributed += 1
                 else:
                     buckets[row[0]].add(row)
+                    logical_ids[(row[1], row[2])].add(row[0])
     groups = defaultdict(lambda: [0, 0, 0])
     conflict = missing = counted = 0
-    for rows in buckets.values():
-        if (len({r[3] for r in rows}) != 1 or len({r[4] for r in rows}) != 1
+    ambiguous_ids = {router for ids in logical_ids.values() if len(ids) > 1 for router in ids}
+    for router, rows in buckets.items():
+        if (router in ambiguous_ids or len({r[3] for r in rows}) != 1 or len({r[4] for r in rows}) != 1
                 or any(sum(r[1] == lane for r in rows) > 1 for lane in ("mobile", "specialist"))):
             conflict += 1
             continue
