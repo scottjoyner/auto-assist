@@ -29,6 +29,7 @@ def _validate(dispatch):
                 "issue_existing_claim_token", "evidence_reader", "count_tokens", "preflight"))
             or (dispatch.journal_factory is not None and not callable(dispatch.journal_factory))
             or dispatch.require_physical_completion is not True
+            or not callable(dispatch.projection_loader)
             or not isinstance(dispatch.codec, ExecutorTokenCodec)
             or dispatch.codec.private_key is not None or dispatch.codec.public_key is None):
         raise CoreStartupHold("incomplete core startup binding")
