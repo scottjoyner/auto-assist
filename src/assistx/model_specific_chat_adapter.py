@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import json
 from typing import Callable
 
-from .model_specific_agent_loop import Binding, Decision, PROFILES
+from .model_specific_agent_loop import Binding, Decision, PROFILES, ReportedUsage
 
 
 class InvalidCompletion(ValueError):
@@ -35,7 +35,7 @@ def decode_decision(payload, expected_model):
         raise InvalidCompletion("completion not terminal")
     msg = choice.get("message")
     if (not isinstance(msg, dict) or msg.get("role") != "assistant"
-            or msg.get("tool_calls") or msg.get("function_call")):
+            or "tool_calls" in msg or "function_call" in msg):
         raise InvalidCompletion("unexpected provider message")
     content = msg.get("content")
     if not isinstance(content, str) or len(content) > 131072:
@@ -46,11 +46,18 @@ def decode_decision(payload, expected_model):
         raise InvalidCompletion("invalid decision JSON") from exc
     if not isinstance(value, dict):
         raise InvalidCompletion("decision must be an object")
+    reported = None
+    raw_usage = payload.get("usage")
+    if isinstance(raw_usage, dict):
+        candidate = ReportedUsage(raw_usage.get("prompt_tokens"), raw_usage.get("completion_tokens"),
+                                  raw_usage.get("total_tokens"))
+        if candidate.valid():
+            reported = candidate
     if set(value) == {"answer"} and isinstance(value["answer"], str) and 0 < len(value["answer"].strip()) <= 65536:
-        return Decision(text=value["answer"])
+        return Decision(text=value["answer"], usage=reported)
     if (set(value) == {"tool", "query"} and isinstance(value["tool"], str)
             and isinstance(value["query"], str) and 0 < len(value["query"]) <= 2048):
-        return Decision(tool=value["tool"], query=value["query"])
+        return Decision(tool=value["tool"], query=value["query"], usage=reported)
     raise InvalidCompletion("invalid decision shape")
 
 
