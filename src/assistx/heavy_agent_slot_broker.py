@@ -103,9 +103,11 @@ class HeavySlotBroker:
         if self.resource_guard(self.target,self.profile) is not True:
             raise AdmissionUnavailable("resource preflight unavailable")
 
-    def _effect_owner_guard(self):
+    def _effect_owner_guard(self, deadline):
         # The mobile effect lease owns the only renewal loop. Compose the
-        # heavy broker's runtime authorization and resource admission into it.
+        # heavy broker's runtime authorization, deadline and resource admission.
+        if time.monotonic() >= deadline:
+            raise AdmissionUnavailable("dispatch deadline expired")
         self._current()
         self._resources()
         return True
@@ -263,7 +265,7 @@ class HeavySlotBroker:
                                 or not all(callable(getattr(physical_effect,name,None)) for name in
                                     ("begin_effect","finish_terminal","check_lock","close","add_owner_guard"))):
                             raise AdmissionUnavailable("mobile physical effect owner mismatch")
-                        physical_effect.add_owner_guard(self._effect_owner_guard)
+                        physical_effect.add_owner_guard(lambda: self._effect_owner_guard(deadline))
                 if physical_effect is None:
                     self.ledger.validate_effect(lease)
                     self._current()
