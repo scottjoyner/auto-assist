@@ -327,7 +327,7 @@ class HeavySlotBroker:
                     or result.finish_reason!="stop"
                     or not isinstance(result.content,str) or not result.content.strip()
                     or len(result.content.encode("utf-8"))>1024*1024
-                    or re.search(r"<\\s*/?\\s*(think|analysis|reasoning)\\b",result.content,re.I)):
+                    or re.search(r"<\s*/?\s*(think|analysis|reasoning)\b",result.content,re.I)):
                     raise AdmissionUnavailable("invalid terminal output or reasoning envelope")
                 if result.reasoning_present:
                     if (profile.reasoning_mode!="isolated" or result.reasoning_isolated is not True
