@@ -164,3 +164,81 @@ def test_graph_generation_writer_wins_before_delivery_lock(seeded_neo4j):
                            OPTIONAL MATCH (t)-[:EXECUTED_BY]->(r:AgentRun)
                            RETURN t.status AS status,count(r) AS runs""").single()
         assert row["status"]=="RUNNING" and row["runs"]==0
+
+
+def test_readback_requires_exact_generated_ids_and_content():
+    p,r,s=case()
+    tx=Tx(s,commit_error=True)
+    reads=[]
+    def read(q,params):
+        reads.append((q,dict(params)))
+        row={"t":{"id":params["task_id"],"status":"DONE","completed_by":params["agent_id"],
+                  "claim_id":params["claim_id"],"result_json":params["result_json"]},
+             "run_id":params["run_id"],"memory_item_id":params["memory_id"]}
+        return SimpleNamespace(single=lambda **kw:row)
+    neo=SimpleNamespace(_session=lambda:nullcontext(SimpleNamespace(
+        begin_transaction=lambda **kw:nullcontext(tx),run=read)))
+    result=m.complete_core_task(neo,task_id="task",agent_id="worker",claim_id="claim",projection=p,result=r)
+    assert result["reconciled_acknowledgement"] is True
+    assert tx.commits==1 and len(reads)==1
+    assert reads[0][0]==m._READBACK
+    assert reads[0][1]["run_id"]==tx.calls[-1][1]["run_id"]
+
+
+@pytest.mark.parametrize("mismatch",["run_id","memory_item_id","result_json","claim_id","missing","unavailable"])
+def test_lost_ack_with_mismatched_or_missing_readback_remains_uncertain(mismatch):
+    p,r,s=case()
+    tx=Tx(s,commit_error=True)
+    reads=[]
+    def read(q,params):
+        reads.append(q)
+        if mismatch=="unavailable":raise ConnectionError("readback unavailable")
+        row={"t":{"id":params["task_id"],"status":"DONE","completed_by":params["agent_id"],
+                  "claim_id":params["claim_id"],"result_json":params["result_json"]},
+             "run_id":params["run_id"],"memory_item_id":params["memory_id"]}
+        if mismatch=="missing":row=None
+        elif mismatch in ("run_id","memory_item_id"):row[mismatch]="other"
+        else:row["t"][mismatch]="other"
+        return SimpleNamespace(single=lambda **kw:row)
+    neo=SimpleNamespace(_session=lambda:nullcontext(SimpleNamespace(
+        begin_transaction=lambda **kw:nullcontext(tx),run=read)))
+    with pytest.raises(OSError,match="lost commit"):
+        m.complete_core_task(neo,task_id="task",agent_id="worker",claim_id="claim",projection=p,result=r)
+    assert tx.commits==1 and reads==[m._READBACK]
+
+
+def test_real_graph_lost_ack_after_successful_commit(seeded_neo4j):
+    neo=seeded_neo4j
+    p,r,s=case()
+    with neo._session() as session:
+        session.run("""CREATE (p:FleetProjectionState {name:'canonical',generation:$generation,
+                     revision:$revision,status:'approved',expires_at_ts:$approval_expiry,
+                     owner_approval_receipt_sha256:$owner_receipt})
+                     CREATE (w:WorkSupplyState {name:'canonical',projection_generation:$generation,
+                     total_slots:1,generated_at_ts:$supply_time})
+                     CREATE (t:Task {id:'core-delivery-lost-ack',status:'RUNNING',claim_id:'claim',
+                     claimed_by:'worker',execution_attempt:1,lease_expires_at_ts:$task_expiry})""",s).consume()
+    class LostAck:
+        def __init__(self,tx): self.tx=tx
+        def __enter__(self): self.tx.__enter__();return self
+        def __exit__(self,*a): return self.tx.__exit__(*a)
+        def __getattr__(self,k): return getattr(self.tx,k)
+        def commit(self):
+            self.tx.commit()
+            raise OSError("synthetic lost commit acknowledgement")
+    class Session:
+        def __init__(self,s):self.s=s
+        def __enter__(self):self.s.__enter__();return self
+        def __exit__(self,*a):return self.s.__exit__(*a)
+        def __getattr__(self,k):return getattr(self.s,k)
+        def begin_transaction(self,**kw):return LostAck(self.s.begin_transaction(**kw))
+    wrapper=SimpleNamespace(_session=lambda:Session(neo._session()))
+    out=m.complete_core_task(wrapper,task_id="core-delivery-lost-ack",agent_id="worker",
+                             claim_id="claim",projection=p,result=r)
+    assert out["reconciled_acknowledgement"] is True
+    with neo._session() as session:
+        row=session.run("""MATCH (t:Task {id:'core-delivery-lost-ack'})
+          OPTIONAL MATCH (t)-[:EXECUTED_BY]->(r:AgentRun)
+          OPTIONAL MATCH (t)-[:RELATED_MEMORY]->(m:MemoryItem)
+          RETURN t.status AS status,count(DISTINCT r) AS runs,count(DISTINCT m) AS memories""").single()
+        assert dict(row)=={"status":"DONE","runs":1,"memories":1}

@@ -3,7 +3,9 @@
 The canonical projection writer already serializes updates on its state node.
 Acquire that lock first, then the supply and Task locks, before reading their
 authorization properties. A missing or ambiguous row aborts; no retry on an
-unknown commit acknowledgement. This is not a new source of inference authority.
+unknown commit acknowledgement. A single exact readback may confirm an already
+committed result without writing or repeating inference. This is not a new
+source of inference authority.
 """
 import hashlib
 import json
@@ -81,6 +83,45 @@ CREATE (t)-[:RELATED_MEMORY]->(m)
 RETURN t, r.id AS run_id, m.id AS memory_item_id
 """
 
+_READBACK = """
+MATCH (t:Task {id:$task_id})
+WITH collect(t) AS tasks WHERE size(tasks)=1
+UNWIND tasks AS t
+MATCH (t)-[:EXECUTED_BY]->(r:AgentRun {completion_id:$completion_id})
+WITH t,collect(r) AS runs WHERE size(runs)=1
+UNWIND runs AS r
+MATCH (t)-[:RELATED_MEMORY]->(m:MemoryItem {id:$memory_id})
+WITH t,r,collect(m) AS memories WHERE size(memories)=1
+UNWIND memories AS m
+WHERE t.status='DONE' AND t.claim_id=$claim_id AND t.completed_by=$agent_id
+  AND t.result_json=$result_json AND t.result_summary=$summary
+  AND r.id=$run_id AND r.task_id=$task_id AND r.agent=$agent_id
+  AND r.claim_id=$claim_id AND r.status='DONE'
+  AND r.result_json=$result_json AND r.summary=$summary
+  AND r.projection_generation=$generation AND r.projection_revision=$revision
+  AND r.owner_approval_receipt_sha256=$owner_receipt
+  AND m.kind='outcome' AND m.source=$agent_id AND m.text=$summary
+  AND m.metadata_json=$memory_json
+RETURN t,r.id AS run_id,m.id AS memory_item_id
+"""
+
+def _reconcile_commit(neo, params):
+    """Confirm only this invocation's exact Task, run, and memory; no mutations."""
+    with neo._session() as session:
+        row=session.run(_READBACK,params).single(strict=True)
+        if (row is None or row["run_id"]!=params["run_id"]
+                or row["memory_item_id"]!=params["memory_id"]):
+            return None
+        result=dict(row["t"])
+        if (result.get("id")!=params["task_id"] or result.get("status")!="DONE"
+                or result.get("completed_by")!=params["agent_id"]
+                or result.get("claim_id")!=params["claim_id"]
+                or result.get("result_json")!=params["result_json"]):
+            return None
+        result.update(run_id=row["run_id"],memory_item_id=row["memory_item_id"],
+                      reconciled_acknowledgement=True)
+        return result
+
 def _positive(value):
     return type(value) is int and value > 0
 
@@ -99,7 +140,7 @@ def _state_valid(s,params):
             and s["task_status"] in ("CLAIMED","RUNNING"))
 
 def complete_core_task(neo, *, task_id, agent_id, claim_id, projection, result):
-    """Commit a verified core result once; ambiguous commit raises, never retries."""
+    """Commit once; confirm a lost acknowledgement only by exact readback."""
     from .core_endpoint_harnesses import resolve_projected_endpoint
     if not all(isinstance(x,str) and 1<=len(x)<=256 for x in (task_id,agent_id,claim_id)):
         raise ValueError("exact core claim required")
@@ -125,24 +166,38 @@ def complete_core_task(neo, *, task_id, agent_id, claim_id, projection, result):
                 summary=content[:1000],result_json=json.dumps(bound,allow_nan=False),
                 memory_json=json.dumps({"result":bound,"status":"DONE"},allow_nan=False),
                 completion_id=f"safe-fleet/complete/{task_id}/{claim_id}",run_id=uuid.uuid4().hex,memory_id=uuid.uuid4().hex)
-    with neo._session() as session:
-        with session.begin_transaction(timeout=10) as tx:
-            for key,query in (("projection_id",_LOCK_PROJECTION),("supply_id",_LOCK_SUPPLY),("task_node_id",_LOCK_TASK)):
-                row=tx.run(query,params).single()
+    commit_attempted=False
+    try:
+        with neo._session() as session:
+            with session.begin_transaction(timeout=10) as tx:
+                for key,query in (("projection_id",_LOCK_PROJECTION),("supply_id",_LOCK_SUPPLY),("task_node_id",_LOCK_TASK)):
+                    row=tx.run(query,params).single()
+                    if row is None:
+                        tx.rollback()
+                        return None
+                    params[key]=row["id"]
+                state=tx.run(_STATE,params).single()
+                if state is None or not _state_valid(dict(state),params):
+                    tx.rollback()
+                    return None
+                params["owner_receipt"]=state["owner_receipt"]
+                row=tx.run(_COMMIT,params).single()
                 if row is None:
                     tx.rollback()
                     return None
-                params[key]=row["id"]
-            state=tx.run(_STATE,params).single()
-            if state is None or not _state_valid(dict(state),params):
-                tx.rollback()
-                return None
-            params["owner_receipt"]=state["owner_receipt"]
-            row=tx.run(_COMMIT,params).single()
-            if row is None:
-                tx.rollback()
-                return None
-            delivered=dict(row["t"])
-            delivered.update(run_id=row["run_id"],memory_item_id=row["memory_item_id"])
-            tx.commit()
-            return delivered
+                delivered=dict(row["t"])
+                delivered.update(run_id=row["run_id"],memory_item_id=row["memory_item_id"])
+                commit_attempted=True
+                tx.commit()
+                return delivered
+    except Exception:
+        if commit_attempted:
+            # The write transaction context has exited. Do not retry it or
+            # re-enter a model loop. Unknown/failed readback preserves HOLD.
+            try:
+                confirmed=_reconcile_commit(neo,params)
+            except Exception:
+                confirmed=None
+            if confirmed is not None:
+                return confirmed
+        raise
