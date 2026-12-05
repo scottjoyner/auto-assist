@@ -808,6 +808,16 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
                 return "not_recorded"
             from . import mobile_inference_receipts as receipts
             try:
+                attribution = None
+                if isinstance(decoded, dict) and isinstance(resolved.get("artifact_fingerprint"), str):
+                    attribution = receipts.validated_attribution(
+                        decoded.get("mobile_execution_attribution"), mobile_request_id,
+                        body.model_handle, resolved["artifact_fingerprint"])
+                    if attribution is not None and decoded.get("model") != attribution["provider_model"]:
+                        attribution = None
+                if attribution is not None:
+                    return await asyncio.to_thread(receipts.finish, mobile_request_id, receipt_account,
+                                                   decoded, attribution=attribution)
                 return await asyncio.to_thread(receipts.finish, mobile_request_id, receipt_account, decoded)
             except Exception:
                 # Never turn a delivered completion into an automatic retry.
