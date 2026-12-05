@@ -161,10 +161,33 @@ def _completion_projection(record, loop, correlation_id, router_counts):
         return None
 
 
+def _physical_projection(record, loop, correlation_id, physical_counts):
+    raw = record.get("physical_completion_json")
+    execution = record.get("physical_execution_id")
+    if (not isinstance(raw,str) or len(raw)>8192 or not isinstance(execution,str)
+            or physical_counts[execution]!=1 or record.get("event_correlation_id")!=correlation_id):
+        return None
+    if "usage" not in loop and any(record.get(k) is not None for k in
+                                  ("prompt_tokens","completion_tokens","total_tokens","usage_source")):
+        return None
+    try:
+        from .core_physical_completion import journal_json
+        value=json.loads(raw)
+        canonical=journal_json(value,correlation_id=correlation_id,round_number=loop["round"],
+                               model_handle=loop["model_handle"],usage=loop.get("usage"))
+        if canonical!=raw or value["physical_execution_id"]!=execution:
+            return None
+        return value
+    except (ValueError,TypeError,KeyError,RecursionError,UnicodeError):
+        return None
+
+
 def project_events(records, correlation_id=None):
     # Scope duplicate detection to the visible bounded timeline, never the fleet.
     router_counts = Counter(row["router_request_id"] for row in records[:100]
                             if isinstance(row, dict) and isinstance(row.get("router_request_id"), str))
+    physical_counts = Counter(row["physical_execution_id"] for row in records[:100]
+                              if isinstance(row,dict) and isinstance(row.get("physical_execution_id"),str))
     rows = []
     for record in records[:100]:
         if not isinstance(record, dict):
@@ -177,9 +200,17 @@ def project_events(records, correlation_id=None):
         loop=_loop_projection(record,kind)
         if loop is not None:
             if kind == "agentloop.inference.received":
-                receipt = _completion_projection(record, loop, correlation_id, router_counts)
-                if receipt is not None:
-                    loop["completion_evidence"] = receipt
+                has_router = any(record.get(k) is not None for k in ("completion_json","router_request_id"))
+                has_physical = any(record.get(k) is not None for k in ("physical_completion_json","physical_execution_id"))
+                # No mapping between namespaces exists. A dual claim is ambiguous.
+                if has_router and not has_physical:
+                    receipt = _completion_projection(record, loop, correlation_id, router_counts)
+                    if receipt is not None:
+                        loop["completion_evidence"] = receipt
+                if has_physical and not has_router:
+                    receipt = _physical_projection(record,loop,correlation_id,physical_counts)
+                    if receipt is not None:
+                        loop["physical_completion_evidence"] = receipt
             event["agent_loop"]=loop
         rows.append(event)
     return rows
@@ -201,7 +232,9 @@ def read_timeline(correlation_id, account_id):
                        t.total_tokens AS total_tokens,t.token_usage_source AS usage_source,
                        t.correlation_id AS event_correlation_id,
                        t.agent_completion_json AS completion_json,
-                       t.agent_router_request_id AS router_request_id
+                       t.agent_router_request_id AS router_request_id,
+                       t.agent_physical_completion_json AS physical_completion_json,
+                       t.agent_physical_execution_id AS physical_execution_id
                 ORDER BY ts_ms ASC, event_type ASC LIMIT 101""", {"cid": correlation_id})]
     finally:
         neo.close()

@@ -53,7 +53,8 @@ CREATE (t:TraceEvent {event_id:$event_id, correlation_id:$cid,
     model_handle:$model_handle, agent_profile:$profile, agent_round:$round})
 SET t.tool=$tool, t.prompt_tokens=$prompt, t.completion_tokens=$completion,
     t.total_tokens=$total, t.token_usage_source=$usage_source,
-    t.agent_completion_json=$completion_evidence, t.agent_router_request_id=$router_request_id
+    t.agent_completion_json=$completion_evidence, t.agent_router_request_id=$router_request_id,
+    t.agent_physical_completion_json=$physical_completion, t.agent_physical_execution_id=$physical_execution_id
 CREATE (g)-[:HAS_EVENT]->(t)
 SET g.updated_at=datetime(), g.updated_at_ts=timestamp()
 FOREACH (_ IN CASE WHEN $terminal IS NULL THEN [] ELSE [1] END |
@@ -88,6 +89,7 @@ def reserve_graph_journal(neo_factory, identity):
     _write(neo_factory,_RESERVE,{**params,"cid":cid,"nonce":nonce},cid)
     seen = set()
     router_ids = set()
+    physical_ids = set()
 
     def emit(event):
         if (not isinstance(event,dict) or event.get("correlation_id") != cid
@@ -121,6 +123,19 @@ def reserve_graph_journal(neo_factory, identity):
             router_id = event["completion_evidence"]["router_request_id"]
             if router_id in router_ids:
                 raise ValueError("duplicate journal router execution identity")
+        physical_json = physical_id = None
+        if "physical_completion_evidence" in event:
+            if stage != "inference_completed" or "completion_evidence" in event:
+                raise ValueError("ambiguous physical completion namespace")
+            from .core_physical_completion import journal_json
+            evidence=event["physical_completion_evidence"]
+            counts=dict(prompt_tokens=usage.prompt_tokens,completion_tokens=usage.completion_tokens,
+                        total_tokens=usage.total_tokens) if accounted else None
+            physical_json=journal_json(evidence,correlation_id=cid,round_number=number,
+                                       model_handle=identity["model_handle"],usage=counts)
+            physical_id=evidence["physical_execution_id"]
+            if physical_id in physical_ids:
+                raise ValueError("duplicate journal physical execution identity")
         event_id = f"trace:{cid}:{number}:{stage}"
         terminal = None
         if _STAGES[stage].startswith("agentloop.run."):
@@ -134,8 +149,11 @@ def reserve_graph_journal(neo_factory, identity):
                 "completion":usage.completion_tokens if accounted else None,
                 "total":usage.total_tokens if accounted else None,
                 "usage_source":"provider_reported" if accounted else None,"terminal":terminal,
-                "completion_evidence":completion_json,"router_request_id":router_id},event_id)
+                "completion_evidence":completion_json,"router_request_id":router_id,
+                "physical_completion":physical_json,"physical_execution_id":physical_id},event_id)
         seen.add(key)
         if router_id is not None:
             router_ids.add(router_id)
+        if physical_id is not None:
+            physical_ids.add(physical_id)
     return emit

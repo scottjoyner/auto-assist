@@ -38,14 +38,17 @@ CALL {
            t.mobile_execution_json IS NOT NULL AS attribution_present,
            CASE WHEN size(t.agent_completion_json) <= 8192 THEN t.agent_completion_json ELSE null END AS completion_json,
            t.agent_completion_json IS NOT NULL AS completion_present,
-           t.agent_router_request_id AS router_request_id
+           t.agent_router_request_id AS router_request_id,
+           CASE WHEN size(t.agent_physical_completion_json) <= 8192 THEN t.agent_physical_completion_json ELSE null END AS physical_completion_json,
+           t.agent_physical_completion_json IS NOT NULL AS physical_completion_present,
+           t.agent_physical_execution_id AS physical_execution_id
     ORDER BY ts_ms ASC, event_type ASC LIMIT 101
 }
 RETURN selection.lane AS lane, selection.id AS selected_id,
        model_handle_mobile, model_handle, event_correlation_id, event_type,
        ts_ms, source, agent_profile, agent_round, tool, prompt_tokens, completion_tokens,
        total_tokens, usage_source, attribution, attribution_present, completion_json,
-       completion_present, router_request_id
+       completion_present, router_request_id, physical_completion_json, physical_completion_present, physical_execution_id
 ORDER BY lane, selected_id, ts_ms, event_type
 """
 
@@ -110,6 +113,8 @@ def reconcile_rows(account, mobile, specialist, records):
             for raw, event in zip(rows, events):
                 if raw.get("completion_present") or raw.get("router_request_id") is not None:
                     _require(event.get("agent_loop", {}).get("completion_evidence") is not None)
+                if raw.get("physical_completion_present") or raw.get("physical_execution_id") is not None:
+                    _require(event.get("agent_loop", {}).get("physical_completion_evidence") is not None)
             specialist_projections.append((account, cid, {
                 "schema_version":1, "source":"assistx_trace_index", "scope":"fleet_operator",
                 "account_id":account, "correlation_id":cid, "truncated":False, "events":events}))
