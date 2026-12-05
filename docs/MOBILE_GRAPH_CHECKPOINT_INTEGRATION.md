@@ -9,13 +9,19 @@ it does not create its legacy slot lock/marker or start its own heartbeat.
 The factory creates one MobilePhysicalEffectLease against the same
 FencedSlotLedger and the same broker-private marker directory. The mobile
 effect lease is the sole owner of the slot flock, durable inflight marker,
-renewal loop, pre-effect release and post-effect HOLD semantics.
+renewal loop, pre-effect release and post-effect HOLD semantics. Each bridge
+binds one graph task to one signed mobile claim; fan-out requires separately
+authorized child claims and one bridge per child.
 
 The broker calls the injected pre-dispatch admission callback only after the
 physical effect lease exists and before begin_effect. That callback must consume
 the owner-signed mobile permit and invoke MobilePhysicalLeaseCheck with
 lease_supplier=lambda: effect.lease and effect_lock_check=effect.check_lock.
-No request-supplied lease or callback is trusted.
+No request-supplied lease or callback is trusted. The effect lease's one
+heartbeat also rechecks HeavySlotBroker runtime authorization, absolute
+deadline and resource admission; a failed check signals cancellation and
+retains the slot. The pre-dispatch callback must return literal True only
+after both permit consumption and physical lease checking succeed.
 
 ## Checkpoint-before-release
 
