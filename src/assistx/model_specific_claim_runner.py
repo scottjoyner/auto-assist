@@ -34,7 +34,7 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
                            task_id: str, claim_id: str, agent_id: str,
                            projection, neo_factory: Callable,
                            broker: Callable, evidence_reader: Callable,
-                           count_tokens: Callable, journal_factory: Callable,
+                           count_tokens: Callable, journal_factory: Callable | None = None,
                            codec=None, clock=time.monotonic,
                            wall_seconds: int = 300) -> Result:
     """Execute at most one bounded loop for the exact live task claim.
@@ -86,6 +86,8 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
                 return None
             if not _positive(claims.get("max_attempts")) or not _positive(claims.get("max_input_tokens")) or not _positive(claims.get("max_output_tokens")):
                 return None
+            if operation == "deliver" and "complete" not in scopes:
+                return None
             if operation not in ("inference","deliver"):
                 if "context" not in scopes or operation not in _strings(claims.get("allowed_tools")):
                     return None
@@ -109,6 +111,9 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
         return Result("denied","",0)
     max_rounds = min(profile.rounds, initial["max_attempts"])
     budget = min(model.max_input_tokens,initial["max_input_tokens"])
+    if journal_factory is None:
+        from .model_specific_graph_journal import reserve_graph_journal
+        journal_factory = lambda run_identity: reserve_graph_journal(neo_factory, run_identity)
     journal = journal_factory(identity)
     if not callable(journal):
         raise RuntimeError("durable run journal required")
