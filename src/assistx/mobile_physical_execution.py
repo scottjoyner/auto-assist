@@ -244,7 +244,7 @@ class MobilePhysicalEffectLease:
 
         self._marker_fd = os.open(
             self.marker_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o600,
             dir_fd=self._dir_fd,
         )
@@ -271,9 +271,12 @@ class MobilePhysicalEffectLease:
             raise MobileExecutionHold("physical effect lock closed")
         lock_stat = os.fstat(self._lock_fd)
         marker_stat = os.fstat(self._marker_fd)
+        lock_path_stat = os.stat(self.lock_name, dir_fd=self._dir_fd, follow_symlinks=False)
         path_stat = os.stat(self.marker_name, dir_fd=self._dir_fd, follow_symlinks=False)
         if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
                 or lock_stat.st_mode & 0o077 or lock_stat.st_nlink != 1
+                or (lock_stat.st_dev, lock_stat.st_ino) !=
+                   (lock_path_stat.st_dev, lock_path_stat.st_ino)
                 or not stat.S_ISREG(marker_stat.st_mode) or marker_stat.st_uid != os.geteuid()
                 or marker_stat.st_mode & 0o077 or marker_stat.st_nlink != 1
                 or (marker_stat.st_dev, marker_stat.st_ino) !=
