@@ -71,7 +71,7 @@ def test_preflight_mismatch_never_sends(rig,http_native):
     with pytest.raises(CoreBrokerHold):rig.invoke()
     assert not http_native.requests
 
-@pytest.mark.parametrize("url",["http://8.8.8.8:1234/v1","http://localhost:1234/v1","http://user@127.0.0.1:1234/v1","http://127.0.0.1:1234/v1?x=y","http://127.0.0.1:1234/other"])
+@pytest.mark.parametrize("url",["http://192.168.1.1:80/v1","http://127.0.0.1:1023/v1","http://8.8.8.8:1234/v1","http://localhost:1234/v1","http://user@127.0.0.1:1234/v1","http://127.0.0.1:1234/v1?x=y","http://127.0.0.1:1234/other"])
 def test_invalid_endpoint_pin_rejected(http_native,url):
     pin=next(iter(http_native.pins.values()))
     with pytest.raises(CoreBrokerHold):replace(pin,base_url=url)

@@ -57,7 +57,7 @@ def test_all_core_endpoints_encrypt_and_witness_before_release(rig,terminal_stor
 
 def test_receipt_tamper_and_wrong_key_rejected(rig,terminal_store):
     rig.invoke();t=terminal_store;a,r,n,_=t.records[0]
-    for bad in (replace(r,signature="00"*64),replace(r,slot_binding_sha256="0"*64),
+    for bad in (replace(r,durable=False),replace(r,persisted_at_ms=0),replace(r,signature="00"*64),replace(r,slot_binding_sha256="0"*64),
                 replace(r,persisted_at_ms=r.persisted_at_ms+1),
                 replace(r,witness_root_sha256="a"*64)):
         assert not t.store.verify(a,bad,n)
