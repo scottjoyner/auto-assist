@@ -268,8 +268,9 @@ class MobileGraphCheckpointBridge:
                 self.checkpoint._identity_sha256
             )
             head = body.get("head")
-            expected_head = {"sequence": event["sequence"], "checksum": event["checksum"]}
-            if head != expected_head:
+            if (not isinstance(head, dict) or type(head.get("sequence")) is not int
+                    or head["sequence"] < event["sequence"]
+                    or not self.checkpoint.has_event_head(event["sequence"], event["checksum"])):
                 raise MobileGraphCheckpointHold("graph witness did not acknowledge terminal event")
             receipt_box_binding["sha256"] = binding.sha256
             receipt = MobileTerminalPersistenceReceipt(
@@ -360,8 +361,8 @@ class MobileGraphCheckpointBridge:
                 return False
             if self.checkpoint.load_completion(task_id) != completion:
                 return False
-            return self.checkpoint.witness.read(
-                self.checkpoint._identity_sha256
-            ) == body["head"]
+            return self.checkpoint.has_event_head(
+                receipt.witness_generation, receipt.witness_root_sha256
+            )
         except Exception:
             return False
