@@ -117,3 +117,18 @@ def test_trace_switch_is_closed_by_default_and_rechecked(monkeypatch):
     monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","1")
     assert c.get("/api/v1/traces",headers=OPERATOR).status_code == 404
     assert len(calls)==1
+
+
+def test_core_macbook_text_profile_projects_without_vision_or_payload_claims():
+    row = {"ts_ms": 100, "source": "model_specific_agent_loop",
+           "event_type": "agentloop.inference.received", "agent_profile": "omni_text",
+           "agent_round": 1, "model_handle": "exact-macbook-instance",
+           "prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10,
+           "usage_source": "provider_reported", "payload": "private", "hardware_attested": True}
+    event = traces.project_events([row])[0]
+    assert event["agent_loop"] == {
+        "profile": "omni_text", "round": 1, "model_handle": "exact-macbook-instance",
+        "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+        "usage_source": "provider_reported"}
+    assert set(event) == {"ts_ms", "event_type", "agent_loop"}
+    assert "agent_loop" not in traces.project_events([{**row, "agent_profile": "invented"}])[0]
