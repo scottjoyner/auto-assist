@@ -103,6 +103,11 @@ class FakeNeo:
         )
         return {"id": task_id, "claim_id": kwargs.get("claim_id")}
 
+    def complete_core_task(self, *, task_id, agent_id, claim_id, projection, result):
+        return self.complete_task(task_id,agent_id,"DONE",claim_id=claim_id,
+                                  result={**result,"projection_generation":projection.generation,
+                                          "projection_revision":projection.revision,"claim_id":claim_id})
+
     def complete_task(
         self,
         task_id: str,
