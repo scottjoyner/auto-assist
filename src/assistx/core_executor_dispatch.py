@@ -26,6 +26,7 @@ class CoreExecutorDispatch:
     count_tokens: Callable
     journal_factory: Callable | None = None
     codec: object | None = None
+    preflight: Callable | None = None
 
     def __call__(self, *, alias, task_family, request, task_id, claim_id,
                  agent_id, projection, neo_factory, cancel_event, wall_seconds):
@@ -34,7 +35,7 @@ class CoreExecutorDispatch:
             if cancel_event.is_set():
                 raise PermissionError("core dispatch cancelled")
         check_cancel()
-        token = self.issue_existing_claim_token(task_id, claim_id, agent_id)
+        token = self.issue_existing_claim_token(task_id, claim_id, agent_id, alias)
         check_cancel()
         def broker(*args):
             check_cancel()
