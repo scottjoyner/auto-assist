@@ -263,6 +263,22 @@ def test_same_task_new_claim_must_wait_for_prior_lease(ledger):
     ledger.validate_effect(active, now_ms=NOW + 1)
 
 
+@pytest.mark.parametrize("allow_expired_reclaim", [False, True])
+def test_expired_occupied_task_cannot_acquire_second_slot(ledger, allow_expired_reclaim):
+    ledger.acquire("same-task", "claim-1", duration_ms=100, now_ms=NOW)
+    assert ledger.free_slots(now_ms=NOW + 101) == (1,)
+    with pytest.raises(SlotLeaseDenied, match="duplicate_active_task_claim"):
+        ledger.acquire("same-task", "claim-2", now_ms=NOW + 101, slot_index=1,
+                       allow_expired_reclaim=allow_expired_reclaim)
+
+
+def test_small_clock_regression_below_committed_highwater_is_rejected(ledger):
+    acquired = ledger.acquire("small-clock-task", "claim-a", now_ms=NOW + 1_000)
+    with pytest.raises(SlotLeaseDenied, match="resource_clock_rollback_or_corruption"):
+        ledger.validate_effect(acquired, now_ms=NOW + 999)
+    ledger.validate_effect(acquired, now_ms=NOW + 1_001)
+
+
 def test_clock_rollback_fails_even_when_grant_and_slot_still_current(ledger):
     acquired = ledger.acquire("clock-task", "claim-a", now_ms=NOW + 20_000)
     with pytest.raises(SlotLeaseDenied, match="resource_clock_rollback_or_corruption"):
