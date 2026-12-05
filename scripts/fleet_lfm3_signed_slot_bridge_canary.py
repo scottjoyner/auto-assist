@@ -107,9 +107,9 @@ def _bounded_model_child(sender: Any) -> None:
 def run_bounded_fixed_inference() -> dict[str, int]:
     """Hard 8s child-process deadline, shorter than the 11s slot lease.
 
-    On timeout, terminate/kill the HTTP client before releasing the slot.
-    A remote upstream may continue work after disconnect, so full upstream
-    exclusivity remains a separate release blocker.
+    On timeout, terminate/kill the HTTP client. The caller must retain
+    occupancy on uncertain effects: a remote upstream may continue work
+    after disconnect, so client termination is not proof of quiescence.
     """
     ctx = multiprocessing.get_context("spawn")
     receiver, sender = ctx.Pipe(duplex=False)
@@ -232,9 +232,14 @@ class Handler(BaseHTTPRequestHandler):
         lease = None
         tokens = None
         slot_release_confirmed = False
+        effect_may_have_started = False
+        terminal_observed = False
         try:
             lease = self.server.ledger.acquire("staging-lfm3-fixed-prompt", nonce, duration_ms=MAX_SLOT_MS)
             self.server.ledger.validate_effect(lease)
+            # Set before invocation: even a transport exception cannot prove
+            # that no upstream inference began.
+            effect_may_have_started = True
             result = run_bounded_fixed_inference()  # killable 8s fixed-prompt child
             # An owner grant/slot revoked during model generation must not
             # produce a positive result. Fences stale COMMIT-like responses.
@@ -242,10 +247,13 @@ class Handler(BaseHTTPRequestHandler):
             tokens = result.get("completion_tokens")
             if type(tokens) is not int or not 1 <= tokens <= 4:
                 raise ValueError("invalid_physical_token_count")
+            terminal_observed = True
         except (SlotLeaseDenied, ValueError, OSError, TimeoutError):
             tokens = None
         finally:
-            if lease is not None:
+            # Only a pre-effect refusal or validated terminal result permits
+            # release. Uncertain execution remains occupied across expiry.
+            if lease is not None and (not effect_may_have_started or terminal_observed):
                 try:
                     self.server.ledger.release(lease)
                     slot_release_confirmed = True
@@ -255,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
         # complete. This still isn't a distributed production Task COMMIT.
         if slot_release_confirmed and type(tokens) is int and 1 <= tokens <= 4:
             return self._reply(200, "signed_private_slot_fenced_staging_witness", tokens=tokens)
+        if effect_may_have_started and not terminal_observed:
+            return self._reply(423, "upstream_effect_uncertain_slot_retained")
         return self._reply(423, "host_slot_or_physical_model_unavailable")
 
 
