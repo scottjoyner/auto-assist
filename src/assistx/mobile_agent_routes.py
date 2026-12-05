@@ -824,6 +824,41 @@ def register_mobile_agent_routes(
                                 headers={"Cache-Control": "private, no-store"})
         return JSONResponse(content=result, headers={"Cache-Control": "private, no-store"})
 
+    @router.get("/api/v1/traces/execution-accounting", tags=["kipnerter-mobile"])
+    def mobile_execution_accounting(request: Request):
+        from .execution_receipt_selection import read_selected, parse_selection
+        no_cache = {"Cache-Control": "private, no-store"}
+
+        def authorize():
+            if os.getenv("KIPNERTER_EXECUTION_ACCOUNTING_ENABLED", "0") != "1":
+                raise HTTPException(status_code=404, detail="Execution accounting unavailable", headers=no_cache)
+            # Direct receipt access has its own independent enable switch.
+            trace_surface_enabled(receipts=True)
+            return trace_operator_account(request)
+
+        account = authorize()
+        try:
+            pairs = list(request.query_params.multi_items())
+            if len(pairs) > 2 or len({key for key, _ in pairs}) != len(pairs):
+                raise ValueError("invalid selection")
+            values = dict(pairs)
+            if set(values) - {"mobile_ids", "specialist_ids"}:
+                raise ValueError("invalid selection")
+            mobile, specialist = parse_selection(values.get("mobile_ids", ""), values.get("specialist_ids", ""))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid accounting selection", headers=no_cache) from None
+        try:
+            result = read_selected(account, mobile, specialist)
+        except Exception:
+            # Missing, foreign, malformed or unavailable graph data share one
+            # response; never disclose which selected ID belongs to another user.
+            if authorize() != account:
+                raise HTTPException(status_code=403, detail="Trace identity changed", headers=no_cache)
+            raise HTTPException(status_code=503, detail="Execution accounting unavailable", headers=no_cache) from None
+        if authorize() != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed", headers=no_cache)
+        return JSONResponse(content=result, headers=no_cache)
+
     @router.get("/api/v1/model/inference-receipt", tags=["kipnerter-mobile"])
     def mobile_inference_receipt(request: Request, request_id: str):
         trace_surface_enabled(receipts=True)

@@ -1,6 +1,10 @@
 """Read-only, bounded operator trace projection; no raw event payloads."""
 from datetime import datetime, timezone
+from collections import Counter
+import json
 import re
+
+from .core_completion_evidence import completion_journal_json
 
 _ID = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 _TYPE = re.compile(r"[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){1,3}")
@@ -105,7 +109,7 @@ _LOOP_KINDS = frozenset({
     "agentloop.run.invalid_result","agentloop.run.invalid_tool_result","agentloop.run.tool_rejected",
     "agentloop.run.budget_exhausted","agentloop.run.repeated_tool",
 })
-_PROFILES = frozenset({"lfm3","inkling","qwen","ornith","omni"})
+_PROFILES = frozenset({"lfm3","inkling","qwen","ornith","omni","omni_text"})
 _TOOLS = frozenset({"knowledge.read","trace.read","fleet.read"})
 
 
@@ -132,7 +136,35 @@ def _loop_projection(record, kind):
     return result
 
 
-def project_events(records):
+def _completion_projection(record, loop, correlation_id, router_counts):
+    """Only a canonical, journal-bound receipt can contribute execution identity."""
+    raw = record.get("completion_json")
+    router = record.get("router_request_id")
+    if (not isinstance(raw, str) or len(raw) > 8192
+            or not isinstance(router, str) or router_counts[router] != 1
+            or record.get("event_correlation_id") != correlation_id):
+        return None
+    # A missing usage report differs from malformed persisted usage.
+    if "usage" not in loop and any(record.get(key) is not None for key in
+                                  ("prompt_tokens", "completion_tokens", "total_tokens", "usage_source")):
+        return None
+    try:
+        value = json.loads(raw)
+        canonical = completion_journal_json(
+            value, correlation_id=correlation_id, round_number=loop["round"],
+            model_handle=loop["model_handle"], usage=loop.get("usage"))
+        # Writer uses exact canonical JSON; reject duplicate keys and any mutation.
+        if canonical != raw or value["router_request_id"] != router:
+            return None
+        return value
+    except (ValueError, TypeError, KeyError, RecursionError, UnicodeError):
+        return None
+
+
+def project_events(records, correlation_id=None):
+    # Scope duplicate detection to the visible bounded timeline, never the fleet.
+    router_counts = Counter(row["router_request_id"] for row in records[:100]
+                            if isinstance(row, dict) and isinstance(row.get("router_request_id"), str))
     rows = []
     for record in records[:100]:
         if not isinstance(record, dict):
@@ -144,6 +176,10 @@ def project_events(records):
         event={"ts_ms": ts, "event_type": kind}
         loop=_loop_projection(record,kind)
         if loop is not None:
+            if kind == "agentloop.inference.received":
+                receipt = _completion_projection(record, loop, correlation_id, router_counts)
+                if receipt is not None:
+                    loop["completion_evidence"] = receipt
             event["agent_loop"]=loop
         rows.append(event)
     return rows
@@ -162,7 +198,10 @@ def read_timeline(correlation_id, account_id):
                        t.source AS source,t.agent_profile AS agent_profile,
                        t.agent_round AS agent_round,t.model_handle AS model_handle,t.tool AS tool,
                        t.prompt_tokens AS prompt_tokens,t.completion_tokens AS completion_tokens,
-                       t.total_tokens AS total_tokens,t.token_usage_source AS usage_source
+                       t.total_tokens AS total_tokens,t.token_usage_source AS usage_source,
+                       t.correlation_id AS event_correlation_id,
+                       t.agent_completion_json AS completion_json,
+                       t.agent_router_request_id AS router_request_id
                 ORDER BY ts_ms ASC, event_type ASC LIMIT 101""", {"cid": correlation_id})]
     finally:
         neo.close()
@@ -171,7 +210,7 @@ def read_timeline(correlation_id, account_id):
     result={"schema_version": 1, "source": "assistx_trace_index",
             "scope": "fleet_operator", "account_id": account_id,
             "correlation_id": correlation_id, "truncated": len(records) > 100,
-            "events": project_events(records)}
+            "events": project_events(records, correlation_id)}
     # Derive from this exact timeline observation, never from the older index.
     from .agent_loop_trace_summary import is_loop_id,summarize
     if is_loop_id(correlation_id) and not result["truncated"] and len(result["events"])==len(records):
