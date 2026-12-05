@@ -147,3 +147,82 @@ def test_consolidated_trace_routes_require_real_proxy_peer(monkeypatch):
     monkeypatch.setenv("KIPNERTER_EVIDENCE_PROXY_PEERS","127.0.0.1")
     assert c.get("/api/v1/traces",headers=OPERATOR).status_code==200
     assert len(calls)==1
+
+
+
+def _broker_trace_fixture():
+    import json
+    from uuid import uuid4
+    cid = "agentloop:" + "a" * 64
+    usage = {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}
+    evidence = {"schema_version": 1, "source": "trusted_broker_reported_completion",
+                "hardware_attested": False, "correlation_id": cid, "round": 1,
+                "router_request_id": str(uuid4()), "response_sha256": "a" * 64,
+                "node_id": "macbook-air", "runtime_instance_id": "fixture-runtime",
+                "model_instance_id": "fixture-instance", "provider_model": "fixture-model",
+                "artifact_fingerprint": "fixture-artifact", "usage": usage,
+                "usage_source": "provider_reported"}
+    encode = lambda value: json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    row = {"ts_ms": 100, "source": "model_specific_agent_loop",
+           "event_type": "agentloop.inference.received", "agent_profile": "omni_text",
+           "agent_round": 1, "model_handle": "fixture-instance", **usage,
+           "usage_source": "provider_reported", "completion_json": encode(evidence),
+           "event_correlation_id": cid, "router_request_id": evidence["router_request_id"],
+           "payload": "private"}
+    return cid, evidence, row, encode
+
+
+def test_operator_projection_reconciles_canonical_broker_receipt():
+    cid, evidence, row, encode = _broker_trace_fixture()
+    projected = traces.project_events([row], cid)[0]
+    assert projected["agent_loop"]["completion_evidence"] == evidence
+    assert projected["agent_loop"]["profile"] == "omni_text"
+    assert "private" not in str(projected)
+    assert "completion_json" not in projected
+    assert projected["agent_loop"]["completion_evidence"]["hardware_attested"] is False
+    legacy = {key: value for key, value in row.items()
+              if key not in {"completion_json", "router_request_id"}}
+    assert "completion_evidence" not in traces.project_events([legacy], cid)[0]["agent_loop"]
+    assert traces.project_events([legacy], cid)[0]["agent_loop"]["usage"]["total_tokens"] == 10
+
+
+def test_operator_projection_rejects_invalid_or_foreign_broker_receipts():
+    cid, evidence, row, encode = _broker_trace_fixture()
+    variants = [
+        {**row, "completion_json": encode({**evidence, "hardware_attested": True})},
+        {**row, "completion_json": encode({**evidence, "round": 2})},
+        {**row, "completion_json": encode({**evidence, "model_instance_id": "other"})},
+        {**row, "completion_json": encode({**evidence, "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}})},
+        {**row, "completion_json": encode({**evidence, "payload": "private"})},
+        {**row, "completion_json": row["completion_json"] + " "},
+        {**row, "completion_json": '{"schema_version":1,' + row["completion_json"][1:]},
+        {**row, "router_request_id": "wrong"},
+        {**row, "event_correlation_id": "agentloop:" + "b" * 64},
+        {**row, "completion_json": "[" * 8192},
+        {**row, "completion_json": "x" * 8193},
+    ]
+    for invalid in variants:
+        projected = traces.project_events([invalid], cid)[0]
+        assert "completion_evidence" not in projected["agent_loop"]
+    assert "completion_evidence" not in traces.project_events([row], "agentloop:" + "b" * 64)[0]["agent_loop"]
+    assert "completion_evidence" not in traces.project_events([row])[0]["agent_loop"]
+
+
+def test_operator_projection_withholds_repeated_router_identity_and_noncompletion():
+    cid, evidence, row, encode = _broker_trace_fixture()
+    for item in traces.project_events([row, {**row, "ts_ms": 101}], cid):
+        assert "completion_evidence" not in item["agent_loop"]
+    started = {**row, "event_type": "agentloop.inference.started"}
+    assert "completion_evidence" not in traces.project_events([started], cid)[0]["agent_loop"]
+
+
+def test_operator_projection_preserves_missing_usage_without_inventing_zero():
+    cid, evidence, row, encode = _broker_trace_fixture()
+    absent = {**evidence, "usage": None, "usage_source": None}
+    row = {**row, "completion_json": encode(absent),
+           "prompt_tokens": None, "completion_tokens": None, "total_tokens": None, "usage_source": None}
+    projection = traces.project_events([row], cid)[0]["agent_loop"]
+    assert projection["completion_evidence"]["usage"] is None
+    assert "usage" not in projection
+    invalid = {**row, "prompt_tokens": False}
+    assert "completion_evidence" not in traces.project_events([invalid], cid)[0]["agent_loop"]
