@@ -2,6 +2,17 @@ import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from assistx import mobile_agent_routes as mobile
+
+
+def _proxy_client(app):
+    # Compatible with the pinned Starlette TestClient as well as newer builds.
+    # Set the actual ASGI peer, not a caller-controlled forwarding header.
+    async def trusted_peer(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": ("127.0.0.1", 50000)}
+        await app(scope, receive, send)
+    return TestClient(trusted_peer)
+
 from assistx import mobile_inference_receipts as receipts
 
 CID = "kmr:" + "a"*32
@@ -79,7 +90,7 @@ def test_scoped_endpoint(monkeypatch):
     router = APIRouter()
     mobile.register_mobile_agent_routes(router,lambda *_:"legacy")
     app.include_router(router)
-    client = TestClient(app, client=("127.0.0.1",50000))
+    client = _proxy_client(app)
     url = "/api/v1/model/inference-receipt"
     assert client.get(url,params={"request_id":CID}).status_code == 403
     assert client.get(url,params={"request_id":"bad"},headers={"Tailscale-User-Login":"owner@example.com"}).status_code == 422
@@ -130,7 +141,7 @@ def test_chat_dispatch_and_receipt_share_id(monkeypatch):
     router = APIRouter()
     mobile.register_mobile_agent_routes(router,lambda *_:"legacy")
     app.include_router(router)
-    client = TestClient(app, client=("127.0.0.1",50000))
+    client = _proxy_client(app)
     url = "/api/v1/model/chat/completions"
     payload = {"model_handle":MODEL,"messages":[{"role":"user","content":"private prompt"}],"stream":False}
     headers = {"Tailscale-User-Login":"owner@example.com"}
