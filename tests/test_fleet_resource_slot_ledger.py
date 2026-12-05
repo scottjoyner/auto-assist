@@ -89,7 +89,7 @@ def test_reuse_after_lease_expiry_advances_fence_and_rejects_original(ledger):
     first = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.validate_effect(first, now_ms=NOW + 501)
-    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501)
+    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501, allow_expired_reclaim=True)
     assert other.slot == first.slot and other.epoch == first.epoch + 1
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.release(first, now_ms=NOW + 501)
@@ -345,3 +345,27 @@ def test_inconsistent_empty_or_occupied_slot_rows_hold(ledger, sql):
         conn.execute(sql)
     with pytest.raises(SlotLeaseDenied, match="slot_layout_invalid"):
         ledger.acquire("task-one","claim-one",now_ms=NOW)
+
+
+def test_expired_physical_effect_is_held_by_default(ledger):
+    first = ledger.acquire("task-one","claim-one",duration_ms=500,now_ms=NOW,slot_index=0)
+    assert ledger.free_slots(now_ms=NOW+501) == (1,)
+    with pytest.raises(SlotLeaseDenied,match="slots_exhausted"):
+        ledger.acquire("task-two","claim-two",now_ms=NOW+501,slot_index=0)
+    second = ledger.acquire("task-two","claim-two",now_ms=NOW+501)
+    assert second.slot == 1
+    assert ledger.free_slots(now_ms=NOW+502) == ()
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT fence_epoch,task_id FROM resource_slot WHERE slot=0").fetchone() == (first.epoch,first.task_id)
+
+
+@pytest.mark.parametrize("slot",[-1,2,True,"0"])
+def test_invalid_exact_slot_selection_is_denied(ledger,slot):
+    with pytest.raises(SlotLeaseDenied,match="invalid_requested_slot"):
+        ledger.acquire("task-one","claim-one",now_ms=NOW,slot_index=slot)
+
+
+@pytest.mark.parametrize("policy",[0,1,None,"false"])
+def test_invalid_reclaim_policy_is_denied(ledger,policy):
+    with pytest.raises(SlotLeaseDenied,match="invalid_reclaim_policy"):
+        ledger.acquire("task-one","claim-one",now_ms=NOW,allow_expired_reclaim=policy)
