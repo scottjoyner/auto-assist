@@ -54,18 +54,23 @@ class ToolProposalHandoff:
                  producer_key: Ed25519PublicKey, approved_schema_digests: Mapping[str, str],
                  verify_executor: Callable[[str], Mapping[str, Any]],
                  read_claim: Callable[[str], Mapping[str, Any]],
-                 assert_consumed: Callable[[ToolProposal, Mapping[str, Any]], None]):
+                 assert_consumed: Callable[[ToolProposal, Mapping[str, Any]], None] | None = None,
+                 assert_consumed_token: Callable[[ToolProposal, Mapping[str, Any], str], None] | None = None):
         if (not _identity(producer_id) or not isinstance(producer_key, Ed25519PublicKey)
                 or producer_key.public_bytes(Encoding.Raw, PublicFormat.Raw)
                 == custody.review_key.public_bytes(Encoding.Raw, PublicFormat.Raw)
                 or not approved_schema_digests
                 or any(not _identity(k) or not _hex(v) for k, v in approved_schema_digests.items())
-                or not all(callable(f) for f in (verify_executor, read_claim, assert_consumed))):
+                or not all(callable(f) for f in (verify_executor, read_claim))
+                or (assert_consumed is None) == (assert_consumed_token is None)
+                or (assert_consumed is not None and not callable(assert_consumed))
+                or (assert_consumed_token is not None and not callable(assert_consumed_token))):
             raise ToolCustodyHold("handoff_configuration_invalid")
         self._custody, self._producer, self._key = custody, producer_id, producer_key
         self._schemas = dict(approved_schema_digests)
         self._verify_executor, self._read_claim = verify_executor, read_claim
         self._assert_consumed = assert_consumed
+        self._assert_consumed_token = assert_consumed_token
 
     def _check_time(self, handoff: SignedProposalHandoff) -> None:
         now = int(time.time() * 1000)
@@ -128,7 +133,11 @@ class ToolProposalHandoff:
             expiry = state.get(field)
             if type(expiry) is not int or expiry < exp * 1000:
                 raise ToolCustodyHold("handoff_live_claim_expired")
-        self._assert_consumed(proposal, claims)
+        if self._assert_consumed_token is not None:
+            self._assert_consumed_token(proposal, claims, token)
+        else:
+            assert self._assert_consumed is not None
+            self._assert_consumed(proposal, claims)
         self._check_time(handoff)
         return claims
 
