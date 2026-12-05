@@ -126,6 +126,7 @@ def configured_broker(tmp_path, checkpoint, args, *, pre_dispatch=None, resource
     bridge = MobileGraphCheckpointBridge(
         ledger=ledger,
         checkpoint=checkpoint,
+        checkpoint_task_id=task_id,
         mobile_target=MOBILE_TARGET,
         mobile_identity=MOBILE_IDENTITY,
         lease_task_id="mobile-task",
