@@ -30,6 +30,8 @@ PROFILES = MappingProxyType({
                     "Plan complex work, inspect relevant evidence and distinguish facts from assumptions."),
     "ornith": Profile("specialist", 4, 4096, _READ,
                       "Review a bounded specialist task against supplied evidence."),
+    "omni_text": Profile("classifier", 2, 512, _READ,
+                          "Classify or extract supplied text concisely. State uncertainty; do not claim visual inspection."),
     "omni": Profile("vision", 2, 2048, _READ,
                     "Describe supplied visual evidence and state uncertainties."),
 })
@@ -71,7 +73,8 @@ class Result:
 
 def run_loop(binding: Binding, request: str, correlation_id: str, *,
              authorize: Callable, invoke: Callable, read_tool: Callable,
-             emit: Callable, max_rounds: int | None = None) -> Result:
+             emit: Callable, max_rounds: int | None = None,
+             max_output_tokens: int | None = None) -> Result:
     """Execute a bounded read-only loop through supplied authorized adapters.
 
     authorize(binding, operation) must return literal True for every operation.
@@ -91,6 +94,10 @@ def run_loop(binding: Binding, request: str, correlation_id: str, *,
     if max_rounds is not None and (type(max_rounds) is not int or not 1 <= max_rounds <= profile.rounds):
         raise ValueError("invalid claim round budget")
     rounds = max_rounds if max_rounds is not None else profile.rounds
+    if max_output_tokens is not None and (type(max_output_tokens) is not int
+            or not 1 <= max_output_tokens <= profile.output_tokens):
+        raise ValueError("invalid claim output budget")
+    output_budget = max_output_tokens if max_output_tokens is not None else profile.output_tokens
     observations = []
     seen = set()
 
@@ -109,7 +116,7 @@ def run_loop(binding: Binding, request: str, correlation_id: str, *,
             return Result("denied", "", index - 1)
         try:
             decision = invoke(binding, profile.instruction, request, tuple(observations),
-                              profile.output_tokens)
+                              output_budget)
         except Exception:
             # Transport failure may have executed the remote request. No retry.
             event("inference_unconfirmed", index)
