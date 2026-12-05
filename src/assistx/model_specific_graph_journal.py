@@ -8,6 +8,7 @@ import re
 import uuid
 
 from .model_specific_agent_loop import PROFILES, ReportedUsage
+from .core_completion_evidence import completion_journal_json
 
 _STAGES = {
     "inference_start":"agentloop.inference.started",
@@ -52,6 +53,7 @@ CREATE (t:TraceEvent {event_id:$event_id, correlation_id:$cid,
     model_handle:$model_handle, agent_profile:$profile, agent_round:$round})
 SET t.tool=$tool, t.prompt_tokens=$prompt, t.completion_tokens=$completion,
     t.total_tokens=$total, t.token_usage_source=$usage_source,
+    t.agent_completion_json=$completion_evidence, t.agent_router_request_id=$router_request_id,
     t.agent_physical_completion_json=$physical_completion, t.agent_physical_execution_id=$physical_execution_id
 CREATE (g)-[:HAS_EVENT]->(t)
 SET g.updated_at=datetime(), g.updated_at_ts=timestamp()
@@ -86,6 +88,7 @@ def reserve_graph_journal(neo_factory, identity):
     params = {k:identity[k] for k in ("task_id","claim_id","agent_id","projection_generation","model_handle","profile")}
     _write(neo_factory,_RESERVE,{**params,"cid":cid,"nonce":nonce},cid)
     seen = set()
+    router_ids = set()
     physical_ids = set()
 
     def emit(event):
@@ -106,10 +109,24 @@ def reserve_graph_journal(neo_factory, identity):
             raise ValueError("unexpected trace tool")
         usage = ReportedUsage(event.get("prompt_tokens"),event.get("completion_tokens"),event.get("total_tokens"))
         accounted = stage == "inference_completed" and event.get("usage_source") == "provider_reported" and usage.valid()
+        completion_json = None
+        router_id = None
+        if "completion_evidence" in event:
+            if stage != "inference_completed":
+                raise ValueError("completion evidence on noncompletion stage")
+            evidence_usage = ({"prompt_tokens": usage.prompt_tokens,
+                               "completion_tokens": usage.completion_tokens,
+                               "total_tokens": usage.total_tokens} if accounted else None)
+            completion_json = completion_journal_json(
+                event["completion_evidence"], correlation_id=cid, round_number=number,
+                model_handle=identity["model_handle"], usage=evidence_usage)
+            router_id = event["completion_evidence"]["router_request_id"]
+            if router_id in router_ids:
+                raise ValueError("duplicate journal router execution identity")
         physical_json = physical_id = None
         if "physical_completion_evidence" in event:
-            if stage!="inference_completed":
-                raise ValueError("physical evidence on noncompletion stage")
+            if stage != "inference_completed" or "completion_evidence" in event:
+                raise ValueError("ambiguous physical completion namespace")
             from .core_physical_completion import journal_json
             evidence=event["physical_completion_evidence"]
             counts=dict(prompt_tokens=usage.prompt_tokens,completion_tokens=usage.completion_tokens,
@@ -132,8 +149,11 @@ def reserve_graph_journal(neo_factory, identity):
                 "completion":usage.completion_tokens if accounted else None,
                 "total":usage.total_tokens if accounted else None,
                 "usage_source":"provider_reported" if accounted else None,"terminal":terminal,
+                "completion_evidence":completion_json,"router_request_id":router_id,
                 "physical_completion":physical_json,"physical_execution_id":physical_id},event_id)
         seen.add(key)
+        if router_id is not None:
+            router_ids.add(router_id)
         if physical_id is not None:
             physical_ids.add(physical_id)
     return emit
