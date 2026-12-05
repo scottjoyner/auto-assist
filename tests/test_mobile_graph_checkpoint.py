@@ -56,7 +56,8 @@ def slot_setup(root: Path, profile: Profile):
     return ledger, directory, target
 
 
-def configured_broker(tmp_path, checkpoint, args, *, pre_dispatch=None):
+def configured_broker(tmp_path, checkpoint, args, *, pre_dispatch=None, resource_guard=None,
+                      cancel_upstream=None, upstream_override=None, heartbeat_seconds=5.0):
     profile = args["profiles"][0]
     ledger, directory, target = slot_setup(tmp_path, profile)
     task_id = args["plan"].fragments[0].work.task_id
@@ -64,6 +65,8 @@ def configured_broker(tmp_path, checkpoint, args, *, pre_dispatch=None):
 
     def upstream(runtime, call_id, slot, epoch, planned, deadline):
         calls.append(call_id)
+        if upstream_override is not None:
+            return upstream_override(runtime, call_id, slot, epoch, planned, deadline)
         return Terminal(
             call_id, runtime.pin.runtime_instance_id, runtime.generation,
             slot, epoch, profile.model, "graph-backed specialist answer",
@@ -79,7 +82,8 @@ def configured_broker(tmp_path, checkpoint, args, *, pre_dispatch=None):
         lease_claim_id="mobile-claim",
         marker_directory=directory,
         owner_check=lambda *_: True,
-        cancel_upstream=lambda call_id: None,
+        cancel_upstream=cancel_upstream or (lambda call_id: None),
+        heartbeat_seconds=heartbeat_seconds,
         pre_dispatch_check=pre_dispatch or (
             lambda _profile, _planned, effect, _deadline:
                 effect.check_lock(effect.lease, MOBILE_TARGET, MOBILE_IDENTITY)
@@ -87,7 +91,7 @@ def configured_broker(tmp_path, checkpoint, args, *, pre_dispatch=None):
     )
     broker = HeavySlotBroker(
         ledger, directory, profile, target, lambda *_: True, upstream,
-        resource_guard=lambda *_: True,
+        resource_guard=resource_guard or (lambda *_: True),
         effect_lease_factory=bridge.create_effect,
         pre_dispatch_check=bridge.before_dispatch_check,
         lease_identity=bridge.lease_identity,
@@ -173,3 +177,37 @@ def test_mobile_pre_dispatch_refusal_releases_unstarted_effect_lease(tmp_path):
     assert not list(directory.glob("*.inflight"))
     assert len(ledger.free_slots()) == ledger.capacity
     assert not calls
+
+
+
+def test_mobile_effect_heartbeat_rechecks_broker_resource_guard(tmp_path):
+    args, _, _, checkpoint, _ = make_witnessed_checkpoint(tmp_path)
+    task_id = args["plan"].fragments[0].work.task_id
+    checkpoint.mark_in_flight(task_id, attempt_id="a" * 32, request_sha256="b" * 64)
+    allowed = [True]
+    cancelled = []
+
+    def upstream(runtime, call_id, slot, epoch, planned, deadline):
+        allowed[0] = False
+        time.sleep(0.08)
+        return Terminal(
+            call_id, runtime.pin.runtime_instance_id, runtime.generation,
+            slot, epoch, args["profiles"][0].model, "late answer",
+            planned.prompt_tokens, 32, "stop", True, False,
+        )
+
+    broker, planned, ledger, directory, bridge, calls = configured_broker(
+        tmp_path, checkpoint, args,
+        resource_guard=lambda *_: allowed[0],
+        cancel_upstream=cancelled.append,
+        upstream_override=upstream,
+        heartbeat_seconds=0.02,
+    )
+
+    with pytest.raises(Exception):
+        broker(args["profiles"][0], planned, time.monotonic() + 15)
+
+    assert list(directory.glob("*.inflight"))
+    assert len(ledger.free_slots()) == ledger.capacity - 1
+    assert len(calls) == 1
+    assert cancelled == calls
