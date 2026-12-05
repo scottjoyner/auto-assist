@@ -232,9 +232,14 @@ class Handler(BaseHTTPRequestHandler):
         lease = None
         tokens = None
         slot_release_confirmed = False
+        effect_started = False
+        effect_result_verified = False
         try:
             lease = self.server.ledger.acquire("staging-lfm3-fixed-prompt", nonce, duration_ms=MAX_SLOT_MS)
             self.server.ledger.validate_effect(lease)
+            # From here, a timeout or killed HTTP client is not evidence
+            # that the model server stopped its physical effect.
+            effect_started = True
             result = run_bounded_fixed_inference()  # killable 8s fixed-prompt child
             # An owner grant/slot revoked during model generation must not
             # produce a positive result. Fences stale COMMIT-like responses.
@@ -242,10 +247,13 @@ class Handler(BaseHTTPRequestHandler):
             tokens = result.get("completion_tokens")
             if type(tokens) is not int or not 1 <= tokens <= 4:
                 raise ValueError("invalid_physical_token_count")
+            effect_result_verified = True
         except (SlotLeaseDenied, ValueError, OSError, TimeoutError):
             tokens = None
         finally:
-            if lease is not None:
+            # Keep ambiguous occupied slots fenced, including across gateway
+            # restart. Recovery requires independent owner quiescence evidence.
+            if lease is not None and (not effect_started or effect_result_verified):
                 try:
                     self.server.ledger.release(lease)
                     slot_release_confirmed = True
