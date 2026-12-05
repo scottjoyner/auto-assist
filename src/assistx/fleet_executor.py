@@ -766,6 +766,8 @@ class FleetExecutor:
                 if self.core_dispatch is None:
                     return False
                 resolve_projected_endpoint(projection,alias)
+                if self.core_dispatch.preflight is not None and self.core_dispatch.preflight(alias, projection) is not True:
+                    return False
         except (ValueError,RuntimeProjectionBlocked):
             return False
         claimed = neo.claim_task(
@@ -937,7 +939,7 @@ class FleetExecutor:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 
-def _start_executor_loop() -> None:
+def _start_executor_loop(*, core_dispatch: CoreExecutorDispatch | None = None) -> None:
     """Start one fleet-wide executor leader through a durable Neo4j lease."""
 
     global _fleet_executor_instance, _executor_started
@@ -954,7 +956,7 @@ def _start_executor_loop() -> None:
         if _executor_started:
             return
         _executor_started = True
-        executor = FleetExecutor()
+        executor = FleetExecutor(core_dispatch=core_dispatch)
         _fleet_executor_instance = executor
 
         def store_factory() -> tuple[Neo4jControllerStore, Callable[[], None]]:
