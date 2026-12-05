@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 API_PORT="${ASSISTX_API_PORT:-8000}"
 SERVE_PORT="${KIPNERTER_GATEWAY_SERVE_PORT:-8443}"
 TRUSTED_HEADER="${TRUSTED_AUTH_HEADER:-}"
@@ -72,6 +73,11 @@ for path in \
   grep -Fq "$path" <<<"$serve_status" || \
     fail "Tailscale Serve is missing required Kipnerter path ${path}"
 done
+
+if [[ "${KIPNERTER_GATEWAY_TRACE_SURFACE:-0}" == "1" ]]; then
+  command -v ss >/dev/null || fail "ss required for trace verification"
+  sudo tailscale serve status --json | python3 "$ROOT/scripts/check-kipnerter-trace-surface.py" verify "$API_PORT" "$SERVE_PORT"
+fi
 
 # The host may intentionally have an unrelated root mount (x1-370 currently
 # uses Nextcloud at the :8443 root). That is allowed. A root mapping to AssistX
