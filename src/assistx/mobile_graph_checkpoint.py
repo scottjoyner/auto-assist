@@ -163,10 +163,9 @@ class MobileGraphPhysicalEffect:
 class MobileGraphCheckpointBridge:
     """Create mobile physical leases whose terminal sink is PartitionCheckpoint.
 
-    lease_task_id/lease_claim_id must be the exact signed mobile claim identity.
-    The graph fragment task ID is independently bound to the immutable
-    PartitionCheckpoint plan. A mobile claim is one-attempt and should be
-    dispatched serially; the host ledger also rejects duplicate active task IDs.
+    Each bridge binds exactly one graph task to one signed mobile claim.
+    Fan-out requires separately owner-authorized child claims and one bridge
+    per child; the host ledger rejects duplicate active task/claim reuse.
     """
 
     def __init__(
@@ -174,6 +173,7 @@ class MobileGraphCheckpointBridge:
         *,
         ledger: FencedSlotLedger,
         checkpoint: PartitionCheckpoint,
+        checkpoint_task_id: str,
         mobile_target: MobileTarget,
         mobile_identity: MobileAdmissionIdentity,
         lease_task_id: str,
@@ -186,6 +186,7 @@ class MobileGraphCheckpointBridge:
     ):
         if (not isinstance(ledger, FencedSlotLedger)
                 or not isinstance(checkpoint, PartitionCheckpoint)
+                or not isinstance(checkpoint_task_id, str) or not checkpoint_task_id
                 or checkpoint.witness is None
                 or checkpoint.broker_refusal_verifier is None
                 or not isinstance(mobile_target, MobileTarget)
@@ -200,7 +201,7 @@ class MobileGraphCheckpointBridge:
             states = checkpoint.snapshot()
             if (mobile_target.artifact_fingerprint
                     != checkpoint.identity["model_artifact_fingerprint"]
-                    or len(checkpoint.identity["task_ids"]) != 1
+                    or checkpoint_task_id not in checkpoint.identity["task_ids"]
                     or any(task not in states for task in checkpoint.identity["task_ids"])):
                 raise ValueError()
         except Exception:
@@ -208,6 +209,7 @@ class MobileGraphCheckpointBridge:
 
         self.ledger = ledger
         self.checkpoint = checkpoint
+        self.checkpoint_task_id = checkpoint_task_id
         self.mobile_target = mobile_target
         self.mobile_identity = mobile_identity
         self.lease_task_id = lease_task_id
@@ -219,7 +221,7 @@ class MobileGraphCheckpointBridge:
         self.heartbeat_seconds = heartbeat_seconds
 
     def lease_identity(self, profile, planned, call_id):
-        if (not hasattr(planned, "work") or not hasattr(planned.work, "task_id")
+        if (not hasattr(planned, "work") or planned.work.task_id != self.checkpoint_task_id
                 or not _HEX32.fullmatch(call_id)):
             raise MobileGraphCheckpointHold("invalid mobile lease identity")
         return self.lease_task_id, self.lease_claim_id
@@ -241,6 +243,7 @@ class MobileGraphCheckpointBridge:
     def create_effect(self, lease: SlotLease, call_id: str, profile, planned):
         task_id = planned.work.task_id
         if (not isinstance(lease, SlotLease) or not _HEX32.fullmatch(call_id)
+                or task_id != self.checkpoint_task_id
                 or task_id not in self.checkpoint.identity["task_ids"]
                 or lease.task_id != self.lease_task_id
                 or lease.claim_id != self.lease_claim_id
