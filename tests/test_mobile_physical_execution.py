@@ -142,7 +142,25 @@ def marker_path(effect, host):
 
 def test_terminal_is_persisted_and_independently_verified_before_release(host):
     ledger, _, _ = host
-    effect, events, _ = make_effect(host)
+    events = []
+    active = {}
+
+    def persist(execution_id, target, identity, binding, terminal, response):
+        effect = active["effect"]
+        assert marker_path(effect, host).exists()
+        ledger.validate_effect(effect.lease)
+        events.append("persist")
+        return receipt_for(execution_id, target, binding, terminal)
+
+    def verify(receipt, terminal):
+        effect = active["effect"]
+        assert marker_path(effect, host).exists()
+        ledger.validate_effect(effect.lease)
+        events.append("verify")
+        return True
+
+    effect, _, _ = make_effect(host, persist=persist, verify=verify)
+    active["effect"] = effect
     effect.begin_effect()
     marker = marker_path(effect, host)
     assert marker.exists()
@@ -301,7 +319,7 @@ def test_marker_tampering_is_detected_and_retained(host):
     effect.begin_effect()
     marker = marker_path(effect, host)
     marker.write_text("{}")
-    assert not effect.attest(TARGET, IDENTITY, effect.binding, OWNER)
+    assert not effect.check_lock(effect.lease, TARGET, IDENTITY)
     effect.close()
     assert marker.exists()
     assert ledger.free_slots() == ()
