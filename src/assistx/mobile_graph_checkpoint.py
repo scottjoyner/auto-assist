@@ -205,7 +205,7 @@ class MobileGraphCheckpointBridge:
                     or any(task not in states for task in checkpoint.identity["task_ids"])):
                 raise ValueError()
         except Exception:
-            raise MobileGraphCheckpointHold("mobile graph checkpoint must bind exactly one mobile claim task") from None
+            raise MobileGraphCheckpointHold("mobile graph checkpoint task binding unavailable") from None
 
         self.ledger = ledger
         self.checkpoint = checkpoint
