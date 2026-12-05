@@ -193,6 +193,46 @@ class ExecutorTokenCodec:
         return claims
 
 
+def _mobile_claim_scope(task: Mapping[str, Any], payload: dict[str, Any], generation: int) -> dict[str, str] | None:
+    """Narrow an active, owner-bound task to a currently admitted artifact.
+
+    This does not create or claim tasks, grant owner authority, or lift the
+    router's shared-attempt hold. Selection is re-resolved by the server.
+    """
+    metadata = payload.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    mobile_keys = ("assistx_mobile_model_handle", "assistx_artifact_fingerprint")
+    mobile_task = task.get("kind") == "mobile_model_inference_v1"
+    if not mobile_task and not any(k in metadata for k in mobile_keys):
+        return None
+    if not mobile_task or not owner_required():
+        raise ExecutorTokenError("mobile inference requires an owner-bound dedicated task")
+    task_owner(task, strict=True)
+    handle = metadata.get(mobile_keys[0])
+    fingerprint = metadata.get(mobile_keys[1])
+    if not isinstance(handle, str) or not re.fullmatch(r"model:v1:[0-9a-f]{32}", handle):
+        raise ExecutorTokenError("invalid mobile model handle")
+    if not isinstance(fingerprint, str) or not fingerprint.strip() or len(fingerprint) > 256:
+        raise ExecutorTokenError("invalid mobile artifact fingerprint")
+    if payload.get("model") != "auto/local" or payload.get("local_only") is not True or payload.get("allow_cloud") is not False:
+        raise ExecutorTokenError("mobile task must require local-only inference")
+    from .mobile_agent_routes import _current_runtime_projection, _resolve_mobile_model_handle
+    projection = _current_runtime_projection()
+    if type(projection.get("generation")) is not int or projection["generation"] != generation:
+        raise ExecutorTokenError("mobile artifact projection generation changed")
+    resolved = _resolve_mobile_model_handle(projection, handle)
+    if not resolved or resolved.get("artifact_fingerprint") != fingerprint:
+        raise ExecutorTokenError("mobile artifact is not currently admitted")
+    from .mobile_request_digest import WIRE_FIELDS, mobile_request_digest
+    wire = {key: payload[key] for key in WIRE_FIELDS if key in payload}
+    wire_digest = mobile_request_digest(wire)
+    created_digest = task.get("mobile_wire_sha256")
+    if not isinstance(created_digest, str) or not hmac.compare_digest(created_digest, wire_digest):
+        raise ExecutorTokenError("mobile task wire identity differs from creation")
+    return {"model_handle": handle, "artifact_fingerprint": fingerprint,
+            "request_sha256": wire_digest}
+
+
 def _bearer(headers: list[tuple[bytes, bytes]]) -> str:
     for key, value in headers:
         if key.lower() == b"authorization":
@@ -532,6 +572,20 @@ def build_executor_security_router(neo_factory: Callable[[], Any]) -> APIRouter:
             "max_output_tokens": max(128, int(os.getenv("ASSISTX_EXECUTOR_MAX_OUTPUT_TOKENS", "8192"))),
             "max_attempts": max(1, int(os.getenv("ASSISTX_EXECUTOR_MAX_INFERENCE_ATTEMPTS", "32"))),
         }
+        try:
+            mobile_scope = _mobile_claim_scope(task, payload, generation)
+        except Exception:
+            raise HTTPException(status_code=409, detail="mobile artifact claim scope unavailable") from None
+        if mobile_scope is not None:
+            claims.update({
+                "mobile_artifact_scope": mobile_scope,
+                "allowed_model_aliases": ["auto/local"],
+                "allowed_tools": [],
+                "allowed_paths": [],
+                "repository": "",
+                "scopes": ["heartbeat", "complete", "inference"],
+                "max_attempts": 1,
+            })
         token = ExecutorTokenCodec.signer_from_env().encode(claims)
         return {
             "token": token,
