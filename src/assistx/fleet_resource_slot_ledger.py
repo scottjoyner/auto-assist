@@ -153,6 +153,14 @@ class FencedSlotLedger:
             raise SlotLeaseDenied("resource_slot_layout_invalid")
         return expires, slots
 
+    def free_slots(self, *, now_ms: int | None = None) -> tuple[int, ...]:
+        """Snapshot genuinely empty slots; expired occupied leases remain held."""
+        def apply(conn):
+            now = self._now(now_ms)
+            _, slots = self._grant_and_slots(conn, now)
+            return tuple(row[0] for row in slots if row[2] is None and row[1] < MAX_EPOCH)
+        return self._transact(apply)
+
     @staticmethod
     def _now(now_ms: int | None) -> int:
         now = int(time.time() * 1000) if now_ms is None else now_ms
@@ -203,17 +211,28 @@ class FencedSlotLedger:
         *,
         duration_ms: int = MAX_LEASE_MS,
         now_ms: int | None = None,
+        slot_index: int | None = None,
+        allow_expired_reclaim: bool = False,
     ) -> SlotLease:
+        # Expiration is not evidence of physical termination. Explicit reclaim
+        # exists only for isolated compatibility/recovery under owner custody.
+        if slot_index is not None and (type(slot_index) is not int or not 0 <= slot_index < self.capacity):
+            raise SlotLeaseDenied("invalid_requested_slot")
+        if type(allow_expired_reclaim) is not bool:
+            raise SlotLeaseDenied("invalid_reclaim_policy")
         self._identity(task_id, claim_id)
         self._lease_limit(duration_ms)
         def apply(conn):
             # Sample live time only after BEGIN IMMEDIATE acquired the writer lock.
             now = self._now(now_ms)
             grant_expiry, slots = self._grant_and_slots(conn, now)
-            if any(r[2] is not None and r[3] == task_id and r[5] > now for r in slots):
+            if any(r[2] is not None and r[3] == task_id
+                   and (r[5] > now or not allow_expired_reclaim) for r in slots):
                 raise SlotLeaseDenied("duplicate_active_task_claim")
             for slot, epoch, token_hash, _task, _claim, expiry in slots:
-                if token_hash is None or expiry <= now:
+                if slot_index is not None and slot != slot_index:
+                    continue
+                if token_hash is None or (allow_expired_reclaim and expiry <= now):
                     if epoch >= MAX_EPOCH:
                         raise SlotLeaseDenied("resource_fence_epoch_exhausted")
                     token = secrets.token_hex(32)

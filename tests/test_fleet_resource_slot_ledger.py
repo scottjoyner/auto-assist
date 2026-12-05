@@ -89,7 +89,7 @@ def test_reuse_after_lease_expiry_advances_fence_and_rejects_original(ledger):
     first = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.validate_effect(first, now_ms=NOW + 501)
-    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501)
+    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501, allow_expired_reclaim=True)
     assert other.slot == first.slot and other.epoch == first.epoch + 1
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.release(first, now_ms=NOW + 501)
@@ -345,3 +345,26 @@ def test_inconsistent_empty_or_occupied_slot_rows_hold(ledger, sql):
         conn.execute(sql)
     with pytest.raises(SlotLeaseDenied, match="slot_layout_invalid"):
         ledger.acquire("task-one","claim-one",now_ms=NOW)
+
+
+def test_expired_occupied_slots_remain_held_without_explicit_reclaim(ledger):
+    first = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
+    assert ledger.free_slots(now_ms=NOW+501) == (1,)
+    with pytest.raises(SlotLeaseDenied, match="duplicate_active_task_claim"):
+        ledger.acquire("task-one", "claim-new", now_ms=NOW+501)
+    with pytest.raises(SlotLeaseDenied, match="slots_exhausted"):
+        ledger.acquire("task-other", "claim-other", slot_index=first.slot, now_ms=NOW+501)
+    other = ledger.acquire("task-two", "claim-two", now_ms=NOW+501)
+    assert other.slot == 1
+    assert ledger.free_slots(now_ms=NOW+502) == ()
+    with pytest.raises(SlotLeaseDenied, match="slots_exhausted"):
+        ledger.acquire("task-three","claim-three",now_ms=NOW+502)
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT fence_epoch,task_id FROM resource_slot WHERE slot=0").fetchone() == (first.epoch,first.task_id)
+
+
+@pytest.mark.parametrize("options", [{"allow_expired_reclaim":1}, {"slot_index":True}, {"slot_index":2}, {"slot_index":-1}])
+def test_invalid_reclaim_or_slot_selection_never_reserves(ledger,options):
+    with pytest.raises(SlotLeaseDenied):
+        ledger.acquire("task","claim",now_ms=NOW,**options)
+    assert ledger.free_slots(now_ms=NOW) == (0,1)
