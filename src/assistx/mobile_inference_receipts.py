@@ -50,27 +50,27 @@ def valid_completion(payload):
 _START = """
 MERGE (g:TraceGroup {correlation_id:$cid})
 ON CREATE SET g.mobile_owner=$account, g.mobile_requested_model=$model,
-              g.mobile_receipt_version=1, g.current_state='mobile_initial',
+              g.mobile_receipt_version=1, g.mobile_receipt_state='initial',
               g.created_at=datetime(), g.created_at_ts=timestamp()
 WITH g WHERE g.mobile_owner=$account AND g.mobile_requested_model=$model
-             AND g.mobile_receipt_version=1 AND g.current_state='mobile_initial'
+             AND g.mobile_receipt_version=1 AND g.mobile_receipt_state='initial'
 CREATE (t:TraceEvent {event_id:$event_id, correlation_id:$cid,
        event_type:'mobile.inference.started', source:'kipnerter_mobile',
        ts_ms:timestamp(), ts:datetime(), created_at:datetime(), created_at_ts:timestamp()})
 CREATE (g)-[:HAS_EVENT]->(t)
-SET g.current_state='mobile_running', g.updated_at=datetime(), g.updated_at_ts=timestamp()
+SET g.mobile_receipt_state='running', g.current_state='running', g.updated_at=datetime(), g.updated_at_ts=timestamp()
 RETURN t.event_id AS event_id
 """
 _FINISH = """
 MATCH (g:TraceGroup {correlation_id:$cid, mobile_owner:$account, mobile_receipt_version:1})
-WHERE g.current_state='mobile_running'
+WHERE g.mobile_receipt_state='running'
 CREATE (t:TraceEvent {event_id:$event_id, correlation_id:$cid, event_type:$kind,
        source:'kipnerter_mobile', ts_ms:timestamp(), ts:datetime(),
        created_at:datetime(), created_at_ts:timestamp()})
 SET t.prompt_tokens=$prompt, t.completion_tokens=$completion, t.total_tokens=$total,
     t.token_usage_source=$usage_source
 CREATE (g)-[:HAS_EVENT]->(t)
-SET g.current_state=$state, g.updated_at=datetime(), g.updated_at_ts=timestamp()
+SET g.mobile_receipt_state=$state, g.current_state=$state, g.updated_at=datetime(), g.updated_at_ts=timestamp()
 RETURN t.event_id AS event_id
 """
 _READ = """
