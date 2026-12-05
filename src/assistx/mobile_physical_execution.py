@@ -311,7 +311,7 @@ class MobilePhysicalEffectLease:
         try:
             if (target != self.target or identity != self.identity or binding != self.binding
                     or owner_receipt_sha256 != self.ledger.owner_receipt_sha256
-                    or self._closed or self._completed):
+                    or self._closed or self._completed or self.lease_lost.is_set()):
                 return False
             lease = self.lease
             self._assert_owned()
@@ -439,6 +439,9 @@ class MobilePhysicalEffectLease:
     ) -> None:
         lease = self.lease
         if (not isinstance(terminal, MobileTerminalObservation)
+                or type(terminal.runtime_generation) is not int
+                or type(terminal.slot) is not int or type(terminal.epoch) is not int
+                or type(terminal.terminal) is not bool
                 or terminal.execution_id != self.execution_id
                 or terminal.runtime_id != lease.runtime_id
                 or terminal.runtime_generation != lease.generation
