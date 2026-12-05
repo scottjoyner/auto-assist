@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import time
 import uuid
@@ -1251,6 +1252,12 @@ def list_traces(
             // event-count list would be unreadable.
             WITH g, events, first_ts, last_ts, types,
                  CASE
+                   WHEN g.correlation_id STARTS WITH 'agentloop:' AND any(x IN types WHERE x IN [
+                     'agentloop.run.publication_denied','agentloop.run.denied','agentloop.run.invalid_result',
+                     'agentloop.run.invalid_tool_result','agentloop.run.tool_rejected',
+                     'agentloop.run.budget_exhausted','agentloop.run.repeated_tool']) THEN "failed"
+                   WHEN g.correlation_id STARTS WITH 'agentloop:' AND any(x IN types WHERE x IN [
+                     'agentloop.inference.unconfirmed','agentloop.tool.unconfirmed']) THEN "open"
                    WHEN any(x IN types WHERE x ENDS WITH ".failed") THEN "failed"
                    WHEN any(x IN types WHERE x ENDS WITH ".completed")
                      OR any(x IN types WHERE x ENDS WITH ".accepted") THEN "completed"
@@ -1278,6 +1285,10 @@ def list_traces(
             }
             for row in rows
         ]
+        # Only exact agent-loop IDs already selected by the bounded index.
+        from .agent_loop_trace_summary import enrich_index
+        if os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") == "1":
+            enrich_index(s, traces)
     return {"traces": traces, "total": total, "limit": limit, "offset": offset}
 
 

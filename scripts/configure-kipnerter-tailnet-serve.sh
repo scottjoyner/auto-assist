@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 API_PORT="${ASSISTX_API_PORT:-8000}"
 SERVE_PORT="${KIPNERTER_GATEWAY_SERVE_PORT:-8443}"
 TRUSTED_HEADER="${TRUSTED_AUTH_HEADER:-}"
@@ -69,8 +70,8 @@ check_path_conflict() {
   local path="$1"
   local target="$2"
   local existing
-  existing="$(grep -F -- "-- ${path}" <<<"$serve_before" || true)"
-  if [[ -n "$existing" ]] && ! grep -Fq "proxy ${target}" <<<"$existing"; then
+  existing="$(awk -v path="$path" '$1 == "|--" && $2 == path {print}' <<<"$serve_before")"
+  if [[ -n "$existing" ]] && ! awk -v target="$target" '$3 != "proxy" || $4 != target {bad=1} END {exit bad}' <<<"$existing"; then
     echo "$existing" >&2
     fail "Serve path ${path} is already owned by another target; refusing to overwrite it"
   fi
@@ -89,6 +90,23 @@ check_path_conflict() {
     /api/v1/agent/chat/completions
     /api/v1/model/chat/completions
   )
+
+  # Trace metadata requires an independent witness and explicit apply approval.
+  if [[ "${KIPNERTER_GATEWAY_TRACE_SURFACE:-0}" == "1" ]]; then
+    [[ "${KIPNERTER_GATEWAY_APPLY:-0}" == "1" && "${KIPNERTER_GATEWAY_APPLY_OPERATOR_APPROVED:-0}" == "1" ]] || fail "trace apply approval missing"
+    command -v ss >/dev/null || fail "ss required to qualify trace ingress"
+    [[ -n "$listeners" ]] || fail "AssistX listener unavailable"
+    while IFS= read -r listener; do
+      [[ "$listener" == "127.0.0.1:${API_PORT}" || "$listener" == "[::1]:${API_PORT}" ]] || fail "non-loopback listener prevents trace publication"
+    done <<<"$listeners"
+    actual="$(git -C "$ROOT" rev-parse --verify HEAD)"
+    [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=all)" ]] || fail "trace source checkout dirty"
+    python3 "$ROOT/scripts/check-kipnerter-trace-surface.py" preflight "$actual"
+    sudo tailscale serve status --json | python3 "$ROOT/scripts/check-kipnerter-trace-surface.py" inspect "$API_PORT" "$SERVE_PORT"
+    trace_paths="$(python3 "$ROOT/scripts/check-kipnerter-trace-surface.py" paths)"
+    mapfile -t TRACE_PATHS <<<"$trace_paths"
+    MOBILE_PATHS+=("${TRACE_PATHS[@]}")
+  fi
 
   path=""
   for path in "${MOBILE_PATHS[@]}"; do
