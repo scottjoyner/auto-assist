@@ -87,6 +87,7 @@ class MobileGraphPhysicalEffect:
                 or completion.prompt_tokens != terminal.prompt_tokens
                 or completion.completion_tokens != terminal.completion_tokens
                 or completion.finish_reason != terminal.finish_reason
+                or completion.reasoning_tokens != terminal.reasoning_tokens
                 or completion.terminal is not True or terminal.terminal is not True):
             raise MobileGraphCheckpointHold("heavy terminal and checkpoint completion differ")
 
@@ -136,7 +137,7 @@ class MobileGraphPhysicalEffect:
             # The physical slot remains fenced by the durable inflight marker.
             receipt = self._receipt_box.get("receipt")
             if receipt is None or not self.bridge.verify_receipt(
-                    receipt, observation, completion, self.task_id):
+                    receipt, observation, completion, self.task_id, self.effect.binding.sha256):
                 raise
             self.release_confirmed = False
             return False
@@ -235,6 +236,7 @@ class MobileGraphCheckpointBridge:
 
         completion_box = {}
         receipt_box = {}
+        receipt_box_binding = {}
 
         def persist_terminal(execution_id, target, identity, binding, terminal, response):
             completion = completion_box.get("completion")
@@ -253,6 +255,7 @@ class MobileGraphCheckpointBridge:
             expected_head = {"sequence": event["sequence"], "checksum": event["checksum"]}
             if head != expected_head:
                 raise MobileGraphCheckpointHold("graph witness did not acknowledge terminal event")
+            receipt_box_binding["sha256"] = binding.sha256
             receipt = MobileTerminalPersistenceReceipt(
                 journal_id=uuid4().hex,
                 execution_id=execution_id,
@@ -275,7 +278,9 @@ class MobileGraphCheckpointBridge:
 
         def verify_terminal(receipt, terminal):
             completion = completion_box.get("completion")
-            return self.verify_receipt(receipt, terminal, completion, task_id)
+            return self.verify_receipt(
+                receipt, terminal, completion, task_id, receipt_box_binding.get("sha256")
+            )
 
         effect = MobilePhysicalEffectLease(
             ledger=self.ledger,
@@ -291,13 +296,28 @@ class MobileGraphCheckpointBridge:
         )
         return MobileGraphPhysicalEffect(self, effect, task_id, completion_box, receipt_box)
 
-    def verify_receipt(self, receipt, terminal, completion, task_id):
+    def verify_receipt(self, receipt, terminal, completion, task_id, binding_sha256):
         try:
             if (not isinstance(receipt, MobileTerminalPersistenceReceipt)
                     or not isinstance(completion, Completion)
                     or receipt.witness_body is None
+                    or not isinstance(receipt.journal_id, str)
+                    or not _HEX32.fullmatch(receipt.journal_id)
                     or receipt.execution_id != terminal.execution_id
-                    or receipt.response_sha256 != terminal.response_sha256):
+                    or receipt.target_sha256 != hashlib.sha256(_canonical({
+                        "runtime_id": self.mobile_target.runtime_id,
+                        "runtime_generation": self.mobile_target.runtime_generation,
+                        "artifact_fingerprint": self.mobile_target.artifact_fingerprint,
+                    })).hexdigest()
+                    or receipt.slot_binding_sha256 != binding_sha256
+                    or receipt.response_sha256 != terminal.response_sha256
+                    or type(receipt.persisted_at_ms) is not int
+                    or receipt.persisted_at_ms <= 0
+                    or type(receipt.witness_generation) is not int
+                    or receipt.witness_generation < 1
+                    or not _SHA.fullmatch(receipt.witness_root_sha256)
+                    or not re.fullmatch(r"[0-9a-f]{128}\\Z", receipt.signature)
+                    or receipt.durable is not True):
                 return False
             body = receipt.witness_body
             if (not isinstance(body, dict)
