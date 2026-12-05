@@ -1,5 +1,5 @@
 import unittest
-from assistx.model_specific_agent_loop import Binding, Decision, run_loop
+from assistx.model_specific_agent_loop import Binding, Decision, ReportedUsage, run_loop
 
 
 class AgentLoopTests(unittest.TestCase):
@@ -69,3 +69,43 @@ class AgentLoopTests(unittest.TestCase):
         with self.assertRaises(IOError):
             run_loop(Binding("model", "lfm3"), "request", "id",
                      authorize=lambda *_: True, invoke=invoke, read_tool=invoke, emit=fail)
+
+
+    def test_publication_revoked(self):
+        result, events, calls, _ = self.run_case([Decision(text="private answer")],
+                                               authorize=lambda _, op: op != "deliver")
+        self.assertEqual(result.status, "denied")
+        self.assertEqual(result.text, "")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("private", str(events))
+
+    def test_provider_usage_zero_and_unknown(self):
+        result, events, _, _ = self.run_case([Decision(text="answer", usage=ReportedUsage(0, 2, 2))])
+        row = next(e for e in events if e["stage"] == "inference_completed")
+        self.assertEqual(row["prompt_tokens"], 0)
+        self.assertEqual(row["total_tokens"], 2)
+        self.assertEqual(row["usage_source"], "provider_reported")
+        _, events, _, _ = self.run_case([Decision(text="answer", usage=ReportedUsage(True, 2, 3))])
+        self.assertNotIn("total_tokens", next(e for e in events if e["stage"] == "inference_completed"))
+
+    def test_ambiguous_effect_does_not_retry(self):
+        events, calls = [], []
+        def invoke(*_):
+            calls.append(1)
+            raise TimeoutError("private detail")
+        result = run_loop(Binding("model","qwen"), "prompt", "run", authorize=lambda *_: True,
+                          invoke=invoke, read_tool=invoke, emit=events.append)
+        self.assertEqual(result.status,"unconfirmed")
+        self.assertEqual(calls,[1])
+        self.assertEqual(events[-1]["stage"],"inference_unconfirmed")
+        self.assertNotIn("private",str(events))
+
+    def test_revocation_after_durable_start_prevents_effect(self):
+        events = []
+        def authorize(_,operation):
+            return not events
+        def forbidden(*_):
+            self.fail("must not invoke")
+        result = run_loop(Binding("model","qwen"), "prompt","run", authorize=authorize,
+                          invoke=forbidden,read_tool=forbidden,emit=events.append)
+        self.assertEqual(result.status,"denied")
