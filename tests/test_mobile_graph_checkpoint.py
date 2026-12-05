@@ -144,7 +144,7 @@ def test_release_failure_keeps_physical_marker_but_recovers_witnessed_terminal(t
 def test_witness_failure_after_effect_retains_slot_and_marker(tmp_path):
     from assistx.mobile_physical_execution import MobileExecutionHold
 
-    args, authority, checkpoint = make_mobile_checkpoint(tmp_path)
+    args, _, authority, checkpoint, _ = make_witnessed_checkpoint(tmp_path)
     task_id = args["plan"].fragments[0].work.task_id
     checkpoint.mark_in_flight(task_id, attempt_id="a" * 32, request_sha256="b" * 64)
     broker, planned, ledger, directory, bridge, calls = configured_broker(
