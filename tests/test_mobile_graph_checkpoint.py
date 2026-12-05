@@ -1,73 +1,19 @@
 import sqlite3
 import time
-from dataclasses import replace
-from pathlib import Path
-
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
-import pytest
-
 from assistx.fleet_resource_slot_ledger import FencedSlotLedger
 from assistx.heavy_agent_capacity import Profile
 from assistx.heavy_agent_slot_broker import HeavySlotBroker, Terminal
 from assistx.heavy_agent_supervisor import Planned, Work
 from assistx.lfm3_admitted_runner import AdmittedTarget, RuntimePin
 from assistx.mobile_broker_admission import MobileAdmissionIdentity, MobileTarget
-from assistx.heavy_agent_graph_checkpoint import PartitionCheckpoint
-from assistx.heavy_agent_graph_partition import plan_partitions
 from assistx.mobile_graph_checkpoint import MobileGraphCheckpointBridge
-from test_heavy_agent_graph_partition_execution import setup as setup_graph
-from test_heavy_agent_graph_witness import SyntheticAuthority
-from assistx.heavy_agent_graph_witness import BrokerRefusalVerifier, WitnessBinding
+from test_heavy_agent_graph_witness import make as make_witnessed_checkpoint
+
 
 ARTIFACT = "sha256:" + "c" * 64
 OWNER = "a" * 64
 MOBILE_TARGET = MobileTarget("r1", 7, ARTIFACT)
 MOBILE_IDENTITY = MobileAdmissionIdentity("1" * 64, "2" * 64, "3" * 64, "4" * 64)
-
-
-def make_mobile_checkpoint(tmp_path):
-    args, _, _ = setup_graph(tmp_path, parallel=1)
-    profile = replace(
-        args["profiles"][0], trained_context=262_144,
-        measured_context_per_slot=262_144,
-    )
-    args["profiles"] = [profile]
-    plan = plan_partitions(
-        args["contract"], args["bound"],
-        lambda work: args["count_tokens"](args["principal"], work),
-        principal=args["principal"], authorize=args["authorize"],
-        context_limit=262_144, profile_id=profile.profile_id,
-        tokenizer_identity=args["tokenizer_identity"],
-        token_sequence_sha256=args["token_sequence_sha256"],
-        clock=args["clock"], max_fragments=1,
-    )
-    assert len(plan.fragments) == 1
-    args["plan"] = plan
-
-    authority = SyntheticAuthority()
-    witness = WitnessBinding(
-        "mobile-checkpoint-test", 1,
-        authority.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw),
-        authority,
-    )
-    broker_key = Ed25519PrivateKey.generate()
-    broker_verifier = BrokerRefusalVerifier(
-        "mobile-broker-test", 1,
-        broker_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw),
-    )
-    root = tmp_path / "mobile-checkpoint"
-    root.mkdir(mode=0o700)
-    checkpoint = PartitionCheckpoint(
-        root, contract_sha256=args["contract"].fingerprint,
-        grant_sha256=args["bound"].grant.fingerprint,
-        principal=args["principal"], plan=plan, model_identifier=profile.model,
-        model_artifact_fingerprint=args["model_artifact_fingerprint"],
-        initialize=True, clock_ms=lambda: 1500, witness=witness,
-        broker_refusal_verifier=broker_verifier,
-    )
-    return args, authority, checkpoint
 
 
 def slot_setup(root: Path, profile: Profile):
@@ -155,7 +101,7 @@ def configured_broker(tmp_path, checkpoint, args, *, pre_dispatch=None, resource
 
 
 def test_mobile_effect_lease_persists_graph_terminal_before_slot_release(tmp_path):
-    args, authority, checkpoint = make_mobile_checkpoint(tmp_path)
+    args, _, authority, checkpoint, _ = make_witnessed_checkpoint(tmp_path)
     task_id = args["plan"].fragments[0].work.task_id
     checkpoint.mark_in_flight(task_id, attempt_id="a" * 32, request_sha256="b" * 64)
     broker, planned, ledger, directory, bridge, calls = configured_broker(
@@ -215,7 +161,7 @@ def test_witness_failure_after_effect_retains_slot_and_marker(tmp_path):
 
 
 def test_mobile_pre_dispatch_refusal_releases_unstarted_effect_lease(tmp_path):
-    args, _, checkpoint = make_mobile_checkpoint(tmp_path)
+    args, _, _, checkpoint, _ = make_witnessed_checkpoint(tmp_path)
     task_id = args["plan"].fragments[0].work.task_id
     checkpoint.mark_in_flight(task_id, attempt_id="a" * 32, request_sha256="b" * 64)
     broker, planned, ledger, directory, bridge, calls = configured_broker(
