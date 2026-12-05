@@ -144,3 +144,33 @@ def test_chat_dispatch_and_receipt_share_id(monkeypatch):
     assert result.status_code == 200
     assert result.headers["x-kipnerter-trace-receipt"] == "unavailable"
     assert result.json()["choices"][0]["message"]["content"] == "private answer"
+
+
+def attribution():
+    return {"schema_version":1,"source":"router_observed_direct_completion","hardware_attested":False,
+            "mobile_request_id":CID,"requested_model_handle":MODEL,
+            "router_request_id":"12345678-1234-1234-1234-123456789abc",
+            "provider_id":"provider-1","node_id":"node-1","runtime_instance_id":"runtime-1",
+            "model_instance_id":"instance-1","provider_model":"fixture-model",
+            "artifact_fingerprint":"sha256:fixture","latency_ms":120,"private":"omit"}
+
+
+def test_attribution_is_exact_and_bounded(monkeypatch):
+    import json
+    raw = attribution()
+    safe = receipts.validated_attribution(raw,CID,MODEL,"sha256:fixture")
+    assert safe["node_id"] == "node-1" and "private" not in safe
+    assert receipts.validated_attribution(raw,CID,MODEL,"sha256:other") is None
+    assert receipts.validated_attribution(raw,"kmr:"+"c"*32,MODEL) is None
+    assert receipts.validated_attribution({**raw,"hardware_attested":True},CID,MODEL) is None
+    assert receipts.validated_attribution({**raw,"node_id":"x"*257},CID,MODEL) is None
+    writes = []
+    monkeypatch.setattr(receipts,"_write",lambda q,p:writes.append(p))
+    assert receipts.finish(CID,ACCOUNT,completion(),attribution=safe) == "completed"
+    record = rows()
+    record[-1]["attribution"] = writes[0]["attribution"]
+    result = receipts.project_receipt(record,CID,ACCOUNT)
+    assert result["execution_attribution"] == safe
+    record[-1]["attribution"] = json.dumps({**safe,"mobile_request_id":"kmr:"+"c"*32})
+    assert receipts.project_receipt(record,CID,ACCOUNT)["execution_attribution"] is None
+    assert receipts.project_receipt(rows(),CID,ACCOUNT)["execution_attribution"] is None
