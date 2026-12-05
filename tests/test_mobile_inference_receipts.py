@@ -65,6 +65,8 @@ def test_projection_does_not_leak_payload():
 
 
 def test_scoped_endpoint(monkeypatch):
+    monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","1")
+    monkeypatch.setenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS","1")
     monkeypatch.setenv("TRUSTED_AUTH_HEADER","Tailscale-User-Login")
     monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS","owner@example.com,other@example.com")
     calls = []
@@ -87,12 +89,17 @@ def test_scoped_endpoint(monkeypatch):
     assert response.headers["cache-control"] == "private, no-store"
     assert response.json()["request_id"] == CID
     assert calls == [(CID,OTHER),(CID,ACCOUNT)]
+    monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","0")
+    denied = client.get(url,params={"request_id":CID},headers={"Tailscale-User-Login":"owner@example.com"})
+    assert denied.status_code == 404 and denied.headers["cache-control"] == "private, no-store"
+    assert calls == [(CID,OTHER),(CID,ACCOUNT)]
 
 
 def test_chat_dispatch_and_receipt_share_id(monkeypatch):
+    monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","1")
+    monkeypatch.setenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS","1")
     monkeypatch.setenv("TRUSTED_AUTH_HEADER","Tailscale-User-Login")
     monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS","owner@example.com")
-    monkeypatch.setenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS","1")
     monkeypatch.setattr(mobile,"_current_runtime_projection",lambda:{})
     monkeypatch.setattr(mobile,"_resolve_mobile_model_handle",lambda *_:{"artifact_fingerprint":"sha256:fixture"})
     monkeypatch.setattr(mobile,"_mobile_router_config",lambda:("http://router:8088","fixture"))
