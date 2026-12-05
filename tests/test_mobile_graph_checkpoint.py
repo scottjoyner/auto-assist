@@ -231,7 +231,7 @@ def test_mobile_pre_dispatch_refusal_releases_unstarted_effect_lease(tmp_path):
 
 
 def test_mobile_effect_heartbeat_rechecks_broker_resource_guard(tmp_path):
-    args, _, _, checkpoint, _ = make_witnessed_checkpoint(tmp_path)
+    args, _, checkpoint = make_mobile_checkpoint(tmp_path)
     task_id = args["plan"].fragments[0].work.task_id
     checkpoint.mark_in_flight(task_id, attempt_id="a" * 32, request_sha256="b" * 64)
     allowed = [True]
