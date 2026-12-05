@@ -12,6 +12,7 @@ from typing import Callable
 
 from .model_specific_agent_loop import Binding, PROFILES, Result, run_loop
 from .model_specific_chat_adapter import ChatAdapter
+from .core_endpoint_harnesses import match_core_harness
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,9 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
             or not _positive(model.max_input_tokens)
             or type(wall_seconds) is not int or not 1 <= wall_seconds <= 900):
         raise ValueError("invalid claimed loop binding")
+    endpoint = match_core_harness(model.router_alias, model.provider_model, model.binding.profile)
+    if endpoint is not None:
+        wall_seconds = min(wall_seconds, endpoint.wall_seconds)
     if not isinstance(token, str) or not token:
         raise ValueError("signed task credential required")
     verifier = codec or ExecutorTokenCodec.verifier_from_env()
@@ -107,10 +111,15 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
     if initial is None:
         return Result("denied","",0)
     profile = PROFILES[model.binding.profile]
-    if initial["max_output_tokens"] < profile.output_tokens:
+    if endpoint is None and initial["max_output_tokens"] < profile.output_tokens:
         return Result("denied","",0)
     max_rounds = min(profile.rounds, initial["max_attempts"])
     budget = min(model.max_input_tokens,initial["max_input_tokens"])
+    output_budget = profile.output_tokens
+    if endpoint is not None:
+        output_budget = min(output_budget, endpoint.output_ceiling, initial["max_output_tokens"])
+        max_rounds = min(max_rounds, endpoint.rounds)
+        budget = min(budget, endpoint.input_ceiling, endpoint.context_ceiling-output_budget)
     if journal_factory is None:
         from .model_specific_graph_journal import reserve_graph_journal
         journal_factory = lambda run_identity: reserve_graph_journal(neo_factory, run_identity)
@@ -145,4 +154,5 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
 
     adapter = ChatAdapter(model.binding,model.provider_model,transport,budget,count_tokens)
     return run_loop(model.binding,request,run_id,authorize=authorize,invoke=adapter,
-                    read_tool=read_tool,emit=journal,max_rounds=max_rounds)
+                    read_tool=read_tool,emit=journal,max_rounds=max_rounds,
+                    max_output_tokens=output_budget)
