@@ -164,6 +164,13 @@ class MobileBrokerAdmission:
                 self.ledger.mark_dispatch_bound(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
                     plan_sha256=ident.plan_sha256,dispatch_permit_id=doc["permit_id"],now_ms=now)
             else:raise ValueError()
+            # A committed reservation/fence remains spent even if storage or
+            # witness acknowledgement outlasts the permit. Never return stale
+            # admission or compensate/retry a possibly committed mutation.
+            after=self.clock_ms()
+            if (not now<=after<doc["expires_at_ms"]
+                    or identity_from_claim(token=token,verifier=self.verifier,payload=payload,target=target,now_ms=after)!=ident):
+                raise ValueError()
             return ident
         except Exception:
             raise MobileAdmissionDenied("mobile broker admission denied") from None
