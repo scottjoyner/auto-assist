@@ -107,3 +107,44 @@ def test_graph_journal_only_writes_allowlisted_metadata(monkeypatch):
         emit(event)
     with pytest.raises(ValueError):
         emit({**event,"stage":"tool_start","tool":"shell.exec"})
+
+
+
+def test_graph_journal_preserves_exact_completion_metadata_and_rejects_aliases(monkeypatch):
+    from assistx import model_specific_graph_journal as journal
+    from uuid import uuid4
+    writes = []
+    monkeypatch.setattr(journal, "_write", lambda factory, statement, params, expected: writes.append((statement, params, expected)))
+    cid = "agentloop:" + "a" * 64
+    identity = {"correlation_id": cid, "task_id": "task", "claim_id": "claim", "agent_id": "agent",
+                "projection_generation": 7, "model_handle": "exact-instance", "profile": "inkling"}
+    emit = reserve_graph_journal(lambda: None, identity)
+    usage = {"prompt_tokens": 0, "completion_tokens": 2, "total_tokens": 2}
+    evidence = {"schema_version": 1, "source": "trusted_broker_reported_completion", "hardware_attested": False,
+                "correlation_id": cid, "round": 1, "router_request_id": str(uuid4()), "response_sha256": "a" * 64,
+                "node_id": "fixture", "runtime_instance_id": "runtime", "model_instance_id": "exact-instance",
+                "provider_model": "provider", "artifact_fingerprint": "artifact",
+                "usage": usage, "usage_source": "provider_reported"}
+    event = {**identity, "stage": "inference_completed", "round": 1, **usage,
+             "usage_source": "provider_reported", "completion_evidence": evidence, "payload": "private"}
+    for invalid in [
+        {**evidence, "response_sha256": "bad"},
+        {**evidence, "model_instance_id": "wrong"},
+        {**evidence, "round": True},
+        {**evidence, "usage": {"prompt_tokens": False, "completion_tokens": 2, "total_tokens": 2}},
+        {**evidence, "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}},
+        {**evidence, "payload": "private"},
+    ]:
+        with pytest.raises(ValueError):
+            emit({**event, "completion_evidence": invalid})
+    with pytest.raises(ValueError):
+        emit({**event, "stage": "inference_start"})
+    assert len(writes) == 1
+    emit(event)
+    params = writes[-1][1]
+    assert json.loads(params["completion_evidence"]) == evidence
+    assert params["router_request_id"] == evidence["router_request_id"]
+    assert "private" not in str(writes)
+    with pytest.raises(ValueError):
+        emit({**event, "round": 2, "completion_evidence": {**evidence, "round": 2}})
+    assert len(writes) == 2

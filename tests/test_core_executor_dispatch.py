@@ -51,6 +51,10 @@ def test_continuous_executor_core_dispatch(monkeypatch,alias):
         assert result["hardware_attested"] is False
         assert result["completion_evidence_rounds"]==1
         assert result["completion_evidence"][0]["usage"]["total_tokens"]==10
+        recorded = [event for event in events if event["stage"] == "inference_completed"]
+        assert len(recorded) == 1
+        assert recorded[0]["completion_evidence"] == result["completion_evidence"][0]
+        assert "Completed reviewed work" not in str(recorded)
     finally:
         executor.stop()
 
@@ -161,3 +165,39 @@ def test_plain_provider_payload_never_invents_router_attribution(monkeypatch, re
         assert result["execution_attribution_source"] == "projected_binding_only"
         assert result["completion_evidence"] is None
         assert result["completion_evidence_rounds"] == 0
+        assert all("completion_evidence" not in event for event in events)
+
+
+
+def test_terminal_evidence_journaled_even_if_final_delivery_revoked(monkeypatch):
+    alias = "local/inkling-2-mini"
+    p = projected(alias)
+    h = CORE_HARNESSES[alias]
+    args, claims, active, events, calls, tools = fixture(monkeypatch)
+    claims.update(allowed_model_aliases=[alias])
+    original = args["journal_factory"]
+    def journal_factory(identity):
+        sink = original(identity)
+        def emit(event):
+            sink(event)
+            if event["stage"] == "inference_completed":
+                active["value"] = False
+        return emit
+    def broker(token, model, request, timeout, cid, index):
+        endpoint = model.projected_endpoint
+        payload = {"model": h.provider_model, "choices": [{"finish_reason": "stop",
+                   "message": {"role": "assistant", "content": '{"answer":"private result"}'}}],
+                   "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}}
+        return BrokerCompletion(payload, str(uuid4()), cid, index, endpoint.policy.node_id,
+                                endpoint.runtime_id, endpoint.model_instance_id, h.provider_model,
+                                endpoint.artifact_fingerprint, response_digest(payload))
+    dispatch = CoreExecutorDispatch(lambda *a: "fixture-token", broker, args["evidence_reader"],
+                                    args["count_tokens"], journal_factory, args["codec"],
+                                    require_completion_evidence=True)
+    result = dispatch(alias=alias, task_family="engineering", request="Review",
+                      task_id=claims["task_id"], claim_id=claims["claim_id"], agent_id=claims["agent_id"],
+                      projection=p, neo_factory=args["neo_factory"], cancel_event=threading.Event(), wall_seconds=60)
+    assert result is None
+    received = [event for event in events if event["stage"] == "inference_completed"]
+    assert len(received) == 1 and received[0]["completion_evidence"]["usage"]["total_tokens"] == 10
+    assert "private result" not in str(events)
