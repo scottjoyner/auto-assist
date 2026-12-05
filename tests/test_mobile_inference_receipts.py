@@ -152,6 +152,32 @@ def test_chat_dispatch_and_receipt_share_id(monkeypatch):
     assert result.headers["x-kipnerter-trace-receipt"] == "unavailable"
     assert result.json()["choices"][0]["message"]["content"] == "private answer"
 
+    # A switch disabled during the durable start must prevent dispatch.
+    order.clear()
+    def revoke_during_start(cid,account,model):
+        start(cid,account,model)
+        monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","0")
+    monkeypatch.setattr(receipts,"start",revoke_during_start)
+    monkeypatch.setattr(receipts,"finish",finish)
+    result=client.post(url,json=payload,headers=headers)
+    assert result.status_code==404
+    assert [item[0] for item in order]==["start","finish"]
+    assert order[-1][-1] is None
+
+    # A completed response after a revocation is recorded, but not delivered.
+    order.clear()
+    monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","1")
+    monkeypatch.setattr(receipts,"start",start)
+    async def revoke_during_dispatch(self,url,*,headers,json):
+        order.append(("dispatch",json["metadata"]["assistx_mobile_request_id"]))
+        monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS","different@example.com")
+        return Response()
+    monkeypatch.setattr(Client,"post",revoke_during_dispatch)
+    result=client.post(url,json=payload,headers=headers)
+    assert result.status_code==403
+    assert [item[0] for item in order]==["start","dispatch","finish"]
+    assert "private answer" not in result.text
+
 
 def attribution():
     return {"schema_version":1,"source":"router_observed_direct_completion","hardware_attested":False,
