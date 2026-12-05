@@ -57,6 +57,10 @@ class MobileGraphPhysicalEffect:
         return self.effect.lease
 
     @property
+    def ledger(self) -> FencedSlotLedger:
+        return self.effect.ledger
+
+    @property
     def root(self) -> Path:
         return self.effect.root
 
