@@ -51,6 +51,7 @@ class ExecutionControlPlane:
                 WHERE t.claimed_by=$agent_id
                   AND t.claim_id=$claim_id
                   AND t.status IN ['CLAIMED','RUNNING','PAUSING']
+                  AND (NOT $pause OR t.foreground_pause_request_id IS NULL)
                 WITH t, coalesce(t.checkpoint_revision, 0) + 1 AS revision
                 CREATE (checkpoint:TaskCheckpoint {
                   id:$checkpoint_id,
@@ -273,6 +274,7 @@ class ExecutionControlPlane:
                 """
                 MATCH (t:Task {status:'PAUSING'})
                 WHERE coalesce(t.preemption_requested_at_ts, 0) < $cutoff
+                  AND t.foreground_pause_request_id IS NULL
                 WITH t, t.claimed_by AS prior_owner
                 SET t.status=CASE
                       WHEN coalesce(t.lease_expires_at_ts, 0) > $now_ms
