@@ -35,7 +35,7 @@ def make_mobile_checkpoint(tmp_path):
     )
     args["profiles"] = [profile]
     plan = plan_partitions(
-        args["contract"], args["bound"], args["count_tokens"],
+        args["contract"], args["bound"],\n        lambda work: args["count_tokens"](args["principal"], work),
         principal=args["principal"], authorize=args["authorize"],
         context_limit=262_144, profile_id=profile.profile_id,
         tokenizer_identity=args["tokenizer_identity"],
