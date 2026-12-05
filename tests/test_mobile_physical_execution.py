@@ -7,8 +7,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
-
-from assistx.fleet_resource_slot_ledger import FencedSlotLedger
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,15 +18,15 @@ from assistx.mobile_broker_admission import (
     MobileTarget,
     identity_from_claim,
 )
-from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease
-from assistx.mobile_request_digest import mobile_request_digest
-from test_owner_signed_router_contract import NativeMemoryFake, task, token_response, OWNER_A
 from assistx.mobile_physical_execution import (
     MobileExecutionHold,
     MobilePhysicalEffectLease,
     MobileTerminalObservation,
     MobileTerminalPersistenceReceipt,
 )
+from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease
+from assistx.mobile_request_digest import mobile_request_digest
+from test_owner_signed_router_contract import NativeMemoryFake, task, token_response, OWNER_A
 
 OWNER = "a" * 64
 RUNTIME = "mobile-runtime"
