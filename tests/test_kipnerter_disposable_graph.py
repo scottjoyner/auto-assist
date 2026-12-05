@@ -13,7 +13,8 @@ import pytest
 from assistx.agent_loop_trace_summary import enrich_index
 from assistx.model_specific_agent_loop import Binding, Decision, ReportedUsage, run_loop
 from assistx.model_specific_graph_journal import reserve_graph_journal
-from assistx.mobile_trace_projection import project_index, read_timeline
+from assistx.mobile_trace_projection import project_index, read_index, read_timeline
+from assistx.swarm_core import list_traces
 from assistx import mobile_inference_receipts as receipts
 
 MODEL="model:v1:"+"b"*32
@@ -85,7 +86,19 @@ def test_real_graph_journal_index_timeline_and_account_receipt(monkeypatch):
             persisted=[dict(r["t"]) for r in s.run("MATCH (t:TraceEvent) RETURN t")]
             assert "synthetic private" not in str(persisted)
         monkeypatch.setitem(sys.modules,"assistx.neo4j_client",SimpleNamespace(Neo4jClient=Neo))
-        index=project_index({"traces":rows},ACCOUNT)
+        # Qualify the actual production index query, not only its enrichment.
+        monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","0")
+        legacy=list_traces(Neo(),limit=25)
+        assert legacy["total"]==2
+        assert {row["correlation_id"]:row["outcome"] for row in legacy["traces"]}=={CID:"completed",DENIED:"failed"}
+        assert all("agent_loop" not in row for row in legacy["traces"])
+        monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","1")
+        index=read_index(ACCOUNT)
+        assert len(index["traces"])==2
+        expected=project_index({"traces":rows},ACCOUNT)
+        assert {row["correlation_id"]:row["agent_loop"] for row in index["traces"]}=={
+            row["correlation_id"]:row["agent_loop"] for row in expected["traces"]}
+        assert {row["correlation_id"]:row["outcome"] for row in index["traces"]}=={CID:"completed",DENIED:"failed"}
         for row in index["traces"]:
             timeline=read_timeline(row["correlation_id"],ACCOUNT)
             assert timeline["agent_loop"]==row["agent_loop"]
