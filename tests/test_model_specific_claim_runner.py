@@ -11,9 +11,13 @@ def fixture(monkeypatch):
     claims = {"task_id":"task1","claim_id":"claim1","agent_id":"agent1","projection_generation":7,
               "scopes":["inference","context","complete"],"allowed_tools":["knowledge.read"],
               "allowed_model_aliases":["selected-alias"],"max_attempts":2,
-              "max_input_tokens":4096,"max_output_tokens":4096}
+              "max_input_tokens":4096,"max_output_tokens":4096,
+              "owner_issuer":"synthetic-issuer","owner_subject":"synthetic-owner",
+              "exp":9999999999}
     active = {"value":True}
-    monkeypatch.setattr(executor_claims,"read_claim_state",lambda *_:{"active":active["value"]})
+    monkeypatch.setattr(executor_claims,"read_claim_state",lambda *_:{"active":active["value"],
+        "owner_issuer":"synthetic-issuer","owner_subject":"synthetic-owner",
+        "projection_expires_at_ts":9999999999000,"kind":"synthetic-agent-loop"})
     def assert_claim(_claims,state):
         if state["active"] is not True:
             raise PermissionError("revoked")
@@ -107,3 +111,33 @@ def test_graph_journal_only_writes_allowlisted_metadata(monkeypatch):
         emit(event)
     with pytest.raises(ValueError):
         emit({**event,"stage":"tool_start","tool":"shell.exec"})
+
+
+def test_real_dual_audience_signature_and_owner_boundary(monkeypatch):
+    import time
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from assistx.executor_security import ExecutorTokenCodec
+    args,claims,active,events,calls,tools=fixture(monkeypatch)
+    now=int(time.time())
+    signed={**claims,"iss":"assistx","iat":now,"nbf":now,"exp":now+60,
+            "jti":"synthetic-jti","aud":["assistx-executor","auto-router"]}
+    signer=ExecutorTokenCodec(private_key=Ed25519PrivateKey.generate())
+    args["codec"]=ExecutorTokenCodec(public_key=signer.public_key)
+    for invalid in [
+        {**signed,"aud":["assistx-executor"]},
+        {**signed,"owner_subject":"other-owner"},
+        {**signed,"mobile_artifact_scope":{"model_handle":"admitted-model"}},
+    ]:
+        args["token"]=signer.encode(invalid)
+        assert run_claimed_model_loop(**args).status=="denied"
+        assert not calls and not events
+    args["token"]=signer.encode(signed)
+    assert run_claimed_model_loop(**args).status=="completed"
+    assert len(calls)==2 and all(row[0]==args["token"] for row in calls)
+
+
+def test_claim_cannot_outlive_projection(monkeypatch):
+    args,claims,active,events,calls,tools=fixture(monkeypatch)
+    claims["exp"]+=1
+    assert run_claimed_model_loop(**args).status=="denied"
+    assert not calls and not events
