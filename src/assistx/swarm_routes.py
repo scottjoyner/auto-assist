@@ -207,6 +207,7 @@ def api_events(body: EventEnvelopeIn, user: str = Depends(_default_auth)):
                 "event_type": body.event_type,
                 "correlation_id": body.correlation_id,
                 "actor": body.actor,
+                "ts": body.occurred_at,
                 "payload": body.payload,
                 "links": body.links or [],
             }
@@ -220,7 +221,12 @@ def api_events(body: EventEnvelopeIn, user: str = Depends(_default_auth)):
     try:
         result = record_event(neo, body.model_dump())
         try:
-            record_trace_from_envelope(neo, envelope)
+            record_trace_from_envelope(
+                neo,
+                envelope,
+                source=body.source_repo,
+                source_event_id=body.event_id,
+            )
         except Exception as trace_exc:
             logger.warning(
                 "trace recording skipped for %s: %s",

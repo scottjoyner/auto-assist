@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from .contracts.event_envelope import EventEnvelope
+from .contracts.event_envelope import EVENT_LINK_TARGETS, EventEnvelope
 from .coordination_metadata import build_event_metadata
 from .neo4j_client import Neo4jClient
 
@@ -1029,6 +1029,8 @@ def record_trace_event(
     assignment_id: Optional[str] = None,
     payload: Optional[Dict[str, Any]] = None,
     links: Optional[List[Dict[str, Any]]] = None,
+    source_event_id: Optional[str] = None,
+    occurred_at: Optional[datetime] = None,
 ) -> str:
     """Persist a ``(:TraceEvent)`` and wire it into its ``(:TraceGroup)``.
 
@@ -1042,8 +1044,19 @@ def record_trace_event(
     ``TraceGroup.current_state`` is recomputed from the latest event in the
     group so the control plane always reflects the most recent observation.
     """
-    event_id = f"trace:{correlation_id}:{event_type}:{uuid.uuid4().hex[:12]}"
+    # Events arriving through the durable outbox need a stable trace identity.
+    # A retry/replay must MERGE the original TraceEvent, not manufacture another
+    # random event under the same correlation group.
+    if source_event_id:
+        stable_key = f"assistx:trace:{source}:{source_event_id}"
+        event_id = f"trace:{uuid.uuid5(uuid.NAMESPACE_URL, stable_key).hex}"
+    else:
+        event_id = f"trace:{correlation_id}:{event_type}:{uuid.uuid4().hex[:12]}"
     payload_json = _json_dumps(payload or {})
+    event_ts = occurred_at or datetime.now(timezone.utc)
+    if event_ts.tzinfo is None:
+        event_ts = event_ts.replace(tzinfo=timezone.utc)
+    event_ts_ms = int(event_ts.timestamp() * 1000)
 
     # Derive explicit links from the scalar ids when the caller supplied them
     # without a structured link list.
@@ -1057,40 +1070,72 @@ def record_trace_event(
     if assignment_id and not any(l.get("target_type") == "Assignment" for l in resolved_links):
         resolved_links.append({"rel": "FOR_ASSIGNMENT", "target_type": "Assignment", "target_id": assignment_id})
 
+    # Validate all dynamic Cypher identifiers before opening a database session.
+    # Relationship types and labels are not parameterizable in Cypher, so only
+    # contract-approved pairs may reach the query construction below.
+    for link in resolved_links:
+        rel = str(link.get("rel") or "FOR_TASK").upper()
+        target_type = str(link.get("target_type") or "Task")
+        if rel not in EVENT_LINK_TARGETS or target_type not in EVENT_LINK_TARGETS[rel]:
+            raise EventValidationError("unsupported trace link relationship/target pair")
+
     with neo._session() as s:
-        s.run(
+        result = s.run(
             """
             MERGE (t:TraceEvent {event_id:$event_id})
-            ON CREATE SET t.created_at=datetime(), t.created_at_ts=timestamp()
-            SET t.correlation_id=$correlation_id,
+            ON CREATE SET
+                t.created_at=datetime(),
+                t.created_at_ts=timestamp(),
+                t.correlation_id=$correlation_id,
                 t.event_type=$event_type,
                 t.source=$source,
+                t.source_event_id=$source_event_id,
                 t.task_id=$task_id,
                 t.dispatch_id=$dispatch_id,
                 t.route_id=$route_id,
                 t.assignment_id=$assignment_id,
                 t.payload_json=$payload_json,
-                t.ts=datetime(),
-                t.ts_ms=timestamp()
+                t.ts=$event_ts,
+                t.ts_ms=$event_ts_ms
+            RETURN t.correlation_id AS correlation_id,
+                   t.event_type AS event_type,
+                   t.source AS source,
+                   t.source_event_id AS source_event_id,
+                   t.payload_json AS payload_json
             """,
             {
                 "event_id": event_id,
                 "correlation_id": correlation_id,
                 "event_type": event_type,
                 "source": source,
+                "source_event_id": source_event_id,
+                "event_ts": event_ts,
+                "event_ts_ms": event_ts_ms,
                 "task_id": task_id,
                 "dispatch_id": dispatch_id,
                 "route_id": route_id,
                 "assignment_id": assignment_id,
                 "payload_json": payload_json,
             },
-        ).consume()
+        )
+        trace = result.single()
+        if (
+            not trace
+            or trace["correlation_id"] != correlation_id
+            or trace["event_type"] != event_type
+            or trace["source"] != source
+            or trace["source_event_id"] != source_event_id
+            or trace["payload_json"] != payload_json
+        ):
+            raise ValueError("stable trace event identity conflicts with existing content")
 
         # Link to the domain nodes this event is about.
         for link in resolved_links:
             rel = str(link.get("rel") or "FOR_TASK").upper()
             target_type = str(link.get("target_type") or "Task")
             target_id = str(link.get("target_id") or "")
+            if rel not in EVENT_LINK_TARGETS or target_type not in EVENT_LINK_TARGETS[rel]:
+                raise EventValidationError("unsupported trace link relationship/target pair")
             if not target_id:
                 continue
             s.run(
@@ -1198,6 +1243,7 @@ def record_trace_from_envelope(
     neo: Neo4jClient,
     envelope: EventEnvelope,
     source: Optional[str] = None,
+    source_event_id: Optional[str] = None,
 ) -> str:
     """Record a trace event from a canonical ``EventEnvelope``.
 
@@ -1213,6 +1259,8 @@ def record_trace_from_envelope(
         source=source or str(envelope.source_repo),
         payload=dict(envelope.payload or {}),
         links=links,
+        source_event_id=source_event_id,
+        occurred_at=envelope.ts,
     )
 
 
