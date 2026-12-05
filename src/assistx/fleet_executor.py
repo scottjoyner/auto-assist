@@ -954,10 +954,14 @@ def _start_executor_loop(*, core_dispatch: CoreExecutorDispatch | None = None) -
         "on",
     }
     if not enabled:
+        if core_dispatch is not None:
+            raise RuntimeError("configured core executor is disabled")
         logger.info("fleet executor: disabled by ASSISTX_FLEET_EXECUTOR_ENABLED")
         return
     with _executor_start_lock:
         if _executor_started:
+            if core_dispatch is not None:
+                raise RuntimeError("configured core executor cannot replace an existing loop")
             return
         _executor_started = True
         executor = FleetExecutor(core_dispatch=core_dispatch)

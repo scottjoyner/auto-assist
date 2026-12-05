@@ -71,3 +71,118 @@ def test_independent_keys_and_exact_claim_scope(rig,http_native,terminal_store,m
         mod.compose_core_dispatch(**kwargs)
     with pytest.raises(CoreBrokerHold,match="scope mismatch"):
         dispatch.issue_existing_claim_token("task1","wrong","agent1",rig.claims["allowed_model_aliases"][0])
+
+def test_explicit_startup_binding_passes_exact_reviewed_composition(rig,http_native,terminal_store,monkeypatch):
+    from fastapi import FastAPI
+    from assistx.core_startup import bind_core_executor, seal_core_executor, start_bound_executor, CoreStartupHold
+    dispatch,_=compose(rig,http_native,terminal_store,monkeypatch)
+    app=FastAPI()
+    bind_core_executor(app,dispatch)
+    with pytest.raises(CoreStartupHold):
+        bind_core_executor(app,dispatch)
+    assert seal_core_executor(app) is dispatch
+    calls=[]
+    start_bound_executor(dispatch,lambda **kw:calls.append(kw))
+    assert calls==[{"core_dispatch":dispatch}]
+    with pytest.raises(CoreStartupHold):
+        seal_core_executor(app)
+    assert not http_native.requests and terminal_store.witness.generation==0
+
+def test_startup_hold_never_falls_back(rig,http_native,terminal_store,monkeypatch):
+    from fastapi import FastAPI
+    from assistx.core_startup import bind_core_executor, seal_core_executor, start_bound_executor, CoreStartupHold
+    dispatch,_=compose(rig,http_native,terminal_store,monkeypatch)
+    for bad in (replace(dispatch,preflight=None),replace(dispatch,broker=lambda *_:None),
+                replace(dispatch,codec=rig.signer),replace(dispatch,require_physical_completion=False)):
+        with pytest.raises(CoreStartupHold):
+            bind_core_executor(FastAPI(),bad)
+    app=FastAPI()
+    bind_core_executor(app,dispatch)
+    sealed=seal_core_executor(app)
+    calls=[]
+    def fail(**kw):
+        calls.append(kw)
+        raise OSError("private diagnostic")
+    with pytest.raises(CoreStartupHold,match="configured core executor startup failed"):
+        start_bound_executor(sealed,fail)
+    assert calls==[{"core_dispatch":dispatch}]
+    monkeypatch.setenv("ASSISTX_FLEET_EXECUTOR_ENABLED","false")
+    with pytest.raises(CoreStartupHold):
+        start_bound_executor(dispatch,executor_module._start_executor_loop)
+    monkeypatch.setenv("ASSISTX_FLEET_EXECUTOR_ENABLED","true")
+    monkeypatch.setattr(executor_module,"_executor_started",True)
+    with pytest.raises(CoreStartupHold):
+        start_bound_executor(dispatch,executor_module._start_executor_loop)
+    assert not http_native.requests and terminal_store.witness.generation==0
+
+def test_unbound_startup_preserves_legacy_and_rejects_late_binding(rig,http_native,terminal_store,monkeypatch):
+    from fastapi import FastAPI
+    from assistx.core_startup import bind_core_executor, seal_core_executor, start_bound_executor, CoreStartupHold
+    dispatch,_=compose(rig,http_native,terminal_store,monkeypatch)
+    app=FastAPI()
+    assert seal_core_executor(app) is None
+    calls=[]
+    start_bound_executor(None,lambda **kw:calls.append(kw))
+    assert calls==[{}]
+    assert seal_core_executor(app) is None
+    with pytest.raises(CoreStartupHold):
+        bind_core_executor(app,dispatch)
+    bad=FastAPI()
+    bad.state._assistx_core_startup_binding=None
+    with pytest.raises(CoreStartupHold):
+        seal_core_executor(bad)
+    assert not http_native.requests and terminal_store.witness.generation==0
+
+def test_mutated_terminal_wiring_refused_at_lifespan(rig,http_native,terminal_store,monkeypatch):
+    from fastapi import FastAPI
+    from assistx.core_startup import bind_core_executor, seal_core_executor, CoreStartupHold
+    dispatch,_=compose(rig,http_native,terminal_store,monkeypatch)
+    app=FastAPI()
+    bind_core_executor(app,dispatch)
+    dispatch.broker.verify_terminal=lambda *_:True
+    with pytest.raises(CoreStartupHold,match="shared witnessed terminal store required"):
+        seal_core_executor(app)
+    assert not http_native.requests and terminal_store.witness.generation==0
+
+def test_real_api_lifespan_routes_bound_startup_and_refuses_failure(rig,http_native,terminal_store,monkeypatch):
+    import asyncio
+    from fastapi import FastAPI
+    from assistx import api, paperclip_poller, intent_orchestrator, maintenance, model_prober, kg_harvester, repo_task_generator
+    from assistx.llm import client as llm_client
+    from assistx.core_startup import bind_core_executor
+    dispatch,_=compose(rig,http_native,terminal_store,monkeypatch)
+    def noop(*args,**kwargs):
+        pass
+    monkeypatch.setattr(api,"validate_runtime_configuration",noop)
+    monkeypatch.setattr(api,"Neo4jClient",lambda:SimpleNamespace(ensure_schema=noop,close=noop))
+    for module,name in (
+        (paperclip_poller,"schedule_paperclip_poller"),(intent_orchestrator,"schedule_intent_orchestrator"),
+        (maintenance,"schedule_maintenance_job"),(model_prober,"schedule_prober"),
+        (maintenance,"run_stale_claim_reaper_loop"),(api,"start_recovery_reconciler"),
+        (api,"start_execution_reconciler"),(kg_harvester,"_start_harvester_loop"),
+        (repo_task_generator,"start_repo_task_generator"),(llm_client,"start_fleet_loader"),
+    ):
+        monkeypatch.setattr(module,name,noop)
+    calls=[]
+    def start(**kw):
+        calls.append(kw)
+    monkeypatch.setattr(executor_module,"_start_executor_loop",start)
+    async def enter(app):
+        async with api.lifespan(app):
+            return True
+    legacy=FastAPI()
+    assert asyncio.run(enter(legacy))
+    bound=FastAPI()
+    bind_core_executor(bound,dispatch)
+    assert asyncio.run(enter(bound))
+    assert calls==[{},{"core_dispatch":dispatch}]
+    def fail(**kw):
+        calls.append(kw)
+        raise RuntimeError("private failure")
+    monkeypatch.setattr(executor_module,"_start_executor_loop",fail)
+    failed=FastAPI()
+    bind_core_executor(failed,dispatch)
+    with pytest.raises(RuntimeError,match="configured core executor startup failed"):
+        asyncio.run(enter(failed))
+    assert calls==[{},{"core_dispatch":dispatch},{"core_dispatch":dispatch}]
+    assert not http_native.requests and terminal_store.witness.generation==0
