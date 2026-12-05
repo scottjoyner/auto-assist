@@ -1701,6 +1701,11 @@ class Neo4jClient:
             ).single()
             return dict(rec["t"]) if rec else None
 
+    def complete_core_task(self, *, task_id, agent_id, claim_id, projection, result):
+        from .core_graph_delivery import complete_core_task
+        return complete_core_task(self, task_id=task_id, agent_id=agent_id,
+                                  claim_id=claim_id, projection=projection, result=result)
+
     def complete_task(
         self,
         task_id: str,
