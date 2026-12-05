@@ -93,6 +93,7 @@ UNWIND runs AS r
 MATCH (t)-[:RELATED_MEMORY]->(m:MemoryItem {id:$memory_id})
 WITH t,r,collect(m) AS memories WHERE size(memories)=1
 UNWIND memories AS m
+WITH t,r,m
 WHERE t.status='DONE' AND t.claim_id=$claim_id AND t.completed_by=$agent_id
   AND t.result_json=$result_json AND t.result_summary=$summary
   AND r.id=$run_id AND r.task_id=$task_id AND r.agent=$agent_id
