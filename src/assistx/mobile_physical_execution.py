@@ -27,9 +27,9 @@ from .fleet_resource_slot_ledger import FencedSlotLedger, MAX_LEASE_MS, SlotLeas
 from .mobile_broker_admission import MobileAdmissionIdentity, MobileSlotBinding, MobileTarget
 from .mobile_host_lease_check import slot_binding_from_lease
 
-_HEX32 = re.compile(r"[0-9a-f]{32}\\Z")
-_SHA256 = re.compile(r"[0-9a-f]{64}\\Z")
-_FINISH_REASON = re.compile(r"[A-Za-z0-9_.:-]{1,64}\\Z")
+_HEX32 = re.compile(r"[0-9a-f]{32}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_FINISH_REASON = re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z")
 _MAX_MARKER = 16 * 1024
 _MAX_RESPONSE = 8 * 1024 * 1024
 
@@ -465,7 +465,7 @@ class MobilePhysicalEffectLease:
                 or type(receipt.witness_generation) is not int
                 or receipt.witness_generation < 1
                 or not _SHA256.fullmatch(receipt.witness_root_sha256)
-                or not re.fullmatch(r"[0-9a-f]{128}\\Z", receipt.signature)
+                or not re.fullmatch(r"[0-9a-f]{128}\Z", receipt.signature)
                 or receipt.durable is not True):
             raise MobileExecutionHold("terminal persistence receipt invalid")
 
