@@ -222,25 +222,14 @@ def _install_executor_policy() -> None:
         task: dict[str, Any],
         claim_id: str,
         projection: Any,
+        selected_alias: str | None = None,
     ) -> dict[str, Any]:
         payload = self._payload(task)
         messages = self._messages(payload)
         if not messages:
             raise ValueError("task does not contain messages or a prompt")
         family = infer_task_family(task, payload)
-        complexity = str(
-            payload.get("complexity") or payload.get("quality") or ""
-        ).strip().lower()
-        requested = str(payload.get("model") or "").strip()
-        virtual = virtual_model_for_family(family)
-        if requested.startswith("auto/"):
-            model = requested
-        elif requested:
-            model = projection.choose_model(requested, complexity)
-        elif virtual:
-            model = virtual
-        else:
-            model = projection.choose_model("", complexity)
+        model = self._select_task_alias(payload, projection, pinned=selected_alias, task=task)
 
         metadata = copy.deepcopy(payload.get("metadata") or {})
         if not isinstance(metadata, dict):

@@ -40,6 +40,8 @@ from .controller_runtime import (
 from .neo4j_client import Neo4jClient
 from .fleet_supply_effect_gate import current_supply_permits_effect
 from .runtime_projection import RuntimeProjectionBlocked, build_runtime_projection
+from .core_endpoint_harnesses import CORE_HARNESSES, resolve_projected_endpoint, plan_core_endpoint
+from .core_executor_dispatch import CoreExecutorDispatch, DEFAULT_FAMILY
 
 logger = logging.getLogger(__name__)
 
@@ -324,11 +326,13 @@ class FleetExecutor:
         ]
         | None = None,
         clock: Callable[[], float] = time.time,
+        core_dispatch: CoreExecutorDispatch | None = None,
     ) -> None:
         self.neo_factory = neo_factory
         self.projection_loader = projection_loader or self._load_projection
         self.router_runner = router_runner or self._run_router_supervised
         self.clock = clock
+        self.core_dispatch = core_dispatch
         self._pool = ThreadPoolExecutor(
             max_workers=MAX_CONCURRENT_LLM,
             thread_name_prefix="safe-fleet-task",
@@ -427,11 +431,58 @@ class FleetExecutor:
             },
         }
 
+    def _select_task_alias(self, payload, projection, *, pinned=None, task=None):
+        """Plan a core task only inside its declared scope; a signed claim and
+        independent physical slot are still required at effect time."""
+        requested = str(payload.get("model") or "").strip()
+        family = payload.get("core_task_family")
+        allowed = payload.get("allowed_model_aliases")
+        if allowed is None:
+            allowed = [requested] if requested else []
+        elif not isinstance(allowed,list) or not all(isinstance(a,str) for a in allowed):
+            raise RuntimeProjectionBlocked("invalid task model scope")
+        if family is not None and not isinstance(family,str):
+            raise RuntimeProjectionBlocked("invalid core task family")
+        if family is not None or requested in CORE_HARNESSES or pinned in CORE_HARNESSES:
+            family = family or DEFAULT_FAMILY.get(requested or pinned)
+            if pinned is not None and requested and requested != pinned:
+                raise RuntimeProjectionBlocked("core task changed model after selection")
+            with self._lock:
+                busy = () if pinned is not None else tuple(
+                    item.get("resource_group") for item in self._active.values())
+                counts = dict(self._pick_count)
+            candidate = plan_core_endpoint(projection, task_family=family,
+                allowed_aliases=allowed, requested_alias=pinned or requested or None,
+                busy_groups=busy, dispatch_counts=counts)
+            if candidate is None:
+                raise RuntimeProjectionBlocked("no scoped core endpoint available")
+            return candidate.alias
+        # Preserve existing virtual task-family routing for non-core work.
+        from .task_family_routing import infer_task_family, virtual_model_for_family
+        virtual = virtual_model_for_family(infer_task_family(task, payload))
+        if requested.startswith("auto/"):
+            alias = requested
+        elif not requested and virtual:
+            alias = virtual
+        else:
+            alias = projection.choose_model(requested,
+                str(payload.get("complexity") or payload.get("quality") or "").strip().lower())
+        if alias in CORE_HARNESSES:
+            # Do not silently infer a core alias through legacy partial matching
+            # or a parameter-count heuristic with no task model scope.
+            if requested or alias not in allowed:
+                raise RuntimeProjectionBlocked("core model requires exact task scope")
+            resolve_projected_endpoint(projection, alias)
+        if pinned is not None and alias != pinned:
+            raise RuntimeProjectionBlocked("task model changed after claim")
+        return alias
+
     def _request_payload(
         self,
         task: dict[str, Any],
         claim_id: str,
         projection: ProjectionInventory,
+        selected_alias: str | None = None,
     ) -> dict[str, Any]:
         payload = self._payload(task)
         messages = self._messages(payload)
@@ -440,7 +491,7 @@ class FleetExecutor:
         complexity = str(
             payload.get("complexity") or payload.get("quality") or ""
         ).strip().lower()
-        model = projection.choose_model(str(payload.get("model") or ""), complexity)
+        model = self._select_task_alias(payload, projection, pinned=selected_alias, task=task)
         metadata = dict(payload.get("metadata") or {})
         metadata["assistx_executor"] = {
             "task_id": str(task.get("id") or ""),
@@ -548,9 +599,11 @@ class FleetExecutor:
         task: dict[str, Any],
         claim_id: str,
         projection: ProjectionInventory,
+        selected_alias: str | None = None,
     ) -> None:
         task_id = str(task.get("id") or "")
         cancel_event = threading.Event()
+        core_task = selected_alias in CORE_HARNESSES
         neo = self.neo_factory()
         try:
             # The signed projection is not an effect-time resource grant.
@@ -560,10 +613,26 @@ class FleetExecutor:
             if not pre_effect.allowed:
                 logger.warning("fleet executor: refusing model effect task=%s reason=%s", task_id, pre_effect.reason)
                 return  # leave claim to expire; never commit without authority
-            request_payload = self._request_payload(task, claim_id, projection)
+            request_payload = self._request_payload(task, claim_id, projection, selected_alias)
+            core_task = request_payload["model"] in CORE_HARNESSES
+            if core_task and self.core_dispatch is None:
+                return
             holder: dict[str, Any] = {}
 
             def invoke() -> None:
+                if core_task:
+                    # Core requests cannot fall back to the legacy router path.
+                    try:
+                        holder["core_result"] = self.core_dispatch(
+                            alias=request_payload["model"],
+                            task_family=self._payload(task).get("core_task_family"),
+                            request=json.dumps(request_payload["messages"], ensure_ascii=False),
+                            task_id=task_id, claim_id=claim_id, agent_id=EXECUTOR_AGENT_ID,
+                            projection=projection, neo_factory=self.neo_factory,
+                            cancel_event=cancel_event, wall_seconds=TASK_WALL_TIMEOUT)
+                    except Exception:
+                        logger.warning("fleet executor: core effect unconfirmed task=%s",task_id)
+                    return
                 holder["response"] = self.router_runner(
                     request_payload,
                     TASK_WALL_TIMEOUT,
@@ -618,7 +687,13 @@ class FleetExecutor:
                     "body": {"error": "router_invocation_failed"},
                 },
             )
-            status, result = self._result_from_router(response)
+            if core_task:
+                result = holder.get("core_result")
+                if not isinstance(result,dict) or cancel_event.is_set():
+                    return
+                status = "DONE"
+            else:
+                status, result = self._result_from_router(response)
             summary = str(result.get("content") or result.get("error") or "")[:1000]
             completed = neo.complete_task(
                 task_id,
@@ -641,6 +716,10 @@ class FleetExecutor:
                 )
         except Exception as exc:
             logger.exception("fleet executor: task %s failed: %s", task_id, exc)
+            if core_task:
+                # The broker retains ambiguous physical effects; the executor
+                # must not claim completion based on an exception.
+                return
             try:
                 neo.complete_task(
                     task_id,
@@ -678,6 +757,17 @@ class FleetExecutor:
         if not decision.allowed:
             logger.warning("fleet executor: refusing claim task=%s reason=%s", task_id, decision.reason)
             return False
+        # Preflight core tasks before consuming a task claim. The independent
+        # token and resource checks still occur after the atomic claim.
+        try:
+            payload = self._payload(task)
+            alias = self._select_task_alias(payload, projection, task=task)
+            if alias in CORE_HARNESSES:
+                if self.core_dispatch is None:
+                    return False
+                resolve_projected_endpoint(projection,alias)
+        except (ValueError,RuntimeProjectionBlocked):
+            return False
         claimed = neo.claim_task(
             task_id,
             EXECUTOR_AGENT_ID,
@@ -705,12 +795,17 @@ class FleetExecutor:
                 "priority": _task_priority(task),
                 "projection_generation": projection.generation,
                 "started_at_ts": int(self.clock() * 1000),
+                "model": alias,
+                "resource_group": CORE_HARNESSES[alias].resource_group if alias in CORE_HARNESSES else None,
             }
+            if alias in CORE_HARNESSES:
+                self._pick_count[alias] = self._pick_count.get(alias,0)+1
             future = self._pool.submit(
                 self._execute_claimed,
                 claimed_task,
                 claim_id,
                 projection,
+                alias,
             )
             self._futures[task_id] = future
         return True
