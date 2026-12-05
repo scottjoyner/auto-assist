@@ -78,6 +78,7 @@ class MobileTerminalPersistenceReceipt:
     witness_root_sha256: str
     signature: str
     durable: bool
+    witness_body: dict | None = None
 
 
 class MobilePhysicalEffectLease:
