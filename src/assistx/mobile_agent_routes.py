@@ -663,6 +663,52 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             "session_expires_at": None,
         }
 
+    def trace_operator_account(request: Request) -> str:
+        # Fleet-wide metadata is a separate privileged scope, not implied by
+        # permission to chat. The deployment must explicitly grant this scope.
+        identity = _tailnet_identity(request)
+        allowed = {item.strip().lower() for item in
+                   os.getenv("KIPNERTER_TRACE_OPERATOR_LOGINS", "").split(",")
+                   if item.strip()}
+        if identity is None or identity[0].strip().lower() not in allowed:
+            raise HTTPException(status_code=403, detail="Trace operator access required",
+                                headers={"Cache-Control": "private, no-store"})
+        return _account_id(identity[0])
+
+    @router.get("/api/v1/traces", tags=["kipnerter-mobile"])
+    def mobile_trace_index(request: Request):
+        from .mobile_trace_projection import read_index
+        account = trace_operator_account(request)
+        try:
+            result = read_index(account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Trace index unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        if trace_operator_account(request) != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed",
+                                headers={"Cache-Control": "private, no-store"})
+        return JSONResponse(content=result, headers={"Cache-Control": "private, no-store"})
+
+    @router.get("/api/v1/traces/timeline", tags=["kipnerter-mobile"])
+    def mobile_trace_timeline(request: Request, correlation_id: str):
+        from .mobile_trace_projection import read_timeline, valid_id
+        account = trace_operator_account(request)
+        if not valid_id(correlation_id):
+            raise HTTPException(status_code=422, detail="Invalid trace identifier",
+                                headers={"Cache-Control": "private, no-store"})
+        try:
+            result = read_timeline(correlation_id, account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Trace timeline unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        if trace_operator_account(request) != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed",
+                                headers={"Cache-Control": "private, no-store"})
+        if result is None:
+            raise HTTPException(status_code=404, detail="Trace unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        return JSONResponse(content=result, headers={"Cache-Control": "private, no-store"})
+
     @router.get("/api/v1/runtime/catalog", tags=["kipnerter-mobile"])
     def mobile_runtime_catalog(
         request: Request,
