@@ -144,12 +144,42 @@ def _outbox() -> OutboxClient:
 # --- Auth ---
 # Injected from api.py so swarm routes use the same Basic Auth as legacy endpoints.
 _injected_auth_dependency = None
+_injected_service_auth_dependency = None
 security = HTTPBasic(auto_error=False)
 
 
 def set_auth_dependency(auth_func: Any) -> None:
     global _injected_auth_dependency
     _injected_auth_dependency = auth_func
+
+
+def set_service_auth_dependency(auth_func: Any) -> None:
+    """Install the narrowly scoped machine-auth check used only by event ingest."""
+    global _injected_service_auth_dependency
+    _injected_service_auth_dependency = auth_func
+
+
+def _event_auth(
+    request: Request,
+    credentials: HTTPBasicCredentials | None = Depends(security),
+) -> str:
+    """Allow operator Basic auth or the dedicated router-to-event-sink token.
+
+    The machine token is intentionally scoped to POST /api/events. It does not
+    grant access to task, node, model-endpoint, or operator routes.
+    """
+    if _injected_auth_dependency is not None:
+        try:
+            return _injected_auth_dependency(request, credentials)
+        except HTTPException as exc:
+            if exc.status_code != 401:
+                raise
+    elif credentials:
+        return credentials.username
+
+    if _injected_service_auth_dependency is not None:
+        return _injected_service_auth_dependency(request)
+    raise HTTPException(status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Basic"})
 
 
 def _default_auth(
@@ -193,7 +223,7 @@ register_voice_routes(router, _optional_operator_auth)
 
 
 @router.post("/api/events")
-def api_events(body: EventEnvelopeIn, user: str = Depends(_default_auth)):
+def api_events(body: EventEnvelopeIn, user: str = Depends(_event_auth)):
     # W-05/W-06: enforce a valid (UUID) correlation_id at the boundary. The
     # canonical EventEnvelope model requires it, so validate just the canonical
     # fields. EventEnvelopeIn is a superset (extra="ignore") carrying repo-local

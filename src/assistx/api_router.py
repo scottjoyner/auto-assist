@@ -7,7 +7,7 @@ from fastapi import APIRouter
 from . import api as api_module
 from . import control_room as control_room_module
 from . import router_integration as router_integration_module
-from .api import _neo, app, auth, templates
+from .api import _neo, app, auth, auth_or_internal_service, templates
 from .control_room import LEGACY_UI_PATHS, build_control_room_router
 from .control_room_recovery import build_recovery_router
 from .control_room_runtime import install_control_room_runtime
@@ -100,7 +100,7 @@ app.include_router(build_control_room_router(_neo, auth, templates))
 # the route is token-gated (X-Island-Token) and size-capped there.
 app.include_router(build_recovery_router(auth))
 app.include_router(build_router_integration_router(_neo))
-app.include_router(build_runtime_projection_router(_neo, auth_dependency=auth))
+app.include_router(build_runtime_projection_router(_neo, auth_dependency=auth_or_internal_service))
 # Bounded API-side identity migration only: machine tokens do not grant Tasks.
 install_machine_legacy_task_guard(app)
 app.include_router(build_identity_only_router())
