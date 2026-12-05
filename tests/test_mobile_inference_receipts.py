@@ -1,0 +1,89 @@
+import pytest
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
+from assistx import mobile_agent_routes as mobile
+from assistx import mobile_inference_receipts as receipts
+
+CID = "kmr:" + "a"*32
+MODEL = "model:v1:" + "b"*32
+ACCOUNT = mobile._account_id("owner@example.com")
+OTHER = mobile._account_id("other@example.com")
+
+
+def completion():
+    return {"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"private answer"}}],
+            "usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}
+
+
+def test_provider_usage_is_bounded_and_consistent():
+    assert receipts.reported_usage(completion()) == {"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}
+    for bad in [True, -1, 1000000001, "8"]:
+        data = completion()
+        data["usage"]["prompt_tokens"] = bad
+        assert receipts.reported_usage(data) is None
+    data = completion()
+    data["usage"]["total_tokens"] = 99
+    assert receipts.reported_usage(data) is None
+
+
+def test_start_and_finish_write_only_metadata(monkeypatch):
+    writes = []
+    monkeypatch.setattr(receipts, "_write", lambda query, params: writes.append((query,params)))
+    receipts.start(CID,ACCOUNT,MODEL)
+    assert receipts.finish(CID,ACCOUNT,completion()) == "completed"
+    assert writes[0][1]["cid"] == writes[1][1]["cid"] == CID
+    assert writes[1][1]["total"] == 10
+    assert "private answer" not in str(writes)
+    assert "mobile_owner:$account" in writes[1][0]
+    assert receipts.finish(CID,ACCOUNT) == "unconfirmed"
+    assert writes[-1][1]["total"] is None
+
+
+def test_malformed_completion_not_reported_completed(monkeypatch):
+    monkeypatch.setattr(receipts, "_write", lambda *_: None)
+    data = completion()
+    data["choices"][0]["message"]["tool_calls"] = []
+    assert receipts.finish(CID,ACCOUNT,data) == "unconfirmed"
+
+
+def rows():
+    return [{"model_handle":MODEL,"event_type":"mobile.inference.started","ts_ms":100},
+            {"model_handle":MODEL,"event_type":"mobile.inference.completed","ts_ms":200,
+             "prompt_tokens":8,"completion_tokens":2,"total_tokens":10,"private":"secret"}]
+
+
+def test_projection_does_not_leak_payload():
+    result = receipts.project_receipt(rows(),CID,ACCOUNT)
+    assert result["state"] == "completed" and result["usage"]["total_tokens"] == 10
+    assert result["account_id"] == ACCOUNT
+    assert "secret" not in str(result)
+    assert receipts.project_receipt(rows()[:1],CID,ACCOUNT)["state"] == "started"
+    with pytest.raises(ValueError):
+        receipts.project_receipt(rows()+[rows()[1]],CID,ACCOUNT)
+    with pytest.raises(ValueError):
+        receipts.project_receipt(rows()[1:],CID,ACCOUNT)
+
+
+def test_scoped_endpoint(monkeypatch):
+    monkeypatch.setenv("TRUSTED_AUTH_HEADER","Tailscale-User-Login")
+    monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS","owner@example.com,other@example.com")
+    calls = []
+    def read(cid,account):
+        calls.append((cid,account))
+        return receipts.project_receipt(rows(),cid,account) if account == ACCOUNT else None
+    monkeypatch.setattr(receipts,"read",read)
+    app = FastAPI()
+    router = APIRouter()
+    mobile.register_mobile_agent_routes(router,lambda *_:"legacy")
+    app.include_router(router)
+    client = TestClient(app)
+    url = "/api/v1/model/inference-receipt"
+    assert client.get(url,params={"request_id":CID}).status_code == 403
+    assert client.get(url,params={"request_id":"bad"},headers={"Tailscale-User-Login":"owner@example.com"}).status_code == 422
+    assert not calls
+    assert client.get(url,params={"request_id":CID},headers={"Tailscale-User-Login":"other@example.com"}).status_code == 404
+    response = client.get(url,params={"request_id":CID},headers={"Tailscale-User-Login":"owner@example.com"})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.json()["request_id"] == CID
+    assert calls == [(CID,OTHER),(CID,ACCOUNT)]
