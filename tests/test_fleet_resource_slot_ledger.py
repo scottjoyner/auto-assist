@@ -292,3 +292,56 @@ def test_default_staging_cli_does_not_create_resource_grant_or_do_inference(tmp_
     assert '"task_admission": "HOLD"' in output.stdout
     assert "EXPLICIT_STAGING_ONLY" in output.stdout
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["validate", "renew", "release"])
+def test_lease_expiring_while_waiting_for_writer_lock_is_denied(ledger, monkeypatch, operation):
+    from types import SimpleNamespace
+    lease = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
+    clock = [NOW + 100]
+    monkeypatch.setattr(SLOT_MODULE, "time", SimpleNamespace(time=lambda: clock[0] / 1000))
+    connect = ledger._connection
+    def delayed_connect():
+        conn = connect()
+        # Deterministic stand-in for waiting on the SQLite writer lock.
+        clock[0] = NOW + 501
+        return conn
+    monkeypatch.setattr(ledger, "_connection", delayed_connect)
+    with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
+        if operation == "validate":
+            ledger.validate_effect(lease)
+        elif operation == "renew":
+            ledger.renew(lease)
+        else:
+            ledger.release(lease)
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT fence_epoch,lease_expires_at_ms FROM resource_slot WHERE slot=?",
+                            (lease.slot,)).fetchone() == (lease.epoch,lease.expires_at_ms)
+
+
+def test_grant_expiring_while_waiting_for_writer_lock_cannot_acquire(ledger, monkeypatch):
+    from types import SimpleNamespace
+    clock = [NOW + 149_000]
+    monkeypatch.setattr(SLOT_MODULE, "time", SimpleNamespace(time=lambda: clock[0] / 1000))
+    connect = ledger._connection
+    def delayed_connect():
+        conn = connect()
+        clock[0] = NOW + 150_001
+        return conn
+    monkeypatch.setattr(ledger, "_connection", delayed_connect)
+    with pytest.raises(SlotLeaseDenied, match="grant_invalid_or_expired"):
+        ledger.acquire("task-one","claim-one")
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM resource_slot WHERE token_sha256 IS NOT NULL").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE resource_slot SET task_id='orphan' WHERE slot=0",
+    "UPDATE resource_slot SET lease_expires_at_ms=1 WHERE slot=0",
+    "UPDATE resource_slot SET token_sha256='" + "f"*64 + "' WHERE slot=0",
+])
+def test_inconsistent_empty_or_occupied_slot_rows_hold(ledger, sql):
+    with sqlite3.connect(ledger.path) as conn:
+        conn.execute(sql)
+    with pytest.raises(SlotLeaseDenied, match="slot_layout_invalid"):
+        ledger.acquire("task-one","claim-one",now_ms=NOW)
