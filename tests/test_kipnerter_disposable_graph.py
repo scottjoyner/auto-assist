@@ -144,5 +144,29 @@ def test_real_graph_journal_index_timeline_and_account_receipt(monkeypatch):
             checkpoint={},progress=0,estimated_remaining_seconds=None,pause=True)["checkpointed"]
         assert ExecutionControlPlane().reconcile(Neo(),now_ms=9999999999999)["timed_out"]==0
         print("foreground pause: cross-owner refused, exact claim held, no automatic requeue")
+        from assistx.foreground_bound_loop_release import ForegroundPauseRelease,QuiescenceProof,canonical,_DOMAIN
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        import time
+        with driver.session(database="neo4j") as s:
+            paused=s.run("MATCH (t:Task {id:'synthetic-task'}) RETURN t.preemption_requested_at_ts AS ms").single()["ms"]
+        now=int(time.time()*1000)
+        doc=dict(schema="assistx-foreground-claim-quiescence.v1",authority_id="fixture",authority_generation=1,
+                 task_id="synthetic-task",claim_id="synthetic-claim",agent_id="synthetic-agent",
+                 foreground_id="foreground",owner_issuer="fixture",owner_subject="owner",generation=1,
+                 cid="agentloop:"+"9"*64,pause_requested_at_ms=paused,census_sha256="b"*64,
+                 checkpoint_sha256="c"*64,issued_at_ms=now,expires_at_ms=now+10000)
+        key=Ed25519PrivateKey.generate()
+        release=ForegroundPauseRelease(authority_id="fixture",authority_generation=1,
+            owner_key=key.public_key(),verify_census=lambda raw:raw==canonical(doc))
+        def proof(d):
+            raw=canonical(d)
+            return QuiescenceProof(raw,key.sign(_DOMAIN+raw))
+        assert not release.finalize(Neo(),proof({**doc,"claim_id":"different"}))
+        assert release.finalize(Neo(),proof(doc))
+        assert not release.finalize(Neo(),proof(doc))
+        with driver.session(database="neo4j") as s:
+            row=s.run("MATCH (t:Task {id:'synthetic-task'}) RETURN t.status AS status,t.claim_id AS claim,t.foreground_paused_claim_id AS prior").single()
+            assert dict(row)=={"status":"PAUSED","claim":None,"prior":"synthetic-claim"}
+        print("foreground release: signed exact claim retired once; background task remains PAUSED")
     finally:
         driver.close()
