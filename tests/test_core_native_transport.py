@@ -42,6 +42,12 @@ def http_native(rig):
         phases.append(body["phase"])
         if state["mode"]=="wrong_attestation" and body["phase"]=="terminal":
             body={**body,"execution_quiescent":False}
+        if state["mode"]=="mutate_preflight" and body["phase"]=="before":
+            body["exclusive_runtime"]=False
+        if state["mode"]=="mutate_nested" and body["phase"]=="before":
+            body["slot"]["epoch"]+=1
+        if state["mode"]=="mutate_terminal" and body["phase"]=="terminal":
+            body["execution_quiescent"]=False
         return body,owner.sign(_DOMAIN+canonical(body))
     transport=CoreNativeTransport(pins=pins,owner_key=owner.public_key(),attest=attest,
                                  credential=lambda _: "synthetic-test-token")
@@ -75,3 +81,11 @@ def test_preflight_mismatch_never_sends(rig,http_native):
 def test_invalid_endpoint_pin_rejected(http_native,url):
     pin=next(iter(http_native.pins.values()))
     with pytest.raises(CoreBrokerHold):replace(pin,base_url=url)
+
+@pytest.mark.parametrize("mode,requests",[("mutate_preflight",0),("mutate_nested",0),("mutate_terminal",1)])
+def test_signed_in_place_attestation_mutation_is_rejected(rig,http_native,mode,requests):
+    http_native.state["mode"]=mode
+    with pytest.raises(CoreBrokerHold,match="native owner evidence mismatch"):
+        rig.invoke()
+    assert len(http_native.requests)==requests
+    assert occupied(rig)

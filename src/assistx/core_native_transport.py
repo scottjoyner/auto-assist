@@ -118,10 +118,17 @@ class CoreNativeTransport:
             challenge=secrets.token_hex(32)
             expected={**common,"phase":phase,"challenge":challenge,**details}
             # No token, prompt or response bytes go to the attestation callback.
-            body,signature=self.attest(pin,expected,deadline)
-            if type(body) is not dict or canonical(body)!=canonical(expected) or type(signature) is not bytes or len(signature)!=64:
+            # Freeze the challenge before crossing the callback boundary.
+            # The callback receives a detached copy, including nested slot
+            # fields. Verify the same immutable bytes used for comparison.
+            expected_bytes=canonical(expected)
+            body,signature=self.attest(pin,decode(expected_bytes),deadline)
+            if type(body) is not dict or type(signature) is not bytes or len(signature)!=64:
                 raise CoreBrokerHold("native owner evidence mismatch")
-            self.owner_key.verify(signature,_DOMAIN+canonical(body))
+            body_bytes=canonical(body)
+            if body_bytes!=expected_bytes:
+                raise CoreBrokerHold("native owner evidence mismatch")
+            self.owner_key.verify(signature,_DOMAIN+body_bytes)
             remaining()
         headers={"Content-Type":"application/json","Accept":"application/json"}
         if pin.authenticated:
