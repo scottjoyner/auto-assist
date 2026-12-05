@@ -103,3 +103,21 @@ def test_constructor_rejects_tampered_or_unprovisioned_schema(terminal_store):
         c.execute("DROP TABLE core_terminals")
     with pytest.raises(AttemptDenied,match="terminal_witness_state_mismatch"):
         CoreWitnessedTerminalStore(t.authority,t.key)
+
+@pytest.mark.parametrize("digest,consumed_at,allowed",[
+    ("a"*64,100,True),("a"*64,101,False),("b"*64,100,False),
+    ("a"*64,0,False),("a"*64,99,True),
+])
+def test_terminal_consumed_attempt_binding_boundary(terminal_store,digest,consumed_at,allowed):
+    from unittest.mock import Mock
+    conn=Mock()
+    conn.execute.return_value.fetchone.return_value=(digest,consumed_at)
+    metadata=dict(request_key="exact",dispatch_sha256="a"*64,persisted_at_ms=100)
+    if allowed:
+        terminal_store.store._require_spend(conn,metadata)
+    else:
+        with pytest.raises(AttemptDenied,match="terminal_without_consumed_physical_attempt"):
+            terminal_store.store._require_spend(conn,metadata)
+    conn.execute.assert_called_once_with(
+        "SELECT binding_digest,consumed_at_ms FROM dispatch_fences WHERE request_key=?",
+        ("exact",))

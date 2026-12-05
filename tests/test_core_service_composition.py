@@ -63,3 +63,12 @@ def test_independent_keys_and_exact_claim_scope(rig,http_native,terminal_store,m
         mod.compose_core_dispatch(**kwargs)
     with pytest.raises(CoreBrokerHold,match="scope mismatch"):
         dispatch.issue_existing_claim_token("task1","wrong","agent1",rig.claims["allowed_model_aliases"][0])
+
+def test_missing_tokenizer_never_calls_serving_counter(rig,http_native,terminal_store,monkeypatch):
+    _,kwargs=compose(rig,http_native,terminal_store,monkeypatch)
+    kwargs["count_tokens"]=lambda *_:pytest.fail("unbound tokenizer invoked")
+    dispatch=mod.compose_core_dispatch(**kwargs)
+    a=rig.claims["allowed_model_aliases"][0]
+    with pytest.raises(CoreBrokerHold,match="ambiguous serving tokenizer"):
+        dispatch.count_tokens(Binding("missing-handle",CORE_HARNESSES[a].profile),[])
+    assert not http_native.requests

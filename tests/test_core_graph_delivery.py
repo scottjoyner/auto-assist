@@ -264,3 +264,13 @@ def test_precommit_failure_never_attempts_readback_or_retry(phase):
         m.complete_core_task(neo,task_id="task",agent_id="worker",claim_id="claim",projection=p,result=r)
     assert tx.commits==0 and not reads
     assert [q for q,_ in tx.calls].count(phase)==1
+
+@pytest.mark.parametrize("offset,allowed",[(5000,True),(5001,False)])
+def test_future_supply_clock_skew_boundary(offset,allowed):
+    p,r,s=case()
+    s["supply_time"]=s["now_ms"]+offset
+    tx=Tx(s)
+    assert (complete(tx,p,r) is not None)==allowed
+    assert tx.commits==int(allowed)
+    assert tx.rollbacks==int(not allowed)
+    assert (m._COMMIT in [q for q,_ in tx.calls])==allowed
