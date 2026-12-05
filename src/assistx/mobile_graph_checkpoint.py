@@ -200,11 +200,11 @@ class MobileGraphCheckpointBridge:
             states = checkpoint.snapshot()
             if (mobile_target.artifact_fingerprint
                     != checkpoint.identity["model_artifact_fingerprint"]
-                    or not checkpoint.identity["task_ids"]
+                    or len(checkpoint.identity["task_ids"]) != 1
                     or any(task not in states for task in checkpoint.identity["task_ids"])):
                 raise ValueError()
         except Exception:
-            raise MobileGraphCheckpointHold("mobile graph checkpoint identity unavailable") from None
+            raise MobileGraphCheckpointHold("mobile graph checkpoint must bind exactly one mobile claim task") from None
 
         self.ledger = ledger
         self.checkpoint = checkpoint
