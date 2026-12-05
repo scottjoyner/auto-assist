@@ -6,6 +6,7 @@ HTTP transport, grant creation, or fallback is provided.
 """
 from dataclasses import dataclass
 import hashlib
+from copy import deepcopy
 from typing import Callable
 from .core_endpoint_harnesses import CORE_HARNESSES, resolve_projected_endpoint
 from .model_specific_claim_runner import run_core_claimed_task
@@ -36,6 +37,7 @@ class CoreExecutorDispatch:
         endpoint = resolve_projected_endpoint(projection, alias)
         receipts = []
         router_ids = set()
+        receipts_by_round = {}
         def check_cancel():
             if cancel_event.is_set():
                 raise PermissionError("core dispatch cancelled")
@@ -54,6 +56,7 @@ class CoreExecutorDispatch:
                     raise ValueError("duplicate router execution identity")
                 router_ids.add(receipt["router_request_id"])
                 receipts.append(receipt)
+                receipts_by_round[round_number] = receipt
                 return completion
             if self.require_completion_evidence:
                 raise ValueError("terminal broker evidence unavailable")
@@ -65,12 +68,36 @@ class CoreExecutorDispatch:
             value = self.evidence_reader(*args)
             check_cancel()
             return value
+        def journal_factory(identity):
+            if self.journal_factory is None:
+                from .model_specific_graph_journal import reserve_graph_journal
+                sink = reserve_graph_journal(neo_factory, identity)
+            else:
+                sink = self.journal_factory(identity)
+            if not callable(sink):
+                raise RuntimeError("durable run journal required")
+            def emit(event):
+                # Publish only after ChatAdapter has decoded a valid decision.
+                # The existing journal's acknowledged write is the fence.
+                if event.get("stage") == "inference_completed":
+                    receipt = receipts_by_round.get(event.get("round"))
+                    if receipt is not None:
+                        if (receipt["correlation_id"] != identity["correlation_id"]
+                                or receipt["correlation_id"] != event.get("correlation_id")
+                                or receipt["model_instance_id"] != event.get("model_handle")):
+                            raise ValueError("journal receipt binding mismatch")
+                        event = {**event, "completion_evidence": deepcopy(receipt)}
+                    elif self.require_completion_evidence:
+                        raise ValueError("journal completion evidence unavailable")
+                sink(event)
+            return emit
+
         result = run_core_claimed_task(
             token=token, task_family=task_family or DEFAULT_FAMILY[alias],
             requested_alias=alias, request=request, task_id=task_id,
             claim_id=claim_id, agent_id=agent_id, projection=projection,
             neo_factory=neo_factory, broker=broker, evidence_reader=evidence,
-            count_tokens=self.count_tokens, journal_factory=self.journal_factory,
+            count_tokens=self.count_tokens, journal_factory=journal_factory,
             codec=self.codec, wall_seconds=min(wall_seconds,endpoint.policy.wall_seconds))
         check_cancel()
         if result.status != "completed" or not result.text.strip():
