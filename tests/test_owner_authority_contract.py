@@ -100,6 +100,10 @@ class FakeTx:
                 "creation_nonce":params["nonce"],
                 "owner_issuer":props["owner_issuer"],
                 "owner_subject":props["owner_subject"],
+                "kind":props.get("kind"),
+                "status":props.get("status"),
+                "mobile_request_sha256":props.get("mobile_request_sha256"),
+                "mobile_wire_sha256":props.get("mobile_wire_sha256"),
             }
         return FakeResult(FakeRow(self.store.rows[key]))
 
@@ -109,6 +113,13 @@ class FakeSession:
     def __enter__(self):return self
     def __exit__(self,*args):return False
     def run(self,query,params):
+        if "RETURN t.status AS status" in query:
+            assert "t.payload_json" not in query
+            row=self.store.rows.get(params["key"])
+            if (row and row["owner_issuer"]==params["issuer"] and row["owner_subject"]==params["subject"]
+                    and row["kind"]=="mobile_model_inference_v1" and row.get("mobile_wire_sha256") and row.get("mobile_request_sha256")):
+                return FakeResult({"status":row["status"]})
+            return FakeResult(None)
         assert "SHOW CONSTRAINTS" in query
         if self.store.constraint_type is None:return FakeResult(None)
         return FakeResult({"name":"task_owner_idempotency_unique",
@@ -224,3 +235,78 @@ def test_strict_claim_match_rejects_owner_switch(monkeypatch):
          "projection_generation":8,"exp":int(time.time())+30,**PERSON_B}
     with pytest.raises(ExecutorTokenError,match="owner"):
         assert_claim_matches(jwt,row)
+
+
+
+def mobile_wire_fixture():
+    return {"model":"auto/local", "messages":[{"role":"user","content":"synthetic one"}],
+        "max_tokens":32, "temperature":0.2, "stream":False, "local_only":True, "allow_cloud":False,
+        "metadata":{"assistx_source":True,"privacy":"local_only","local_only":True,
+            "assistx_mobile_model_handle":"model:v1:"+"a"*32,"assistx_artifact_fingerprint":"sha256:fixture",
+            "assistx_mobile_request_id":"kmr:"+"b"*32}}
+
+
+def mobile_create(store, payload, *, key="mobile-request-1", owner=PERSON_A, kind="mobile_model_inference_v1"):
+    neo = Neo4jClient.__new__(Neo4jClient)
+    neo._session = store.session
+    return neo.create_owned_task(title="Mobile inference", task_type="inference", status="READY",
+        kind=kind, required_capabilities=["llm"], target_agent_id=None, priority="interactive",
+        payload=payload, idempotency_key=key, preemptible=False, max_migrations=0, owner=owner)
+
+
+def test_mobile_replay_is_bound_to_exact_create_request(monkeypatch):
+    import assistx.neo4j_client as module
+    notifications = []
+    monkeypatch.setattr(module, "notify_task_created", lambda **kw: notifications.append(kw))
+    store = MemoryStore()
+    payload = mobile_wire_fixture()
+    a = mobile_create(store, payload)
+    b = mobile_create(store, dict(reversed(list(payload.items()))))
+    assert a["task_id"] == b["task_id"] and not b["created"]
+    with pytest.raises(ValueError, match="different request"):
+        mobile_create(store, {**payload, "max_tokens":64})
+    with pytest.raises(ValueError, match="different request"):
+        mobile_create(store, {**payload, "messages":[{"role":"user","content":"synthetic two"}]})
+    with pytest.raises(ValueError, match="different request"):
+        mobile_create(store, payload, kind="ordinary")
+    assert store.writes == 1 and len(notifications) == 1
+    assert mobile_create(store, payload, owner=PERSON_B)["task_id"] != a["task_id"]
+
+
+def test_mobile_request_cannot_reuse_legacy_or_unbound_id(monkeypatch):
+    import assistx.neo4j_client as module
+    monkeypatch.setattr(module, "notify_task_created", lambda **kw: None)
+    store = MemoryStore()
+    payload = mobile_wire_fixture()
+    mobile_create(store, payload, kind="ordinary")
+    with pytest.raises(ValueError, match="different request"):
+        mobile_create(store, payload)
+    with pytest.raises(ValueError, match="stable request id"):
+        mobile_create(store, payload, key=None)
+    a = mobile_create(store, payload, key="legacy-mobile")
+    store.rows[scoped_key(PERSON_A,"legacy-mobile")]["mobile_request_sha256"] = None
+    with pytest.raises(ValueError, match="different request"):
+        mobile_create(store, payload, key="legacy-mobile")
+    assert store.writes == 2
+
+
+def test_mobile_request_rejects_noncanonical_number_before_write(monkeypatch):
+    store = MemoryStore()
+    with pytest.raises(ValueError):
+        mobile_create(store, {"temperature":float("nan")})
+    assert store.writes == 0
+
+
+def test_mobile_creation_replay_requires_original_wire_digest(monkeypatch):
+    import assistx.neo4j_client as module
+    from assistx.mobile_request_digest import mobile_request_digest
+    monkeypatch.setattr(module, "notify_task_created", lambda **kw: None)
+    store = MemoryStore()
+    payload = mobile_wire_fixture()
+    mobile_create(store, payload)
+    row = store.rows[scoped_key(PERSON_A,"mobile-request-1")]
+    assert row["mobile_wire_sha256"] == mobile_request_digest(payload)
+    row["mobile_wire_sha256"] = None
+    with pytest.raises(ValueError, match="different request"):
+        mobile_create(store, payload)
+    assert store.writes == 1
