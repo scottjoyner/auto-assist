@@ -182,6 +182,7 @@ class MobileGraphCheckpointBridge:
         owner_check,
         cancel_upstream,
         pre_dispatch_check,
+        heartbeat_seconds: float = 5.0,
     ):
         if (not isinstance(ledger, FencedSlotLedger)
                 or not isinstance(checkpoint, PartitionCheckpoint)
@@ -215,6 +216,7 @@ class MobileGraphCheckpointBridge:
         self.owner_check = owner_check
         self.cancel_upstream = cancel_upstream
         self._pre_dispatch_check = pre_dispatch_check
+        self.heartbeat_seconds = heartbeat_seconds
 
     def lease_identity(self, profile, planned, call_id):
         if (not hasattr(planned, "work") or not hasattr(planned.work, "task_id")
@@ -307,6 +309,7 @@ class MobileGraphCheckpointBridge:
             verify_terminal=verify_terminal,
             cancel_upstream=self.cancel_upstream,
             execution_id=call_id,
+            heartbeat_seconds=self.heartbeat_seconds,
         )
         return MobileGraphPhysicalEffect(self, effect, task_id, completion_box, receipt_box)
 
