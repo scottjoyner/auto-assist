@@ -87,4 +87,5 @@ def compose_core_dispatch(*, authority, terminal_store, transport, resources,
         return count_tokens(matches[0],messages)
 
     return CoreExecutorDispatch(issue,broker,evidence_reader,count,journal_factory,
-                                authority.verifier,preflight,require_physical_completion=True)
+                                authority.verifier,preflight,require_physical_completion=True,
+                                projection_loader=projection_loader)
