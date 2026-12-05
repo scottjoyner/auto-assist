@@ -9,8 +9,8 @@ runtime, credential, model endpoint or dispatch path is wired by this document.
 2. It constructs MobilePhysicalEffectLease with that lease, the exact
    MobileTarget, signed-claim-derived MobileAdmissionIdentity, a private
    owner-controlled marker directory, and mandatory owner/persistence callbacks.
-3. It supplies effect.lease as MobileHostLeaseCheck.held_lease and
-   effect.attest as MobileHostLeaseCheck.owner_attest.
+3. It supplies effect.lease as MobilePhysicalLeaseCheck.lease_supplier and
+   effect.attest as MobilePhysicalLeaseCheck.effect_lock_check.
 4. It consumes the v2 dispatch permit. The physical checker now requires both
    the exact SQLite lease and the held OS effect lock/marker.
 5. Immediately before calling the native transport, it calls
