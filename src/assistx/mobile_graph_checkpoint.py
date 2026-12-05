@@ -27,8 +27,8 @@ from .mobile_physical_execution import (
 )
 from .mobile_physical_lease_check import MobilePhysicalLeaseCheck
 
-_SHA = re.compile(r"[0-9a-f]{64}\\Z")
-_HEX32 = re.compile(r"[0-9a-f]{32}\\Z")
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
+_HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 
 
 def _canonical(value: object) -> bytes:
@@ -316,7 +316,7 @@ class MobileGraphCheckpointBridge:
                     or type(receipt.witness_generation) is not int
                     or receipt.witness_generation < 1
                     or not _SHA.fullmatch(receipt.witness_root_sha256)
-                    or not re.fullmatch(r"[0-9a-f]{128}\\Z", receipt.signature)
+                    or not re.fullmatch(r"[0-9a-f]{128}\Z", receipt.signature)
                     or receipt.durable is not True):
                 return False
             body = receipt.witness_body
