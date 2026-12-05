@@ -86,6 +86,35 @@ class WitnessBinding:
     def read(self, identity_sha256):
         return self._exchange("read", identity_sha256)
 
+    def read_attestation(self, identity_sha256):
+        """Return a freshly challenged, cryptographically verified signed head."""
+        if not isinstance(identity_sha256, str) or not _SHA.fullmatch(identity_sha256):
+            raise ValueError("invalid witness identity digest")
+        challenge = secrets.token_hex(32)
+        scope = self.identity()
+        body, signature = self.authority.read(scope, identity_sha256, challenge)
+        if not isinstance(body, dict) or set(body) != {
+                "schema", "scope", "identity_sha256", "challenge", "head"}:
+            raise ValueError("invalid witness envelope")
+        if (body["schema"] != "graph-checkpoint-witness.v1"
+                or body["scope"] != scope
+                or body["identity_sha256"] != identity_sha256
+                or body["challenge"] != challenge
+                or not isinstance(signature, bytes) or len(signature) != 64):
+            raise ValueError("witness scope or freshness mismatch")
+        Ed25519PublicKey.from_public_bytes(self.public_key).verify(
+            signature, _canonical(body)
+        )
+        head = body["head"]
+        if head is not None and (
+                not isinstance(head, dict) or set(head) != {"sequence", "checksum"}
+                or type(head["sequence"]) is not int
+                or not 0 < head["sequence"] < 2**63
+                or not isinstance(head["checksum"], str)
+                or not _SHA.fullmatch(head["checksum"])):
+            raise ValueError("invalid witness head")
+        return body, signature
+
     def advance(self, identity_sha256, expected, proposed):
         if (not isinstance(proposed, dict) or set(proposed) != {"sequence", "checksum"}
                 or type(proposed["sequence"]) is not int
