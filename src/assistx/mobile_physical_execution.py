@@ -1,8 +1,8 @@
 """Exclusive host-local mobile effect lease with witnessed terminal persistence.
 
 This is an opt-in execution primitive, not a production route. Compose it
-with MobileHostLeaseCheck by passing lease as its held_lease callback and
-attest as its owner_attest callback. Acquire it after the host slot lease and
+with MobilePhysicalLeaseCheck by passing a supplier for lease and check_lock
+as the effect_lock_check callback. Acquire it after the host slot lease and
 before consuming the v2 dispatch permit.
 
 The flock serializes live coordinators; the fsynced marker survives process
