@@ -127,7 +127,7 @@ class FencedSlotLedger:
             or expires <= now_ms
         ):
             raise SlotLeaseDenied("resource_owner_grant_invalid_or_expired")
-        if type(highwater) is not int or highwater < 0 or highwater > now_ms + 2_500:
+        if type(highwater) is not int or highwater < 0 or highwater > now_ms:
             raise SlotLeaseDenied("resource_clock_rollback_or_corruption")
         # Persist maximum observed wall clock under BEGIN IMMEDIATE. A clock
         # rollback cannot silently resurrect a previously expired lease.
@@ -228,7 +228,10 @@ class FencedSlotLedger:
         def apply(conn):
             now = self._now(now_ms)
             grant_expiry, slots = self._grant_and_slots(conn, now)
-            if any(r[2] is not None and r[3] == task_id and r[5] > now for r in slots):
+            # An expired occupied slot is not proof that its physical effect
+            # stopped. Never admit the same task into another slot, even if
+            # the caller opted into reclaim for otherwise eligible tasks.
+            if any(r[2] is not None and r[3] == task_id for r in slots):
                 raise SlotLeaseDenied("duplicate_active_task_claim")
             for slot, epoch, token_hash, _task, _claim, expiry in slots:
                 if slot_index is not None and slot != slot_index:
