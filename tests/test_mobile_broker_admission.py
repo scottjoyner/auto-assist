@@ -92,6 +92,33 @@ def test_invalid_permits_never_reserve(harness):
     with pytest.raises(MobileAdmissionDenied):consume('preflight',a,proof=proof)
     assert ledger.state(a) is None
 
+@pytest.mark.parametrize("phase", ["preflight", "dispatch"])
+def test_expired_acknowledgement_denies_without_releasing_spent_permit(harness, monkeypatch, phase):
+    issue,token,payload,target,permit,consume,allow,now,ledger,verifier=harness
+    attempt=uuid4().hex
+    if phase == "dispatch":
+        consume("preflight", attempt)
+    proof=permit(phase,attempt,changes={"expires_at_ms":now[0]+1})
+    method="reserve" if phase=="preflight" else "mark_dispatch_bound"
+    original=getattr(ledger,method)
+
+    def slow_ack(**kwargs):
+        result=original(**kwargs)
+        now[0]+=1
+        return result
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ledger,method,slow_ack)
+        with pytest.raises(MobileAdmissionDenied):
+            consume(phase,attempt,proof=proof)
+    expected="reserved" if phase=="preflight" else "dispatch_started"
+    assert ledger.state(attempt)==expected
+    # A fresh permit cannot replay an already-spent phase.
+    with pytest.raises(MobileAdmissionDenied):
+        consume(phase,attempt)
+    assert ledger.state(attempt)==expected
+
+
 @pytest.mark.parametrize('case',['valid','paused','pausing','changed_owner','changed_claim','changed_generation','changed_wire','wrong_kind','expired_lease','expired_projection','slot_denied','slot_error','strict_disabled','stale_read'])
 def test_live_admission_uses_authoritative_claim_and_slot(harness,monkeypatch,case):
     from assistx.mobile_broker_admission import MobileLiveAdmissionCheck
