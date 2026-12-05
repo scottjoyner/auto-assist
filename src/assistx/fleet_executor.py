@@ -608,6 +608,7 @@ class FleetExecutor:
         task_id = str(task.get("id") or "")
         cancel_event = threading.Event()
         core_task = selected_alias in CORE_HARNESSES
+        core_endpoint = None
         neo = self.neo_factory()
         try:
             # The signed projection is not an effect-time resource grant.
@@ -619,8 +620,10 @@ class FleetExecutor:
                 return  # leave claim to expire; never commit without authority
             request_payload = self._request_payload(task, claim_id, projection, selected_alias)
             core_task = request_payload["model"] in CORE_HARNESSES
-            if core_task and self.core_dispatch is None:
-                return
+            if core_task:
+                if self.core_dispatch is None:
+                    return
+                core_endpoint = resolve_projected_endpoint(projection,request_payload["model"])
             holder: dict[str, Any] = {}
 
             def invoke() -> None:
@@ -694,6 +697,31 @@ class FleetExecutor:
             if core_task:
                 result = holder.get("core_result")
                 if not isinstance(result,dict) or cancel_event.is_set():
+                    return
+                # Re-resolve from the authoritative loader, not the cached
+                # inventory captured before the inference. This is a final
+                # read fence, not an atomic graph completion transaction.
+                fresh = ProjectionInventory.from_document(self.projection_loader())
+                ep = resolve_projected_endpoint(fresh,request_payload["model"])
+                if (fresh.generation != projection.generation
+                        or fresh.revision != projection.revision
+                        or ep != core_endpoint
+                        or not current_supply_permits_effect(neo,fresh).allowed):
+                    return
+                import hashlib
+                content = result.get("content")
+                expected = {"model":ep.alias,"provider_model":ep.policy.provider_model,
+                            "node_id":ep.policy.node_id,"runtime_instance_id":ep.runtime_id,
+                            "model_instance_id":ep.model_instance_id,
+                            "artifact_fingerprint":ep.artifact_fingerprint,
+                            "execution_path":"claim_bound_core_harness"}
+                if (not isinstance(content,str) or not content.strip()
+                        or type(result.get("exit_code")) is not int or result["exit_code"] != 0
+                        or any(result.get(k)!=v for k,v in expected.items())
+                        or result.get("content_sha256") != hashlib.sha256(content.encode("utf-8")).hexdigest()
+                        or type(result.get("harness_rounds")) is not int
+                        or not 1<=result["harness_rounds"]<=ep.policy.rounds
+                        or cancel_event.is_set()):
                     return
                 status = "DONE"
             else:
