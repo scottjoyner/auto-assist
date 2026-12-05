@@ -118,6 +118,11 @@ class ToolProposalCustody:
         self.path, self.authority_id, self.review_key = path, authority_id, review_key
 
     @contextmanager
+    def _fence(self, conn: sqlite3.Connection):
+        """Optional independent transaction witness; no default authority."""
+        yield
+
+    @contextmanager
     def _transaction(self):
         try:
             parent, db = self.path.parent.lstat(), self.path.lstat()
@@ -127,14 +132,16 @@ class ToolProposalCustody:
                 raise ToolCustodyHold("tool_custody_path_invalid")
             with closing(sqlite3.connect("file:" + quote(str(self.path), safe="/") + "?mode=rw",
                                          uri=True, timeout=2)) as conn, conn:
+                conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA synchronous=FULL")
                 conn.execute("BEGIN IMMEDIATE")
-                now = int(time.time()*1000)
-                row = conn.execute("SELECT authority_id,highwater_ms FROM custody WHERE id=1").fetchone()
-                if row is None or row[0] != self.authority_id or type(row[1]) is not int or row[1] > now:
-                    raise ToolCustodyHold("tool_custody_identity_or_clock_hold")
-                conn.execute("UPDATE custody SET highwater_ms=? WHERE id=1", (now,))
-                yield conn, now
+                with self._fence(conn):
+                    now = int(time.time()*1000)
+                    row = conn.execute("SELECT authority_id,highwater_ms FROM custody WHERE id=1").fetchone()
+                    if row is None or row[0] != self.authority_id or type(row[1]) is not int or row[1] > now:
+                        raise ToolCustodyHold("tool_custody_identity_or_clock_hold")
+                    conn.execute("UPDATE custody SET highwater_ms=? WHERE id=1", (now,))
+                    yield conn, now
         except (OSError, sqlite3.Error):
             raise ToolCustodyHold("tool_custody_unavailable") from None
 
