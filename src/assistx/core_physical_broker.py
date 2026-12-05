@@ -57,6 +57,9 @@ class CoreAttempt:
     model_instance_id: str
     artifact_fingerprint: str
     resource_group: str
+    provider_model: str
+    input_tokens: int
+    output_tokens: int
 
 
 @dataclass(frozen=True)
@@ -182,12 +185,12 @@ class CorePhysicalBroker:
         # attempt consumer must also fence Task/claim changes and rollback.
         attempt_id=digest("core-attempt-v1",[owner,claims["task_id"],claims["claim_id"],
                                              generation,correlation_id,round_number])
-        request_sha=digest("core-wire-v1",request)
+        request_sha=hashlib.sha256(wire).hexdigest()
         attempt=CoreAttempt(attempt_id,request_sha,correlation_id,round_number,
                             claims["task_id"],claims["claim_id"],claims["agent_id"],
                             generation,endpoint.alias,endpoint.runtime_id,
                             endpoint.model_instance_id,endpoint.artifact_fingerprint,
-                            policy.resource_group)
+                            policy.resource_group,policy.provider_model,count,output)
         identity=MobileAdmissionIdentity(
             digest("core-reservation-v1",[owner,claims["task_id"]]),
             digest("core-plan-v1",attempt.__dict__),

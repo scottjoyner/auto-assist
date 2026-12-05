@@ -40,7 +40,7 @@ def rig(tmp_path,monkeypatch,request):
     signer=ExecutorTokenCodec(private_key=Ed25519PrivateKey.generate())
     verifier=ExecutorTokenCodec(public_key=signer.public_key)
     witness=Ed25519PrivateKey.generate()
-    claims={"iss":"assistx","aud":["assistx-executor"],"iat":now//1000,"nbf":now//1000,"exp":now//1000+60,
+    claims={"iss":"assistx","aud":["assistx-executor","auto-router"],"iat":now//1000,"nbf":now//1000,"exp":now//1000+60,
             "task_id":"task1","claim_id":"claim1","agent_id":"agent1","jti":"jti1","projection_generation":7,
             "owner_issuer":"fixture","owner_subject":"owner1","allowed_model_aliases":list(aliases),
             "scopes":["inference","complete"],"max_attempts":4,"max_input_tokens":8192,"max_output_tokens":1536}
@@ -91,7 +91,7 @@ def rig(tmp_path,monkeypatch,request):
         cid="agentloop:"+hashlib.sha256(json.dumps([claims["task_id"],claims["claim_id"],claims["agent_id"],7],separators=(",",":")).encode()).hexdigest()
         return broker(signer.encode(claims),model,payload,10,cid,round)
     return SimpleNamespace(broker=broker,invoke=invoke,events=events,used=used,ledger=ledger,path=path,
-                          markers=markers,state=state,claims=claims,projection=p,upstream=upstream)
+                          markers=markers,state=state,claims=claims,projection=p,upstream=upstream,signer=signer,verifier=verifier)
 
 def occupied(r):
     with sqlite3.connect(r.path) as c:
