@@ -1,6 +1,17 @@
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from assistx import mobile_agent_routes as mobile
+
+
+def _proxy_client(app):
+    # Compatible with the pinned Starlette TestClient as well as newer builds.
+    # Set the actual ASGI peer, not a caller-controlled forwarding header.
+    async def trusted_peer(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": ("127.0.0.1", 50000)}
+        await app(scope, receive, send)
+    return TestClient(trusted_peer)
+
 from assistx import mobile_trace_projection as traces
 
 
@@ -14,7 +25,7 @@ def client(monkeypatch):
     router = APIRouter()
     mobile.register_mobile_agent_routes(router, lambda *_: "legacy")
     app.include_router(router)
-    return TestClient(app, client=("127.0.0.1",50000))
+    return _proxy_client(app)
 
 
 OPERATOR = {"Tailscale-User-Login": "operator@example.com"}
