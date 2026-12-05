@@ -118,5 +118,31 @@ def test_real_graph_journal_index_timeline_and_account_receipt(monkeypatch):
             persisted=[dict(r["t"]) for r in s.run("MATCH (t:TraceEvent) RETURN t")]
             assert "synthetic private" not in str(persisted)
             print("real graph receipt: 3 groups, 17 unique events, 2 reconciled loops, 1 owner-isolated receipt")
+        # Qualify actual Cypher preemption after the prior graph count assertions.
+        from assistx.foreground_bound_loop_pause import request_targeted_foreground_pause
+        from assistx.execution_control import ExecutionControlPlane
+        with driver.session(database="neo4j") as s:
+            s.run("""MATCH (t:Task {id:'synthetic-task'})
+                SET t.owner_issuer='fixture',t.owner_subject='owner',t.priority='background',t.preemptible=true
+                WITH t
+                CREATE (g:TraceGroup {correlation_id:'agentloop:'+ $digest,
+                    agent_loop_claim:t.claim_id,agent_loop_generation:1,current_state:'running'})
+                CREATE (g)-[:FOR_TASK]->(t)
+                CREATE (:Task {id:'foreground',status:'READY',priority:'interactive',
+                    required_capabilities:['llm'],target_agent_id:'synthetic-agent',
+                    owner_issuer:'fixture',owner_subject:'other'})""",digest="9"*64).consume()
+        pressure=SimpleNamespace(projection_generation=1,total_slots=1,active_tasks=1,priority_ready=1)
+        assert not request_targeted_foreground_pause(Neo(),pressure)
+        with driver.session(database="neo4j") as s:
+            s.run("MATCH (t:Task {id:'foreground'}) SET t.owner_subject='owner'").consume()
+        assert request_targeted_foreground_pause(Neo(),pressure)
+        assert not request_targeted_foreground_pause(Neo(),pressure)
+        with driver.session(database="neo4j") as s:
+            row=s.run("MATCH (t:Task {id:'synthetic-task'}) RETURN t.status AS status,t.claim_id AS claim,t.foreground_pause_request_id AS request").single()
+            assert dict(row)=={"status":"PAUSING","claim":"synthetic-claim","request":"foreground"}
+        assert not ExecutionControlPlane().checkpoint(Neo(),"synthetic-task","synthetic-agent","synthetic-claim",
+            checkpoint={},progress=0,estimated_remaining_seconds=None,pause=True)["checkpointed"]
+        assert ExecutionControlPlane().reconcile(Neo(),now_ms=9999999999999)["timed_out"]==0
+        print("foreground pause: cross-owner refused, exact claim held, no automatic requeue")
     finally:
         driver.close()
