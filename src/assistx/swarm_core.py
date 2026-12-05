@@ -609,9 +609,8 @@ def probe_model_endpoint(neo: Neo4jClient, endpoint: Dict[str, Any]) -> Dict[str
         base_url = base_url[:-3]
     models_url = f"{base_url}/v1/models"
     try:
-        req = urllib.request.Request(models_url, method="GET")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = json.loads(resp.read().decode())
+        from .model_probe_transport import fetch_model_catalog
+        body = fetch_model_catalog(models_url, endpoint)
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError) as e:
         label = _endpoint_label(neo)
         with neo._session() as s:

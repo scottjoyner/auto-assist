@@ -53,3 +53,17 @@ def test_priority_mapping() -> None:
     assert _priority_for_queue("critical", None) == "critical"
     assert _priority_for_queue("batch", "normal") == "batch"
     assert _priority_for_queue("batch", "low") == "background"
+
+
+def test_router_reads_only_configured_database_session():
+    from unittest.mock import MagicMock
+    from assistx.router_integration import _graph_summary, _read_backlog_candidates
+    neo = MagicMock()
+    neo.driver.session.side_effect = AssertionError("unqualified database access")
+    session = neo._session.return_value.__enter__.return_value
+    session.run.return_value = MagicMock()
+    session.run.return_value.single.return_value = {"total": 0, "ready": 0}
+    assert _graph_summary(lambda: neo)["tasks"]["ready"] == 0
+    assert _read_backlog_candidates(lambda: neo, 10, "all") == []
+    assert neo._session.call_count == 2
+    neo.driver.session.assert_not_called()
