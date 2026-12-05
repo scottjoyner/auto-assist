@@ -21,6 +21,8 @@ def test_unique_rounds_and_real_zero():
           event("inference.started",2),received(2,20,7),event("run.completed",2)])
     assert data["usage"]=={"prompt_tokens":20,"completion_tokens":12,"total_tokens":32}
     assert data["rounds_with_usage"]==2
+    assert [r["round"] for r in data["agent_rounds"]]==[1,2]
+    assert data["agent_rounds"][0]["usage"]["prompt_tokens"]==0
     assert data["usage_coverage"]=="complete"
     assert data["outcome"]=="completed"
 
@@ -69,3 +71,10 @@ def test_index_enrichment_never_scans_other_ids():
     assert traces[0]["agent_loop"]["usage"]["total_tokens"]==5
     assert "agent_loop" not in traces[1]
     assert traces[2]["outcome"]=="open"
+
+
+def test_invalid_completion_without_received_round_is_not_success():
+    assert summarize([event("run.completed")]) is None
+    assert summarize([event("inference.started",2),received(2),event("run.completed",2)]) is None
+    assert summarize([event("inference.started"),received(),event("inference.started",2),
+                      event("run.completed")]) is None
