@@ -57,6 +57,8 @@ class CoreWitnessedAttemptConsumer:
         # Task IDs are immutable under the owner namespace. A later claim may
         # not resurrect a previously spent round. No caller-controlled retry ID.
         stable_id="core-round:"+digest("core-round-v1",[owner,attempt.task_id,attempt.round])
+        if attempt.stable_request_id!=stable_id:
+            raise AttemptDenied("core_stable_request_mismatch")
         dispatch=DispatchBinding(attempt.runtime_id,attempt.provider_model,
                     attempt.artifact_fingerprint[7:],attempt.request_sha256,
                     "chat_completions",slot_binding_sha256=binding.sha256)
