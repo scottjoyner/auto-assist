@@ -13,7 +13,6 @@ from assistx.mobile_broker_admission import (
     MobileAdmissionIdentity,
     MobileTarget,
 )
-from assistx.mobile_host_lease_check import slot_binding_from_lease
 from assistx.mobile_physical_execution import (
     MobileExecutionHold,
     MobilePhysicalEffectLease,
@@ -276,9 +275,9 @@ def test_independent_terminal_receipt_rejection_retains_slot(host):
 
 def test_mobile_host_attestation_includes_exact_effect_lock(host):
     effect, _, _ = make_effect(host)
-    assert effect.attest(TARGET, IDENTITY, effect.binding, OWNER)
-    assert not effect.attest(
-        TARGET, IDENTITY, replace(effect.binding, epoch=effect.binding.epoch + 1), OWNER
+    assert effect.check_lock(effect.lease, TARGET, IDENTITY)
+    assert not effect.check_lock(
+        replace(effect.lease, epoch=effect.lease.epoch + 1), TARGET, IDENTITY
     )
     effect.close()
 
