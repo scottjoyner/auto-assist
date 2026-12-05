@@ -13,7 +13,7 @@ from assistx.mobile_broker_admission import (
     MobileAdmissionIdentity,
     MobileTarget,
 )
-from assistx.mobile_physical_execution import (
+from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease\nfrom test_mobile_broker_admission import harness  # noqa: F401\nfrom assistx.mobile_physical_execution import (
     MobileExecutionHold,
     MobilePhysicalEffectLease,
     MobileTerminalObservation,
@@ -340,3 +340,53 @@ def test_marker_tampering_is_detected_and_retained(host):
     assert ledger.free_slots() == ()
 
 
+
+
+def test_real_mobile_physical_lease_checker_uses_held_effect_lock(harness, tmp_path):
+    issue, token, payload, target, _, _, _, _, _, verifier = harness
+    claims = verifier.decode(token, audience="auto-router")
+    now = int(time.time() * 1000)
+    root = tmp_path / "mobile-physical-check"
+    root.mkdir(mode=0o700)
+    db_path = root / "slots.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE resource_grant (
+                id INTEGER PRIMARY KEY, runtime_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                capacity INTEGER NOT NULL, owner_receipt_sha256 TEXT NOT NULL,
+                expires_at_ms INTEGER NOT NULL, status TEXT NOT NULL, clock_highwater_ms INTEGER NOT NULL
+            );
+            CREATE TABLE resource_slot (
+                slot INTEGER PRIMARY KEY, fence_epoch INTEGER NOT NULL, token_sha256 TEXT,
+                task_id TEXT, claim_id TEXT, lease_expires_at_ms INTEGER NOT NULL
+            );
+        """)
+        conn.execute(
+            "INSERT INTO resource_grant VALUES (1,?,?,?,?,?,?,?)",
+            (target.runtime_id, target.runtime_generation, 1, OWNER, now + 120_000, "active", now),
+        )
+        conn.execute("INSERT INTO resource_slot VALUES (0,0,NULL,NULL,NULL,0)")
+    db_path.chmod(0o600)
+    ledger = FencedSlotLedger(
+        db_path, runtime_id=target.runtime_id, generation=target.runtime_generation,
+        capacity=1, owner_receipt_sha256=OWNER,
+    )
+    lease = ledger.acquire(claims["task_id"], claims["claim_id"], duration_ms=10_000)
+    marker_dir = root / "markers"
+    marker_dir.mkdir(mode=0o700)
+    identity = identity_from_claim(
+        token=token, verifier=verifier, payload=payload, target=target, now_ms=now
+    )
+    effect = MobilePhysicalEffectLease(
+        ledger=ledger, lease=lease, target=target, identity=identity,
+        marker_directory=marker_dir, owner_check=lambda *_: True,
+        persist_terminal=lambda *_: None, verify_terminal=lambda *_: True,
+        cancel_upstream=lambda *_: None,
+    )
+    checker = MobilePhysicalLeaseCheck(
+        ledger=ledger, verifier=verifier, lease_supplier=lambda: effect.lease,
+        effect_lock_check=effect.check_lock,
+    )
+    assert checker(token, identity, target, binding_from_lease(lease)) is True
+    effect.close()
+    assert ledger.free_slots() == (0,)
