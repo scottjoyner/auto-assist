@@ -87,3 +87,60 @@ def test_scoped_endpoint(monkeypatch):
     assert response.headers["cache-control"] == "private, no-store"
     assert response.json()["request_id"] == CID
     assert calls == [(CID,OTHER),(CID,ACCOUNT)]
+
+
+def test_chat_dispatch_and_receipt_share_id(monkeypatch):
+    monkeypatch.setenv("TRUSTED_AUTH_HEADER","Tailscale-User-Login")
+    monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS","owner@example.com")
+    monkeypatch.setenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS","1")
+    monkeypatch.setattr(mobile,"_current_runtime_projection",lambda:{})
+    monkeypatch.setattr(mobile,"_resolve_mobile_model_handle",lambda *_:{"artifact_fingerprint":"sha256:fixture"})
+    monkeypatch.setattr(mobile,"_mobile_router_config",lambda:("http://router:8088","fixture"))
+    order = []
+    def start(cid,account,model):
+        order.append(("start",cid,account,model))
+    def finish(cid,account,payload):
+        order.append(("finish",cid,account,receipts.reported_usage(payload)))
+        return "completed"
+    monkeypatch.setattr(receipts,"start",start)
+    monkeypatch.setattr(receipts,"finish",finish)
+    class Response:
+        status_code = 200
+        def json(self):
+            return completion()
+    class Client:
+        def __init__(self,*args,**kwargs):
+            pass
+        async def post(self,url,*,headers,json):
+            order.append(("dispatch",json["metadata"]["assistx_mobile_request_id"]))
+            return Response()
+        async def aclose(self):
+            pass
+    monkeypatch.setattr(mobile.httpx,"AsyncClient",Client)
+    app = FastAPI()
+    router = APIRouter()
+    mobile.register_mobile_agent_routes(router,lambda *_:"legacy")
+    app.include_router(router)
+    client = TestClient(app)
+    url = "/api/v1/model/chat/completions"
+    payload = {"model_handle":MODEL,"messages":[{"role":"user","content":"private prompt"}],"stream":False}
+    headers = {"Tailscale-User-Login":"owner@example.com"}
+    result = client.post(url,json=payload,headers=headers)
+    assert result.status_code == 200
+    cid = result.headers["x-kipnerter-model-request-id"]
+    assert result.headers["x-kipnerter-trace-receipt"] == "completed"
+    assert order == [("start",cid,ACCOUNT,MODEL),("dispatch",cid),
+                     ("finish",cid,ACCOUNT,{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10})]
+    order.clear()
+    def fail(*_):
+        raise RuntimeError("graph unavailable")
+    monkeypatch.setattr(receipts,"start",fail)
+    result = client.post(url,json=payload,headers=headers)
+    assert result.status_code == 503
+    assert not order
+    monkeypatch.setattr(receipts,"start",start)
+    monkeypatch.setattr(receipts,"finish",fail)
+    result = client.post(url,json=payload,headers=headers)
+    assert result.status_code == 200
+    assert result.headers["x-kipnerter-trace-receipt"] == "unavailable"
+    assert result.json()["choices"][0]["message"]["content"] == "private answer"
