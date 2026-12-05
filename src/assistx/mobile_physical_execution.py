@@ -279,7 +279,11 @@ class MobilePhysicalEffectLease:
         marker_stat = os.fstat(self._marker_fd)
         lock_path_stat = os.stat(self.lock_name, dir_fd=self._dir_fd, follow_symlinks=False)
         path_stat = os.stat(self.marker_name, dir_fd=self._dir_fd, follow_symlinks=False)
-        if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
+        if ((directory_stat.st_dev, directory_stat.st_ino) !=
+                (directory_path_stat.st_dev, directory_path_stat.st_ino)
+                or not stat.S_ISDIR(directory_stat.st_mode)
+                or directory_stat.st_uid != os.geteuid() or directory_stat.st_mode & 0o077
+                or not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
                 or lock_stat.st_mode & 0o077 or lock_stat.st_nlink != 1
                 or (lock_stat.st_dev, lock_stat.st_ino) !=
                    (lock_path_stat.st_dev, lock_path_stat.st_ino)
