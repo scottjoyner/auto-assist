@@ -80,3 +80,21 @@ def test_source_failure_is_generic(monkeypatch):
     result = c.get("/api/v1/traces", headers=OPERATOR)
     assert result.status_code == 503
     assert "private database detail" not in result.text
+
+
+def test_agent_round_projection_only_exposes_recorded_metadata():
+    base={"ts_ms":100,"source":"model_specific_agent_loop","agent_profile":"qwen",
+          "agent_round":2,"model_handle":"exact-handle","payload":"private"}
+    inference={**base,"event_type":"agentloop.inference.received","prompt_tokens":0,
+               "completion_tokens":7,"total_tokens":7,"usage_source":"provider_reported"}
+    tool={**base,"event_type":"agentloop.tool.received","tool":"knowledge.read"}
+    rows=traces.project_events([inference,tool])
+    assert rows[0]["agent_loop"]["usage"]["prompt_tokens"]==0
+    assert rows[0]["agent_loop"]["usage"]["total_tokens"]==7
+    assert rows[1]["agent_loop"]["tool"]=="knowledge.read"
+    assert "private" not in str(rows)
+    invalid={**inference,"total_tokens":100}
+    assert "usage" not in traces.project_events([invalid])[0]["agent_loop"]
+    assert "agent_loop" not in traces.project_events([{**inference,"source":"unrelated"}])[0]
+    assert "agent_loop" not in traces.project_events([{**inference,"agent_profile":[]}])[0]
+    assert "agent_loop" not in traces.project_events([{**tool,"tool":"shell.exec"}])[0]
