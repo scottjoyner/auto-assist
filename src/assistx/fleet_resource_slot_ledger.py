@@ -145,6 +145,9 @@ class FencedSlotLedger:
             or not 0 <= r[1] <= MAX_EPOCH
             or (r[2] is not None and (type(r[2]) is not str or not HEX64.fullmatch(r[2])))
             or type(r[5]) is not int
+            or (r[2] is None and (r[3] is not None or r[4] is not None or r[5] != 0))
+            or (r[2] is not None and (not isinstance(r[3], str) or not r[3]
+                                      or not isinstance(r[4], str) or not r[4] or r[5] <= 0))
             for index, r in enumerate(slots)
         ):
             raise SlotLeaseDenied("resource_slot_layout_invalid")
@@ -203,9 +206,9 @@ class FencedSlotLedger:
     ) -> SlotLease:
         self._identity(task_id, claim_id)
         self._lease_limit(duration_ms)
-        now = self._now(now_ms)
-
         def apply(conn):
+            # Sample live time only after BEGIN IMMEDIATE acquired the writer lock.
+            now = self._now(now_ms)
             grant_expiry, slots = self._grant_and_slots(conn, now)
             if any(r[2] is not None and r[3] == task_id and r[5] > now for r in slots):
                 raise SlotLeaseDenied("duplicate_active_task_claim")
@@ -258,9 +261,9 @@ class FencedSlotLedger:
 
     def validate_effect(self, lease: SlotLease, *, now_ms: int | None = None) -> None:
         """A control-plane check, not a durable inference-effect lock."""
-        now = self._now(now_ms)
-
         def apply(conn):
+            # Sample live time only after BEGIN IMMEDIATE acquired the writer lock.
+            now = self._now(now_ms)
             _, slots = self._grant_and_slots(conn, now)
             if type(lease.slot) is not int or not 0 <= lease.slot < len(slots):
                 raise SlotLeaseDenied("resource_slot_index_invalid")
@@ -270,9 +273,9 @@ class FencedSlotLedger:
 
     def renew(self, lease: SlotLease, *, duration_ms: int = MAX_LEASE_MS, now_ms: int | None = None) -> SlotLease:
         self._lease_limit(duration_ms)
-        now = self._now(now_ms)
-
         def apply(conn):
+            # Sample live time only after BEGIN IMMEDIATE acquired the writer lock.
+            now = self._now(now_ms)
             grant_expiry, slots = self._grant_and_slots(conn, now)
             if type(lease.slot) is not int or not 0 <= lease.slot < len(slots):
                 raise SlotLeaseDenied("resource_slot_index_invalid")
@@ -303,9 +306,9 @@ class FencedSlotLedger:
 
     def release(self, lease: SlotLease, *, now_ms: int | None = None) -> None:
         """Release only the same live claim/slot/epoch/token; never a successor."""
-        now = self._now(now_ms)
-
         def apply(conn):
+            # Sample live time only after BEGIN IMMEDIATE acquired the writer lock.
+            now = self._now(now_ms)
             _, slots = self._grant_and_slots(conn, now)
             if type(lease.slot) is not int or not 0 <= lease.slot < len(slots):
                 raise SlotLeaseDenied("resource_slot_index_invalid")
