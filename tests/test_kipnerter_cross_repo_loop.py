@@ -28,7 +28,7 @@ CONSUME="synthetic-consume-credential-for-tests"
 
 @pytest.mark.skipif(os.getenv("KIPNERTER_CROSS_REPO_LOOP_TEST")!="1",
                     reason="requires exact Auto-Router review checkout")
-@pytest.mark.parametrize("mode",["success","revoked_after_consume","terminal_unverified","changed_bytes"])
+@pytest.mark.parametrize("mode",["success","revoked_after_consume","terminal_unverified","changed_bytes","pause_before_consume","pause_after_consume"])
 def test_claim_runner_actual_router_and_witnessed_broker(lab,recoverable,monkeypatch,mode):
     from auto_router.bound_attempt_broker import BoundAttemptClient,PreparedProviderRequest
     from auto_router.bound_loop_gateway import BoundLoopGateway,LoopTarget,OwnerTerminal
@@ -37,7 +37,7 @@ def test_claim_runner_actual_router_and_witnessed_broker(lab,recoverable,monkeyp
     claims.update(aud=["assistx-executor","auto-router"],scopes=["inference","context","complete"],
                   allowed_tools=["knowledge.read"],max_input_tokens=4096,max_output_tokens=1024)
     token=signer.encode(claims)
-    state=dict(active=True,task_id=grant.task_id,claim_id=grant.claim_id,agent_id=grant.agent_id,
+    state=dict(active=True,status="RUNNING",task_id=grant.task_id,claim_id=grant.claim_id,agent_id=grant.agent_id,
                owner_issuer=grant.owner_issuer,owner_subject=grant.owner_subject,
                projection_generation=grant.projection_generation,lease_expires_at_ts=grant.expires_at_ms,
                projection_expires_at_ts=grant.expires_at_ms)
@@ -69,11 +69,15 @@ def test_claim_runner_actual_router_and_witnessed_broker(lab,recoverable,monkeyp
             prepared=PreparedProviderRequest.prepare(runtime_id=target.runtime_id,
                 provider_model=target.provider_model,artifact_sha256=target.artifact_sha256,
                 route="chat_completions",payload=payload)
+        if mode=="pause_before_consume":
+            state["status"]="PAUSING"
         consumed=await consume.submit(executor_token=executor_token,request_id=reserved.request_id,
                         model=target.router_alias,input_tokens=100,output_tokens=1024,prepared=prepared)
         assert consumed.attempt==reserved.attempt and consumed.dispatch_authorized is False
         if mode=="revoked_after_consume":
             state["active"]=False
+        if mode=="pause_after_consume":
+            state["status"]="PAUSING"
         body=json.dumps({"model":target.provider_model,"choices":[{"finish_reason":"stop","message":
                    {"role":"assistant","content":json.dumps(next(decisions))}}],
                    "usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105}}).encode()
@@ -106,8 +110,8 @@ def test_claim_runner_actual_router_and_witnessed_broker(lab,recoverable,monkeyp
         with pytest.raises(RuntimeError):
             run_claimed_model_loop(**args)
     else:
-        assert result.status=="unconfirmed" and not result.text
-        assert (spent,consumed_count,witness.generation)==(1,0,1) if mode=="changed_bytes" else (spent,consumed_count,witness.generation)==(1,1,2)
+        assert result.status==("denied" if mode=="pause_after_consume" else "unconfirmed") and not result.text
+        assert (spent,consumed_count,witness.generation)==(1,0,1) if mode in ("changed_bytes","pause_before_consume") else (spent,consumed_count,witness.generation)==(1,1,2)
         assert len(owner_calls)==1
     assert "synthetic private" not in str(events)
     print(mode, "spent",spent,"consumed",consumed_count,"witness generation",witness.generation)

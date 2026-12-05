@@ -231,6 +231,9 @@ def reconcile_work_supply() -> dict[str, Any]:
     neo = Neo4jClient()
     try:
         _persist_decision(neo, decision)
+        if os.getenv("ASSISTX_FOREGROUND_BOUND_LOOP_PAUSE", "0") == "1":
+            from .foreground_bound_loop_pause import request_targeted_foreground_pause
+            request_targeted_foreground_pause(neo, decision)
     finally:
         neo.close()
     return decision.to_dict()

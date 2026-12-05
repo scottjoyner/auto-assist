@@ -30,7 +30,7 @@ _RESERVE = """
 MATCH (task:Task {id:$task_id})
 WHERE task.claim_id=$claim_id AND task.claimed_by=$agent_id
   AND task.lease_expires_at_ts > timestamp()
-  AND toUpper(task.status) IN ['CLAIMED','RUNNING','PAUSING']
+  AND toUpper(task.status) IN ['CLAIMED','RUNNING']
 MATCH (p:FleetProjectionState {name:'canonical'})
 WHERE p.generation=$projection_generation AND p.status='approved'
   AND p.expires_at_ts > timestamp()

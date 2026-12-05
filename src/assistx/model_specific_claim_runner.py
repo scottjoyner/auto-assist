@@ -106,7 +106,8 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
             # happen to be running without global owner enforcement.
             if task_owner(claims,strict=True)!=task_owner(state,strict=True):
                 return None
-            if state.get("kind")=="mobile_model_inference_v1":
+            if (state.get("status") not in ("CLAIMED","RUNNING")
+                    or state.get("kind")=="mobile_model_inference_v1"):
                 return None
             if (type(claims.get("exp")) is not int or
                 type(state.get("projection_expires_at_ts")) is not int or

@@ -85,11 +85,23 @@ def test_two_slots_atomic_with_owner_lease_and_nonplaintext_token(ledger):
     ledger.validate_effect(c, now_ms=NOW + 1500)
 
 
+def test_expired_physical_slot_remains_held_by_default(ledger):
+    first = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
+    assert ledger.free_slots(now_ms=NOW+501) == (1,)
+    with pytest.raises(SlotLeaseDenied, match="duplicate_active_task_claim"):
+        ledger.acquire("task-one", "claim-reissued", now_ms=NOW+501)
+    other = ledger.acquire("task-two", "claim-two", now_ms=NOW+501)
+    assert other.slot != first.slot
+    with pytest.raises(SlotLeaseDenied, match="resource_slots_exhausted"):
+        ledger.acquire("task-three", "claim-three", now_ms=NOW+502)
+
+
 def test_reuse_after_lease_expiry_advances_fence_and_rejects_original(ledger):
     first = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.validate_effect(first, now_ms=NOW + 501)
-    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501)
+    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501,
+                           allow_expired_reclaim=True)
     assert other.slot == first.slot and other.epoch == first.epoch + 1
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.release(first, now_ms=NOW + 501)

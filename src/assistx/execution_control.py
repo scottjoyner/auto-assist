@@ -51,6 +51,7 @@ class ExecutionControlPlane:
                 WHERE t.claimed_by=$agent_id
                   AND t.claim_id=$claim_id
                   AND t.status IN ['CLAIMED','RUNNING','PAUSING']
+                  AND (NOT $pause OR t.foreground_pause_request_id IS NULL)
                 WITH t, coalesce(t.checkpoint_revision, 0) + 1 AS revision
                 CREATE (checkpoint:TaskCheckpoint {
                   id:$checkpoint_id,
@@ -194,6 +195,7 @@ class ExecutionControlPlane:
                 MATCH (t:Task {id:$task_id, status:'PAUSED'})
                 MATCH (target:SwarmNode {node_id:$target_agent_id})
                 WHERE t.checkpoint_id IS NOT NULL
+                  AND t.foreground_pause_request_id IS NULL
                   AND coalesce(t.migration_count, 0) <
                       coalesce(t.max_migrations, 2)
                   AND coalesce(t.paused_from_agent_id, '') <> $target_agent_id
@@ -273,6 +275,7 @@ class ExecutionControlPlane:
                 """
                 MATCH (t:Task {status:'PAUSING'})
                 WHERE coalesce(t.preemption_requested_at_ts, 0) < $cutoff
+                  AND t.foreground_pause_request_id IS NULL
                 WITH t, t.claimed_by AS prior_owner
                 SET t.status=CASE
                       WHEN coalesce(t.lease_expires_at_ts, 0) > $now_ms
@@ -310,6 +313,7 @@ class ExecutionControlPlane:
                     """
                     MATCH (t:Task {status:'PAUSED'})
                     WHERE t.checkpoint_id IS NOT NULL
+                      AND t.foreground_pause_request_id IS NULL
                       AND t.migration_target_agent_id IS NOT NULL
                     RETURN t.id AS task_id,
                            t.migration_target_agent_id AS target_agent_id
