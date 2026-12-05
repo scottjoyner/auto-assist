@@ -370,7 +370,7 @@ def test_real_mobile_physical_lease_checker_uses_held_effect_lock(monkeypatch, t
         lambda: {
             "generation": 81,
             "expires_at_ms": now + 60_000,
-            "providers": [{"models": [{"artifact_fingerprint": artifact, "alias": "auto/local"}]}],
+            "providers": [{"models": [{"artifact_fingerprint": artifact, "alias": "fixture"}]}],
         },
     )
     payload = mobile._mobile_model_router_payload(
