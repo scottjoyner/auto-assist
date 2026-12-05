@@ -143,6 +143,17 @@ def marker_path(effect, host):
     return host[2] / effect.marker_name
 
 
+def wait_for_lease_renewal(effect, previous_expiry, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if effect.lease.expires_at_ms > previous_expiry:
+            return
+        if effect.lease_lost.is_set():
+            break
+        time.sleep(0.01)
+    pytest.fail("host lease was not renewed before the bounded test deadline")
+
+
 def test_terminal_is_persisted_and_independently_verified_before_release(host):
     ledger, _, _ = host
     events = []
@@ -189,8 +200,7 @@ def test_heartbeat_renews_during_generation_and_terminal_persistence(host):
     )
     initial_expiry = effect.lease.expires_at_ms
     effect.begin_effect()
-    time.sleep(0.25)
-    assert effect.lease.expires_at_ms > initial_expiry
+    wait_for_lease_renewal(effect, initial_expiry)
     assert not effect.lease_lost.is_set()
     effect._validate_live()
     terminal = terminal_for(effect)
@@ -206,8 +216,7 @@ def test_heartbeat_renews_during_generation_and_terminal_persistence(host):
     worker.start()
     assert entered.wait(1), repr(result.get("error"))
     during_persist_expiry = effect.lease.expires_at_ms
-    time.sleep(0.25)
-    assert effect.lease.expires_at_ms > during_persist_expiry
+    wait_for_lease_renewal(effect, during_persist_expiry)
     release.set()
     worker.join(2)
     assert not worker.is_alive()
