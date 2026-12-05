@@ -52,7 +52,7 @@ _LOOP_KINDS = frozenset({
     "agentloop.run.invalid_result","agentloop.run.invalid_tool_result","agentloop.run.tool_rejected",
     "agentloop.run.budget_exhausted","agentloop.run.repeated_tool",
 })
-_PROFILES = frozenset({"lfm3","inkling","qwen","ornith","omni"})
+_PROFILES = frozenset({"lfm3","inkling","qwen","ornith","omni","omni_text"})
 _TOOLS = frozenset({"knowledge.read","trace.read","fleet.read"})
 
 
