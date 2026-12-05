@@ -120,6 +120,24 @@ def test_trace_switch_is_closed_by_default_and_rechecked(monkeypatch):
     assert len(calls)==1
 
 
+def test_consolidated_trace_routes_require_real_proxy_peer(monkeypatch):
+    c = client(monkeypatch)
+    calls = []
+    def read(account):
+        calls.append(account)
+        return traces.project_index({"traces":[]},account)
+    monkeypatch.setattr(traces,"read_index",read)
+    monkeypatch.setenv("KIPNERTER_EVIDENCE_PROXY_PEERS","127.0.0.2")
+    response=c.get("/api/v1/traces",headers={
+        **OPERATOR, "X-Forwarded-For":"127.0.0.2"})
+    assert response.status_code==403
+    assert response.headers["cache-control"]=="private, no-store"
+    assert not calls
+    monkeypatch.setenv("KIPNERTER_EVIDENCE_PROXY_PEERS","127.0.0.1")
+    assert c.get("/api/v1/traces",headers=OPERATOR).status_code==200
+    assert len(calls)==1
+
+
 def test_core_macbook_text_profile_projects_without_vision_or_payload_claims():
     row = {"ts_ms": 100, "source": "model_specific_agent_loop",
            "event_type": "agentloop.inference.received", "agent_profile": "omni_text",
