@@ -422,10 +422,12 @@ def _fleet_model_inventory() -> Dict[str, list]:
     """Return models that are HOT (resident in GPU) across the fleet.
 
     This is the single source of truth for routing.  A model is HOT on a node
-    iff LM Studio reports it with a loaded instance there (``loaded_instances``
-    in the native /api/v1/models response) — i.e. it is physically in VRAM.
-    We read this directly from each node; we never probe with a completion and
-    we never trigger a cold load.  Offline nodes (e.g. x1-370 down for
+    iff the node's authoritative residency API reports it loaded. LM Studio
+    uses non-empty ``loaded_instances`` from native /api/v1/models; bare
+    llama-server has no native LM Studio API and its /v1/models lists only
+    models resident in that server process. We never infer residency from a
+    cold model-library listing, probe with a completion, or trigger a cold load.
+    Offline nodes (e.g. x1-370 down for
     training) are skipped gracefully, so when the operator brings one up and
     loads models, the next refresh auto-picks them up.
 
@@ -451,19 +453,12 @@ def _fleet_model_inventory() -> Dict[str, list]:
     import concurrent.futures as cf
 
     def _resident_on(base):
-        """Return the set of model ids physically loaded (in GPU) on `base`."""
+        """Use the shared native-LM-Studio / bare-llama-server residency probe."""
         try:
-            r = requests.get(_native_models_url(base), timeout=_COLD_START_TIMEOUT)
-            if r.status_code != 200:
-                return base, set()
-            loaded = set()
-            for m in r.json().get("models", []):
-                key = m.get("key") or m.get("id")
-                if not key:
-                    continue
-                if m.get("loaded_instances"):
-                    loaded.add(key)
-            return base, loaded
+            # _probe_loaded_models prefers LM Studio's explicit loaded_instances
+            # and falls back to bare llama-server /v1/models, whose process-local
+            # catalog contains only the model already resident in that server.
+            return base, set(_probe_loaded_models(base) or [])
         except Exception:
             return base, set()
 
