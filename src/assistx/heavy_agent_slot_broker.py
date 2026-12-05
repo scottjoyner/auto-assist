@@ -49,7 +49,8 @@ class Terminal:
 class HeavySlotBroker:
     def __init__(self,ledger,directory,profile,target,authorize,upstream,*,resource_guard=None,
                  refusal_signer=None,refusal_broker_id=None,refusal_epoch=None,
-                 refusal_validity_ms=30_000,clock_ms=None):
+                 refusal_validity_ms=30_000,clock_ms=None,effect_lease_factory=None,
+                 pre_dispatch_check=None,lease_identity=None):
         self.ledger=ledger
         self.root=Path(directory)
         self.profile=profile
@@ -62,6 +63,15 @@ class HeavySlotBroker:
         self.refusal_epoch=refusal_epoch
         self.refusal_validity_ms=refusal_validity_ms
         self.clock_ms=clock_ms or (lambda:int(time.time()*1000))
+        self.effect_lease_factory=effect_lease_factory
+        self.pre_dispatch_check=pre_dispatch_check
+        self.lease_identity=lease_identity
+        effect_mode=effect_lease_factory is not None
+        if (effect_mode != (callable(pre_dispatch_check) and callable(lease_identity))
+                or not effect_mode and (pre_dispatch_check is not None or lease_identity is not None)):
+            raise AdmissionUnavailable("incomplete mobile physical effect integration")
+        if effect_mode and not callable(effect_lease_factory):
+            raise AdmissionUnavailable("invalid mobile physical effect factory")
         if refusal_signer is not None and (
                 not callable(getattr(refusal_signer,"sign",None))
                 or not isinstance(refusal_broker_id,str) or not refusal_broker_id
@@ -92,6 +102,15 @@ class HeavySlotBroker:
         # running call or clear its ambiguity fence due to host pressure.
         if self.resource_guard(self.target,self.profile) is not True:
             raise AdmissionUnavailable("resource preflight unavailable")
+
+    def _effect_owner_guard(self, deadline):
+        # The mobile effect lease owns the only renewal loop. Compose the
+        # heavy broker's runtime authorization, deadline and resource admission.
+        if time.monotonic() >= deadline:
+            raise AdmissionUnavailable("dispatch deadline expired")
+        self._current()
+        self._resources()
+        return True
 
     @contextmanager
     def _directory(self):
@@ -204,6 +223,7 @@ class HeavySlotBroker:
             lock=None
             marker=None
             lease=None
+            physical_effect=None
             dispatched=False
             released=False
             stop=Event()
@@ -216,50 +236,93 @@ class HeavySlotBroker:
                     self._check_orphans(fd)
                     self._resources()
                     try:
-                        lease=self.ledger.acquire("heavy-"+call,"claim-"+call,
-                            duration_ms=_LEASE_MS,allow_expired_reclaim=False)
+                        if self.effect_lease_factory is None:
+                            lease=self.ledger.acquire("heavy-"+call,"claim-"+call,
+                                duration_ms=_LEASE_MS,allow_expired_reclaim=False)
+                        else:
+                            lease_task_id,lease_claim_id=self.lease_identity(profile,planned,call)
+                            lease=self.ledger.acquire(lease_task_id,lease_claim_id,
+                                duration_ms=_LEASE_MS,allow_expired_reclaim=False)
                     except SlotLeaseDenied as exc:
                         raise AdmissionUnavailable("no safely reusable worker slot") from exc
-                    lock_name,marker_name=self._names(lease.slot)
-                    lock=self._lock(fd,lock_name,nonblocking=True)
-                    mark=os.open(marker_name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
-                    marker=marker_name
-                    with os.fdopen(mark,"w") as f:
-                        json.dump({"call_id":call,"generation":lease.generation,
-                                   "slot":lease.slot,"epoch":lease.epoch},f)
-                        f.flush();os.fsync(f.fileno())
-                    os.fsync(fd)
-                self.ledger.validate_effect(lease)
-                self._current()
-                self._resources()
-                if time.monotonic()>=deadline:
-                    raise AdmissionUnavailable("dispatch deadline exhausted")
-                def renew():
-                    nonlocal lease
-                    while not stop.wait(_HEARTBEAT):
-                        try:
-                            self._current()
-                            self._resources()
-                            if time.monotonic()>=deadline:raise TimeoutError
-                            lease=self.ledger.renew(lease,duration_ms=_LEASE_MS)
-                        except Exception:
-                            failed.set()
-                            return
-                heartbeat=Thread(target=renew,daemon=True)
-                heartbeat.start()
-                dispatched=True
+                    if self.effect_lease_factory is None:
+                        lock_name,marker_name=self._names(lease.slot)
+                        lock=self._lock(fd,lock_name,nonblocking=True)
+                        mark=os.open(marker_name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+                        marker=marker_name
+                        with os.fdopen(mark,"w") as f:
+                            json.dump({"call_id":call,"generation":lease.generation,
+                                       "slot":lease.slot,"epoch":lease.epoch},f)
+                            f.flush();os.fsync(f.fileno())
+                        os.fsync(fd)
+                    else:
+                        physical_effect=self.effect_lease_factory(lease,call,profile,planned)
+                        if (physical_effect.lease!=lease or physical_effect.ledger is not self.ledger
+                                or Path(physical_effect.root).resolve(strict=True)!=self.root.resolve(strict=True)
+                                or physical_effect.target.runtime_id!=self.target.pin.runtime_instance_id
+                                or physical_effect.target.runtime_generation!=self.target.generation
+                                or physical_effect.target.artifact_fingerprint!=self.target.pin.artifact_fingerprint
+                                or not all(callable(getattr(physical_effect,name,None)) for name in
+                                    ("begin_effect","finish_terminal","check_lock","close","add_owner_guard"))):
+                            raise AdmissionUnavailable("mobile physical effect owner mismatch")
+                        physical_effect.add_owner_guard(lambda: self._effect_owner_guard(deadline))
+                if physical_effect is None:
+                    self.ledger.validate_effect(lease)
+                    self._current()
+                    self._resources()
+                    if time.monotonic()>=deadline:
+                        raise AdmissionUnavailable("dispatch deadline exhausted")
+                    def renew():
+                        nonlocal lease
+                        while not stop.wait(_HEARTBEAT):
+                            try:
+                                self._current()
+                                self._resources()
+                                if time.monotonic()>=deadline:raise TimeoutError
+                                lease=self.ledger.renew(lease,duration_ms=_LEASE_MS)
+                            except Exception:
+                                failed.set()
+                                return
+                    heartbeat=Thread(target=renew,daemon=True)
+                    heartbeat.start()
+                    dispatched=True
+                else:
+                    lease=physical_effect.lease
+                    self.ledger.validate_effect(lease)
+                    self._current()
+                    self._resources()
+                    if time.monotonic()>=deadline:
+                        raise AdmissionUnavailable("dispatch deadline exhausted")
+                    if self.pre_dispatch_check(profile,planned,physical_effect,deadline) is not True:
+                        raise AdmissionUnavailable("mobile dispatch admission unavailable")
+                    # From this point a failure is ambiguous even if the transport
+                    # call itself has not yet been entered.
+                    dispatched=True
+                    physical_effect.begin_effect()
+                    lease=physical_effect.lease
+
                 result=self.upstream(self.target,call,lease.slot,lease.epoch,planned,deadline)
-                stop.set();heartbeat.join()
-                if failed.is_set() or time.monotonic()>=deadline:
-                    raise AdmissionUnavailable("lease or deadline lost")
+                if physical_effect is None:
+                    stop.set()
+                    if heartbeat is not None:heartbeat.join()
+                    if failed.is_set() or time.monotonic()>=deadline:
+                        raise AdmissionUnavailable("lease or deadline lost")
+                else:
+                    lease=physical_effect.lease
+                    if (time.monotonic()>=deadline
+                            or physical_effect.check_lock(
+                                lease,physical_effect.target,physical_effect.identity) is not True):
+                        raise AdmissionUnavailable("mobile physical lease or deadline lost")
                 if (not isinstance(result,Terminal) or result.terminal is not True
                     or (result.call_id,result.runtime_id,result.generation,result.slot,result.epoch,result.model)
                     !=(call,lease.runtime_id,lease.generation,lease.slot,lease.epoch,profile.model)):
                     raise AdmissionUnavailable("unattested terminal slot identity")
                 self._current()
+                lease=physical_effect.lease if physical_effect is not None else lease
                 self.ledger.validate_effect(lease)
-                self.ledger.release(lease)
-                released=True
+                if physical_effect is None:
+                    self.ledger.release(lease)
+                    released=True
                 # A separated channel is acceptable ONLY for a separately
                 # qualified, owner-authorized isolated profile. The upstream
                 # adapter must attest separation; no reasoning text is accepted.
@@ -294,12 +357,17 @@ class HeavySlotBroker:
                     "reasoning_mode":profile.reasoning_mode,"reasoning_tokens":result.reasoning_tokens,
                     "output_budget":w.output_tokens
                 },sort_keys=True,separators=(",",":")).encode()).hexdigest()
-                return Completion(w.task_id,profile.profile_id,profile.model,result.content,
-                                  result.prompt_tokens,result.completion_tokens,True,result.finish_reason,
-                                  receipt,result.reasoning_tokens)
+                completion=Completion(w.task_id,profile.profile_id,profile.model,result.content,
+                    result.prompt_tokens,result.completion_tokens,True,result.finish_reason,
+                    receipt,result.reasoning_tokens)
+                if physical_effect is not None:
+                    physical_effect.finish_terminal(result,completion)
+                    released=physical_effect.release_confirmed
+                return completion
             except Exception as exc:
-                # The flag changes immediately before the upstream call.
-                # Only failures before that boundary receive a typed receipt.
+                # Only a failure before the effect-intent boundary can receive
+                # a typed pre-dispatch refusal. The effect owner fences all later
+                # uncertainty, including failed begin_effect calls.
                 if not dispatched:
                     receipt=self._signed_pre_dispatch_receipt(profile,planned,exc)
                     if receipt is None and self.refusal_signer is None:
@@ -322,13 +390,19 @@ class HeavySlotBroker:
                 if heartbeat is not None:heartbeat.join()
                 try:
                     with self._gate(fd):
-                        if lease is not None and not dispatched and not released:
+                        if physical_effect is not None:
                             try:
-                                self.ledger.release(lease)
-                                released=True
-                            except Exception:pass
-                        if marker is not None and (lease is None or released):
-                            os.unlink(marker,dir_fd=fd);os.fsync(fd)
-                        if lock is not None:os.close(lock);lock=None
+                                physical_effect.close()
+                            except Exception:
+                                pass
+                        else:
+                            if lease is not None and not dispatched and not released:
+                                try:
+                                    self.ledger.release(lease)
+                                    released=True
+                                except Exception:pass
+                            if marker is not None and (lease is None or released):
+                                os.unlink(marker,dir_fd=fd);os.fsync(fd)
+                            if lock is not None:os.close(lock);lock=None
                 finally:
                     if lock is not None:os.close(lock)

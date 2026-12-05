@@ -499,6 +499,16 @@ class PartitionCheckpoint:
             states,_=self._events(db)
             return states
 
+    def has_event_head(self, sequence, checksum):
+        """Verify a witnessed event-chain prefix remains in the current history."""
+        if (type(sequence) is not int or sequence < 1
+                or not isinstance(checksum, str) or not _SHA.fullmatch(checksum)):
+            return False
+        with self._db() as db:
+            self._verify(db)
+            row=db.execute("SELECT checksum FROM events WHERE sequence=?",(sequence,)).fetchone()
+            return row is not None and row[0]==checksum
+
     def invocation_state(self):
         return self.snapshot()[_INVOCATION]["state"]
 

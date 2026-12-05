@@ -513,6 +513,20 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
                     attempt_id=attempt_id,request_sha256=request_sha256)
                 raise
             except Exception as exc:
+                # A mobile physical broker may have durably committed the exact
+                # terminal event and witness before discovering that slot release
+                # or marker cleanup is unconfirmed. Recover only that exact,
+                # independently revalidated Completion; never redispatch it.
+                if checkpoint is not None:
+                    try:
+                        persisted_state=checkpoint.snapshot()[task_id]["state"]
+                        if persisted_state=="terminal_received":
+                            persisted=checkpoint.load_completion(task_id)
+                            if isinstance(persisted,Completion) and persisted.task_id==task_id:
+                                dispatch_states[task_id]="terminal_received"
+                                return persisted
+                    except Exception:
+                        pass
                 receipt=getattr(exc,"pre_dispatch_receipt",None)
                 if isinstance(receipt,BrokerPreDispatchReceipt):
                     target=getattr(broker,"target",None)
@@ -544,13 +558,31 @@ def run_partition_workflow(contract,bound,plan,*,principal,authorize,profiles,to
                         attempt_id=attempt_id,request_sha256=request_sha256)
                     raise refusal from exc
                 dispatch_states[task_id]="ambiguous"
-                if checkpoint is not None:checkpoint.mark_ambiguous(task_id,type(exc).__name__)
+                if checkpoint is not None:
+                    try:
+                        persisted_state=checkpoint.snapshot()[task_id]["state"]
+                        if persisted_state=="in_flight":
+                            checkpoint.mark_ambiguous(task_id,type(exc).__name__)
+                        elif persisted_state=="terminal_received":
+                            dispatch_states[task_id]="terminal_received"
+                    except Exception:
+                        pass
                 raise
             if not isinstance(r,Completion):
                 dispatch_states[task_id]="ambiguous"
                 if checkpoint is not None:checkpoint.mark_ambiguous(task_id,"invalid_terminal_type")
                 raise PlanRejected("broker returned no typed terminal receipt")
-            if checkpoint is not None:checkpoint.mark_terminal(task_id,r)
+            if checkpoint is not None:
+                persisted_state=checkpoint.snapshot()[task_id]["state"]
+                if persisted_state=="in_flight":
+                    checkpoint.mark_terminal(task_id,r)
+                elif (persisted_state=="terminal_received"
+                        and checkpoint.load_completion(task_id)==r):
+                    # The physical broker already wrote the exact terminal event
+                    # and advanced the external witness before releasing its slot.
+                    pass
+                else:
+                    raise PlanRejected("checkpoint terminal differs from broker completion")
             dispatch_states[task_id]="terminal_received"
             if not current():raise PlanRejected("partition authorization revoked after dispatch")
             return r
