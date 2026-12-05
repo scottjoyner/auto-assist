@@ -39,7 +39,19 @@ def state_root(conn: sqlite3.Connection) -> str:
     add("schema")
     for row in conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name"):
         add(row)
-    for table, key in _TABLES:
+    # The mobile extension is explicit, never installed automatically. Legacy
+    # roots remain byte-for-byte unchanged; partially installed schema fails.
+    mobile_tables = (
+        ("mobile_reservations", "request_sha256"),
+        ("mobile_phase_permits", "permit_id"),
+    )
+    present = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND "
+        "name IN ('mobile_reservations','mobile_phase_permits')"
+    )}
+    if present and present != {name for name, _ in mobile_tables}:
+        raise AttemptDenied("mobile_witness_schema_incomplete")
+    for table, key in _TABLES + (mobile_tables if present else ()):
         add(table)
         for i, row in enumerate(conn.execute(f"SELECT * FROM {table} ORDER BY {key}")):
             if i >= MAX_ROWS_PER_TABLE:
