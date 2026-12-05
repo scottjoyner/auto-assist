@@ -48,6 +48,7 @@ _DEFINITE_DENIALS = frozenset({
     "claim_expired", "claim_or_projection_expired", "invalid_task_identity",
     "invalid_attempt_identity", "invalid_attempt_limit", "model_or_scope_denied",
     "invalid_dispatch_digest", "invalid_dispatch_route", "claim_grant_unavailable",
+    "mobile_attempt_authority_required",
     "request_already_reserved", "token_budget_or_identity_denied", "dispatch_fence_denied",
 })
 
