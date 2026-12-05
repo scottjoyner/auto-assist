@@ -105,11 +105,11 @@ def test_planner_uses_all_core_roles_without_unapproved_fallback():
     p=projected(*CORE_HARNESSES)
     allowed=tuple(CORE_HARNESSES)
     for family,alias in (("engineering","local/inkling-2-mini"),("reasoning","local/qwen4-35b-a3b"),
-                         ("specialist","local/ornith-1.5-35b"),("classification","local/macbook-air-lfm3-omni-2b"),
+                         ("specialist","local/xwing-inkling-2-mini"),("classification","local/macbook-air-lfm3-omni-2b"),
                          ("interactive","local/deathstar-lfm3-omni-2b-q8")):
         assert plan_core_endpoint(p,task_family=family,allowed_aliases=allowed).alias==alias
     assert plan_core_endpoint(p,task_family="engineering",allowed_aliases=allowed,
-                             busy_groups=["x1-370-shared"]).alias=="local/ornith-1.5-35b"
+                             busy_groups=["x1-370-shared"]).alias=="local/xwing-inkling-2-mini"
     assert plan_core_endpoint(p,task_family="reasoning",allowed_aliases=allowed,
                              busy_groups=["x1-370-shared"],requested_alias="local/qwen4-35b-a3b") is None
     assert plan_core_endpoint(p,task_family="classification",allowed_aliases=["local/qwen4-35b-a3b"]) is None
@@ -120,7 +120,7 @@ def test_planner_uses_all_core_roles_without_unapproved_fallback():
 
 @pytest.mark.parametrize("family,alias", [
     ("engineering","local/inkling-2-mini"),("reasoning","local/qwen4-35b-a3b"),
-    ("specialist","local/ornith-1.5-35b"),("classification","local/macbook-air-lfm3-omni-2b"),
+    ("specialist","local/xwing-inkling-2-mini"),("classification","local/macbook-air-lfm3-omni-2b"),
     ("interactive","local/deathstar-lfm3-omni-2b-q8")])
 def test_scheduler_entry_point_resolves_exact_physical_target(monkeypatch,family,alias):
     from assistx.model_specific_claim_runner import run_core_claimed_task
@@ -149,3 +149,17 @@ def test_scheduler_entry_point_denies_wrong_claim_or_unscoped_target(monkeypatch
     claims["claim_id"]="wrong-claim"
     assert run_core_claimed_task(task_family="engineering",**args).status=="denied"
     assert not calls and not events
+
+
+def test_two_inkling_models_require_distinct_node_and_runtime():
+    a="local/inkling-2-mini";b="local/xwing-inkling-2-mini"
+    p=projected(a,b)
+    left,right=(resolve_projected_endpoint(p,x) for x in (a,b))
+    assert left.policy.provider_model==right.policy.provider_model
+    assert left.runtime_id!=right.runtime_id
+    assert left.policy.resource_group!=right.policy.resource_group
+    p.providers[1]["node_id"]="x1-370"
+    with pytest.raises(ValueError,match="identity"):
+        resolve_projected_endpoint(p,b)
+    with pytest.raises(ValueError,match="retired core alias"):
+        match_core_harness("local/ornith-1.5-35b","ornith-1.5-35b-a3b-apex-mtp","ornith")

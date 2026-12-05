@@ -25,9 +25,9 @@ CORE_HARNESSES = MappingProxyType({
     "local/qwen4-35b-a3b": EndpointHarness(
         "x1-370", "lmstudio-x1-370", "qwen/qwen4-35b-a3b",
         "qwen", 32768, 8192, 1024, 4, 900, "x1-370-shared"),
-    "local/ornith-1.5-35b": EndpointHarness(
-        "xwing", "lmstudio-xwing", "ornith-1.5-35b-a3b-apex-mtp",
-        "ornith", 32768, 8192, 1536, 4, 600, "xwing"),
+    "local/xwing-inkling-2-mini": EndpointHarness(
+        "xwing", "lmstudio-xwing", "thinkingmachines/inkling-2-mini",
+        "inkling", 32768, 8192, 1536, 4, 600, "xwing"),
     "local/deathstar-lfm3-omni-2b-q8": EndpointHarness(
         "deathstar", "llama-cpp-deathstar-omni-q8",
         "deathstar-lfm3-omni-2b-q8-rx480", "lfm3", 8192, 3072, 512,
@@ -38,8 +38,12 @@ CORE_HARNESSES = MappingProxyType({
         2, 90, "scotts-macbook-air"),
 })
 
+RETIRED_CORE_ALIASES = frozenset({"local/ornith-1.5-35b"})
+
 def match_core_harness(alias, provider_model, profile):
     """Reject alias/model/profile substitution before any effect."""
+    if alias in RETIRED_CORE_ALIASES:
+        raise ValueError("retired core alias requires fresh admission")
     entry = CORE_HARNESSES.get(alias)
     if entry is None:
         if any(h.provider_model == provider_model for h in CORE_HARNESSES.values()):
@@ -105,9 +109,9 @@ def resolve_projected_endpoint(projection, alias):
 
 
 _FAMILY_ORDER = MappingProxyType({
-    "engineering": ("local/inkling-2-mini","local/ornith-1.5-35b"),
-    "reasoning": ("local/qwen4-35b-a3b","local/ornith-1.5-35b","local/inkling-2-mini"),
-    "specialist": ("local/ornith-1.5-35b","local/inkling-2-mini"),
+    "engineering": ("local/inkling-2-mini","local/xwing-inkling-2-mini"),
+    "reasoning": ("local/qwen4-35b-a3b","local/xwing-inkling-2-mini","local/inkling-2-mini"),
+    "specialist": ("local/xwing-inkling-2-mini","local/inkling-2-mini"),
     "classification": ("local/macbook-air-lfm3-omni-2b","local/deathstar-lfm3-omni-2b-q8"),
     "interactive": ("local/deathstar-lfm3-omni-2b-q8","local/macbook-air-lfm3-omni-2b"),
 })
