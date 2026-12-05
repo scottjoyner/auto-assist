@@ -31,7 +31,7 @@ def compose_core_dispatch(*, authority, terminal_store, transport, resources,
         neo_factory=neo_factory,projection_loader=projection_loader,resource_guard=resource_guard,
         owner_check=owner_check,consume_attempt=consumer,upstream=transport,
         persist_terminal=terminal_store.persist,verify_terminal=terminal_store.verify,
-        cancel_upstream=cancel_upstream,count_tokens=count_tokens)
+        cancel_upstream=cancel_upstream,count_tokens=count_tokens,return_physical_completion=True)
 
     def preflight(alias,projection):
         try:
@@ -87,4 +87,5 @@ def compose_core_dispatch(*, authority, terminal_store, transport, resources,
         return count_tokens(matches[0],messages)
 
     return CoreExecutorDispatch(issue,broker,evidence_reader,count,journal_factory,
-                                authority.verifier,preflight,projection_loader)
+                                authority.verifier,preflight,require_physical_completion=True,
+                                projection_loader=projection_loader)
