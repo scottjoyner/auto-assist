@@ -13,7 +13,11 @@ def internal_service_identity(request: Request) -> str | None:
     attach this helper only to explicitly scoped machine-to-machine routes.
     """
     expected = os.getenv("ASSISTX_INTERNAL_SERVICE_TOKEN", "").strip()
-    supplied = request.headers.get("X-AssistX-Internal-Token", "").strip()
-    if expected and supplied and hmac.compare_digest(supplied, expected):
+    values = request.headers.getlist("X-AssistX-Internal-Token")
+    if len(values) != 1:
+        return None
+    supplied = values[0].strip()
+    # compare_digest on text rejects non-ASCII input with TypeError.
+    if expected and supplied and expected.isascii() and supplied.isascii() and hmac.compare_digest(supplied, expected):
         return "assistx-internal-service"
     return None
