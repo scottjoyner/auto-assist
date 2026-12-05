@@ -40,7 +40,7 @@ from .controller_runtime import (
 from .neo4j_client import Neo4jClient
 from .fleet_supply_effect_gate import current_supply_permits_effect
 from .runtime_projection import RuntimeProjectionBlocked, build_runtime_projection
-from .core_endpoint_harnesses import CORE_HARNESSES, resolve_projected_endpoint, plan_core_endpoint
+from .core_endpoint_harnesses import CORE_HARNESSES, RETIRED_CORE_ALIASES, resolve_projected_endpoint, plan_core_endpoint
 from .core_executor_dispatch import CoreExecutorDispatch, DEFAULT_FAMILY
 
 logger = logging.getLogger(__name__)
@@ -435,6 +435,8 @@ class FleetExecutor:
         """Plan a core task only inside its declared scope; a signed claim and
         independent physical slot are still required at effect time."""
         requested = str(payload.get("model") or "").strip()
+        if requested in RETIRED_CORE_ALIASES or pinned in RETIRED_CORE_ALIASES:
+            raise RuntimeProjectionBlocked("retired core alias requires fresh admission")
         family = payload.get("core_task_family")
         allowed = payload.get("allowed_model_aliases")
         if allowed is None:
@@ -467,6 +469,8 @@ class FleetExecutor:
         else:
             alias = projection.choose_model(requested,
                 str(payload.get("complexity") or payload.get("quality") or "").strip().lower())
+        if alias in RETIRED_CORE_ALIASES:
+            raise RuntimeProjectionBlocked("retired core alias requires fresh admission")
         if alias in CORE_HARNESSES:
             # Do not silently infer a core alias through legacy partial matching
             # or a parameter-count heuristic with no task model scope.

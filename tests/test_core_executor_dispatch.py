@@ -83,7 +83,7 @@ def test_task_family_plans_authorized_work_and_holds_busy_group(monkeypatch):
     inventory=module.ProjectionInventory.from_document(doc)
     executor=module.FleetExecutor(projection_loader=lambda:doc)
     try:
-        inkling="local/inkling-2-mini";ornith="local/ornith-1.5-35b"
+        inkling="local/inkling-2-mini";ornith="local/xwing-inkling-2-mini"
         payload={"core_task_family":"engineering","allowed_model_aliases":[inkling,ornith]}
         assert executor._select_task_alias(payload,inventory)==inkling
         executor._pick_count[inkling]=2
@@ -98,3 +98,14 @@ def test_task_family_plans_authorized_work_and_holds_busy_group(monkeypatch):
                                          "model":"local/qwen4-35b-a3b"},inventory)
     finally:
         executor.stop()
+
+
+def test_retired_xwing_alias_does_not_reenter_legacy_path():
+    p=projected("local/xwing-inkling-2-mini")
+    d={"generation":p.generation,"revision":"core","expires_at_ms":p.expires_at_ms,"providers":p.providers}
+    inventory=module.ProjectionInventory.from_document(d)
+    e=module.FleetExecutor(projection_loader=lambda:d)
+    try:
+        with pytest.raises(module.RuntimeProjectionBlocked,match="retired core alias"):
+            e._select_task_alias({"model":"local/ornith-1.5-35b"},inventory)
+    finally:e.stop()
