@@ -27,6 +27,7 @@ class CoreExecutorDispatch:
     journal_factory: Callable | None = None
     codec: object | None = None
     preflight: Callable | None = None
+    projection_loader: Callable | None = None
 
     def __call__(self, *, alias, task_family, request, task_id, claim_id,
                  agent_id, projection, neo_factory, cancel_event, wall_seconds):
@@ -34,7 +35,13 @@ class CoreExecutorDispatch:
         def check_cancel():
             if cancel_event.is_set():
                 raise PermissionError("core dispatch cancelled")
+        def check_projection():
+            fresh = self.projection_loader() if self.projection_loader is not None else projection
+            if (fresh.generation != projection.generation
+                    or resolve_projected_endpoint(fresh, alias) != endpoint):
+                raise PermissionError("core endpoint projection changed")
         check_cancel()
+        check_projection()
         token = self.issue_existing_claim_token(task_id, claim_id, agent_id, alias)
         check_cancel()
         def broker(*args):
@@ -58,8 +65,8 @@ class CoreExecutorDispatch:
         if result.status != "completed" or not result.text.strip():
             # No FAILED/DONE commit or legacy fallback on uncertain effects.
             return None
-        if resolve_projected_endpoint(projection,alias) != endpoint:
-            return None
+        check_projection()
+        check_cancel()
         return {
             "content": result.text, "exit_code": 0, "model": alias,
             "provider_model": endpoint.policy.provider_model,
