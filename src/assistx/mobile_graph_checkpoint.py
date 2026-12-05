@@ -78,6 +78,20 @@ class MobileGraphPhysicalEffect:
     def begin_effect(self):
         return self.effect.begin_effect()
 
+    def add_owner_guard(self, guard):
+        """Compose HeavySlotBroker authorization/resource checks into lease renewal."""
+        if not callable(guard):
+            raise MobileGraphCheckpointHold("heavy broker owner guard unavailable")
+        original = self.effect.owner_check
+
+        def combined(*args):
+            try:
+                return guard() is True and original(*args) is True
+            except Exception:
+                return False
+
+        self.effect.owner_check = combined
+
     def finish_terminal(self, terminal: Terminal, completion: Completion) -> bool:
         if (not isinstance(terminal, Terminal) or not isinstance(completion, Completion)
                 or terminal.call_id != self.execution_id
