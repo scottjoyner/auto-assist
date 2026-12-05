@@ -45,6 +45,40 @@ def read_index(account_id):
         neo.close()
 
 
+_LOOP_KINDS = frozenset({
+    "agentloop.inference.started","agentloop.inference.received","agentloop.inference.unconfirmed",
+    "agentloop.tool.started","agentloop.tool.received","agentloop.tool.unconfirmed",
+    "agentloop.run.completed","agentloop.run.publication_denied","agentloop.run.denied",
+    "agentloop.run.invalid_result","agentloop.run.invalid_tool_result","agentloop.run.tool_rejected",
+    "agentloop.run.budget_exhausted","agentloop.run.repeated_tool",
+})
+_PROFILES = frozenset({"lfm3","inkling","qwen","ornith","omni"})
+_TOOLS = frozenset({"knowledge.read","trace.read","fleet.read"})
+
+
+def _loop_projection(record, kind):
+    if (record.get("source")!="model_specific_agent_loop" or kind not in _LOOP_KINDS
+            or record.get("agent_profile") not in _PROFILES
+            or type(record.get("agent_round")) is not int or not 1<=record["agent_round"]<=6):
+        return None
+    model=record.get("model_handle")
+    if not isinstance(model,str) or not 1<=len(model)<=256 or any(not 32<=ord(c)<127 for c in model):
+        return None
+    result={"profile":record["agent_profile"],"round":record["agent_round"],"model_handle":model}
+    tool=record.get("tool")
+    if kind.startswith("agentloop.tool."):
+        if tool not in _TOOLS:
+            return None
+        result["tool"]=tool
+    counts=[record.get(key) for key in ("prompt_tokens","completion_tokens","total_tokens")]
+    if (kind=="agentloop.inference.received" and record.get("usage_source")=="provider_reported"
+            and all(type(n) is int and 0<=n<=1_000_000_000 for n in counts[:2])
+            and type(counts[2]) is int and counts[2]==sum(counts[:2])):
+        result["usage"]=dict(zip(("prompt_tokens","completion_tokens","total_tokens"),counts))
+        result["usage_source"]="provider_reported"
+    return result
+
+
 def project_events(records):
     rows = []
     for record in records[:100]:
@@ -54,7 +88,11 @@ def project_events(records):
         kind = record.get("event_type")
         if ts is None or not isinstance(kind, str) or not _TYPE.fullmatch(kind):
             continue
-        rows.append({"ts_ms": ts, "event_type": kind})
+        event={"ts_ms": ts, "event_type": kind}
+        loop=_loop_projection(record,kind)
+        if loop is not None:
+            event["agent_loop"]=loop
+        rows.append(event)
     return rows
 
 
@@ -67,7 +105,11 @@ def read_timeline(correlation_id, account_id):
         with neo._session() as session:
             records = [dict(row) for row in session.run(
                 """MATCH (:TraceGroup {correlation_id:$cid})-[:HAS_EVENT]->(t:TraceEvent)
-                RETURN t.ts_ms AS ts_ms, t.event_type AS event_type
+                RETURN t.ts_ms AS ts_ms, t.event_type AS event_type,
+                       t.source AS source,t.agent_profile AS agent_profile,
+                       t.agent_round AS agent_round,t.model_handle AS model_handle,t.tool AS tool,
+                       t.prompt_tokens AS prompt_tokens,t.completion_tokens AS completion_tokens,
+                       t.total_tokens AS total_tokens,t.token_usage_source AS usage_source
                 ORDER BY ts_ms ASC, event_type ASC LIMIT 101""", {"cid": correlation_id})]
     finally:
         neo.close()
