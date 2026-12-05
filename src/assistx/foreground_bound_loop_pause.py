@@ -59,6 +59,8 @@ WHERE p.generation=$generation AND p.status='approved' AND p.expires_at_ts>times
 SET f.foreground_pause_claim=$claim_id,
     t.status='PAUSING',
     t.foreground_pause_request_id=f.id,
+    t.foreground_pause_generation=$generation,
+    t.foreground_pause_cid=$cid,
     t.preemption_requested_at_ts=timestamp(),
     t.preemption_requested_by='work-supply-arbiter',
     t.preemption_reason='foreground_bound_loop_hold',
