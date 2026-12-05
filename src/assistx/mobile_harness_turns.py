@@ -158,16 +158,25 @@ def _public_state(task, *, owner, secret, agent_id):
         state = "running"
     elif status == "CANCELLED" and attempt == 0:
         state = "cancelled"
-    # DONE is not a delivery receipt. Until the terminal graph reader is
-    # integrated, withhold text and do not advertise completed execution.
+    # DONE alone is not a delivery receipt; the separate graph reader must reconcile it.
     return {"turn_id": wire["turn_id"], "conversation_id": wire["conversation_id"],
             "model_handle": wire["model_handle"], "target_handle": wire["target_handle"],
             "state": state}
 
 
+def _observed_state(neo, task, *, owner, secret, agent_id):
+    state = _public_state(task, owner=owner, secret=secret, agent_id=agent_id)
+    if task.get("status") == "DONE":
+        from .mobile_harness_delivery import terminal_delivery
+        delivery = terminal_delivery(neo, task=task, owner=owner, secret=secret, agent_id=agent_id)
+        if delivery is not None:
+            state = {**state, "state": "completed", "delivery": delivery}
+    return state
+
+
 def observe_turn(neo, *, owner, turn_id, secret, agent_id):
     task = _lookup(neo, owner, turn_id)
-    return None if task is None else _public_state(task, owner=owner, secret=secret, agent_id=agent_id)
+    return None if task is None else _observed_state(neo, task, owner=owner, secret=secret, agent_id=agent_id)
 
 
 def submit_turn(neo, *, owner, wire, projection_loader, secret, agent_id, authorize):
@@ -198,4 +207,4 @@ def submit_turn(neo, *, owner, wire, projection_loader, secret, agent_id, author
         raise TurnConflict("native turn already exists with different content")
     if authorize() != owner:
         raise PermissionError("native owner revoked")
-    return _public_state(prior, owner=owner, secret=secret, agent_id=agent_id)
+    return _observed_state(neo, prior, owner=owner, secret=secret, agent_id=agent_id)
