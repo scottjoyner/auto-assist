@@ -103,6 +103,13 @@ class HeavySlotBroker:
         if self.resource_guard(self.target,self.profile) is not True:
             raise AdmissionUnavailable("resource preflight unavailable")
 
+    def _effect_owner_guard(self):
+        # The mobile effect lease owns the only renewal loop. Compose the
+        # heavy broker's runtime authorization and resource admission into it.
+        self._current()
+        self._resources()
+        return True
+
     @contextmanager
     def _directory(self):
         fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -254,8 +261,9 @@ class HeavySlotBroker:
                                 or physical_effect.target.runtime_generation!=self.target.generation
                                 or physical_effect.target.artifact_fingerprint!=self.target.pin.artifact_fingerprint
                                 or not all(callable(getattr(physical_effect,name,None)) for name in
-                                    ("begin_effect","finish_terminal","check_lock","close"))):
+                                    ("begin_effect","finish_terminal","check_lock","close","add_owner_guard"))):
                             raise AdmissionUnavailable("mobile physical effect owner mismatch")
+                        physical_effect.add_owner_guard(self._effect_owner_guard)
                 if physical_effect is None:
                     self.ledger.validate_effect(lease)
                     self._current()
