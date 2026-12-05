@@ -200,14 +200,14 @@ def test_slot_exhaustion_no_model_calls(monkeypatch):
         assert ledger.validates == 0 and not ledger.releases
 
 
-def test_post_model_revocation_withholds_response_and_releases(monkeypatch):
+def test_post_model_revocation_withholds_response_and_retains_slot(monkeypatch):
     observed = []
     monkeypatch.setattr(bridge, "run_bounded_fixed_inference", lambda: observed.append(1) or {"completion_tokens": 2})
     ledger = FakeLedger(revoke_after_effect=True)
     with local_server(ledger=ledger) as srv:
         code, result = post(srv)
         assert code == 423 and result["task_admission"] == "HOLD"
-        assert len(observed) == 1 and ledger.validates == 2 and len(ledger.releases) == 1
+        assert len(observed) == 1 and ledger.validates == 2 and not ledger.releases
 
 
 def test_no_model_inference_when_malformed_or_missing_http_signature(monkeypatch):
@@ -224,6 +224,31 @@ def test_wrong_model_output_never_authorizes_gateway(monkeypatch):
     with local_server() as srv:
         code, result = post(srv)
         assert code == 423 and result["task_admission"] == "HOLD"
+        assert not srv.ledger.releases
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, OSError, ValueError])
+def test_ambiguous_inference_failure_never_releases_slot(monkeypatch, failure):
+    def upstream():
+        raise failure("synthetic uncertain effect")
+    monkeypatch.setattr(bridge, "run_bounded_fixed_inference", upstream)
+    ledger = FakeLedger()
+    with local_server(ledger=ledger) as srv:
+        code, result = post(srv)
+        assert code == 423 and result["task_admission"] == "HOLD"
+        assert len(ledger.acquires) == 1 and ledger.validates == 1
+        assert not ledger.releases and "completion_tokens" not in result
+
+
+def test_pre_effect_failure_can_attempt_safe_release(monkeypatch):
+    class BeforeEffectFailure(FakeLedger):
+        def validate_effect(self, lease):
+            raise bridge.SlotLeaseDenied("no effect started")
+    monkeypatch.setattr(bridge, "run_bounded_fixed_inference", lambda: pytest.fail("no inference"))
+    ledger = BeforeEffectFailure()
+    with local_server(ledger=ledger) as srv:
+        assert post(srv)[0] == 423
+        assert len(ledger.releases) == 1
 
 
 def test_server_rejects_non_docker_interface_metadata(monkeypatch, tmp_path):
