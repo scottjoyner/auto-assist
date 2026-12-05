@@ -848,7 +848,7 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
         request: Request,
         user: str = Depends(mobile_auth),
     ):
-        _tailnet_identity(request)
+        identity = _tailnet_identity(request)
 
         try:
             projection = _current_runtime_projection()
@@ -876,11 +876,58 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             ) from exc
 
         mobile_request_id = f"kmr:{uuid.uuid4().hex}"
+        receipt_account = None
+        if (not body.stream and identity is not None
+                and os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") == "1"
+                and os.getenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS", "") == "1"):
+            _require_evidence_peer(request)
+            from . import mobile_inference_receipts as receipts
+            receipt_account = _account_id(identity[0])
+            try:
+                await asyncio.to_thread(receipts.start, mobile_request_id, receipt_account, body.model_handle)
+            except Exception:
+                raise HTTPException(status_code=503, detail={"error": "receipt_start_unavailable"},
+                                    headers={"Cache-Control": "no-store"})
+
+        async def finish_receipt(decoded=None):
+            if receipt_account is None:
+                return "not_recorded"
+            from . import mobile_inference_receipts as receipts
+            try:
+                attribution = None
+                if isinstance(decoded, dict) and isinstance(resolved.get("artifact_fingerprint"), str):
+                    attribution = receipts.validated_attribution(
+                        decoded.get("mobile_execution_attribution"), mobile_request_id,
+                        body.model_handle, resolved["artifact_fingerprint"])
+                    if attribution is not None and decoded.get("model") != attribution["provider_model"]:
+                        attribution = None
+                if attribution is not None:
+                    return await asyncio.to_thread(receipts.finish, mobile_request_id, receipt_account,
+                                                   decoded, attribution=attribution)
+                return await asyncio.to_thread(receipts.finish, mobile_request_id, receipt_account, decoded)
+            except Exception:
+                # Never turn a delivered completion into an automatic retry.
+                return "unavailable"
+
+        async def confirm_receipt_identity():
+            if receipt_account is None:
+                return
+            try:
+                trace_surface_enabled(receipts=True)
+                confirmed = trace_identity(request)
+                if confirmed is None or _account_id(confirmed[0]) != receipt_account:
+                    raise HTTPException(status_code=403, detail="Inference identity changed",
+                                        headers={"Cache-Control": "private, no-store"})
+            except HTTPException:
+                await finish_receipt()
+                raise
+
         payload = _mobile_model_router_payload(
             body,
             resolved,
             mobile_request_id=mobile_request_id,
         )
+        await confirm_receipt_identity()
         response_headers = {
             "Cache-Control": "no-store",
             "X-Kipnerter-Model-Authority": "assistx-runtime-projection",
@@ -899,22 +946,33 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
                 response = await client.post(endpoint, headers=headers, json=payload)
             except httpx.HTTPError as exc:
                 await client.aclose()
+                await finish_receipt()
                 raise HTTPException(
                     status_code=503,
                     detail={"error": "fleet_model_unavailable"},
                 ) from exc
             try:
                 if response.status_code >= 400:
-                    raise HTTPException(
-                        status_code=503,
-                        detail={"error": "fleet_model_unavailable"},
-                    )
-                decoded = response.json()
+                    await finish_receipt()
+                    raise HTTPException(status_code=503, detail={"error": "fleet_model_unavailable"})
+                try:
+                    decoded = response.json()
+                except ValueError:
+                    decoded = None
                 if not isinstance(decoded, dict):
+                    await finish_receipt()
                     raise HTTPException(
                         status_code=502,
                         detail={"error": "invalid_fleet_model_response"},
                     )
+                response_headers["X-Kipnerter-Trace-Receipt"] = await finish_receipt(decoded)
+                # Do not publish the completion to an account revoked during execution.
+                if receipt_account is not None:
+                    trace_surface_enabled(receipts=True)
+                    confirmed = trace_identity(request)
+                    if confirmed is None or _account_id(confirmed[0]) != receipt_account:
+                        raise HTTPException(status_code=403, detail="Inference identity changed",
+                                            headers={"Cache-Control": "private, no-store"})
                 return JSONResponse(
                     content=_sanitize_router_completion(
                         decoded,
@@ -943,10 +1001,7 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             await response.aread()
             await stream_context.__aexit__(None, None, None)
             await client.aclose()
-            raise HTTPException(
-                status_code=503,
-                detail={"error": "fleet_model_unavailable"},
-            )
+            raise HTTPException(status_code=503, detail={"error": "fleet_model_unavailable"})
         return StreamingResponse(
             _sanitized_router_stream(
                 response,
