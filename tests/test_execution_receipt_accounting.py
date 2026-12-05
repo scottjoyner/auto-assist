@@ -100,3 +100,23 @@ def test_wrong_scope_truncated_bad_usage_and_excessive_selection_fail_closed():
         reconcile(mobile=[m]*65)
     with pytest.raises(ValueError):
         reconcile(specialist=[(ACCOUNT,CID,{**s[2],"events":s[2]["events"][1:]})])
+
+
+def test_same_logical_completion_with_multiple_router_ids_is_withheld():
+    m = mobile()
+    other = mobile(router="22345678-1234-4234-8234-123456789abc")
+    r = reconcile(mobile=[m, other])
+    assert r["conflicting_router_ids"] == 2
+    assert r["counted_executions"] == 0 and r["total_tokens"] is None
+    s = specialist()
+    other_s = specialist(router="22345678-1234-4234-8234-123456789abc")
+    r = reconcile(specialist=[s, other_s])
+    assert r["conflicting_router_ids"] == 2 and r["total_tokens"] is None
+
+
+def test_unknown_specialist_event_kind_is_rejected():
+    s = specialist()
+    s[2]["events"].append({"ts_ms":3,"event_type":"agentloop.invented.event",
+                            "agent_loop":{"round":1,"profile":"omni_text","model_handle":"fixture-instance"}})
+    with pytest.raises(ValueError):
+        reconcile(specialist=[s])
