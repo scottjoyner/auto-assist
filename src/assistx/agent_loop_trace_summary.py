@@ -58,7 +58,12 @@ def summarize(records):
                 and all(type(v) is int and 0<=v<=1_000_000_000 for v in (a,b))
                 and type(c) is int and c==a+b):
                 usage[n]=(a,b,c)
-    if not received<=started:
+    if not received<=started or (started and started!=set(range(1,max(started)+1))):
+        return None
+    if received and received!=set(range(1,max(received)+1)):
+        return None
+    completed_rounds={n for n,k in seen if k=="agentloop.run.completed"}
+    if len(completed_rounds)>1 or (completed_rounds and (not received or completed_rounds!={max(received)} or started!=received)):
         return None
     # Any denied publication overrides a previously recorded result-ready
     # event. Unknown transport outcomes never become completed.
@@ -69,7 +74,11 @@ def summarize(records):
     result={"profile":profile,"model_handle":model,"rounds_started":len(started),
             "rounds_received":len(received),"rounds_with_usage":len(usage),
             "usage_coverage":"complete" if complete else "partial" if usage else "unavailable",
-            "outcome":outcome}
+            "outcome":outcome,
+            "agent_rounds":[{"profile":profile,"round":n,
+                             "usage":dict(zip(("prompt_tokens","completion_tokens","total_tokens"),usage[n])) if n in usage else None,
+                             "usage_source":"provider_reported" if n in usage else None}
+                            for n in sorted(received)]}
     if usage:
         result["usage"]={key:sum(v[i] for v in usage.values())
                          for i,key in enumerate(("prompt_tokens","completion_tokens","total_tokens"))}
@@ -120,4 +129,5 @@ def enrich_index(session, traces):
             row["outcome"]="open"
             continue
         row["outcome"]=data["outcome"]
-        row["agent_loop"]={key:value for key,value in data.items() if key!="outcome"}
+        row["agent_rounds"]=data["agent_rounds"]
+        row["agent_loop"]={key:value for key,value in data.items() if key not in ("outcome","agent_rounds","model_handle")}
