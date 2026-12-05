@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
+import stat
 import json
 import os
 from pathlib import Path
@@ -125,6 +127,35 @@ def _tailnet_identity(request: Request) -> tuple[str, str] | None:
         request.headers.get("Tailscale-User-Name", "").strip()
     ) or login
     return login, display_name
+
+
+def _require_evidence_peer(request: Request) -> None:
+    """The evidence lane must originate at an explicitly provisioned proxy peer."""
+    configured = os.getenv("KIPNERTER_EVIDENCE_PROXY_PEERS", "").strip()
+    if not configured:
+        state = Path(os.getenv("ASSISTX_FLEET_STATE_DIR", "/app/fleet-state"))
+        try:
+            path = state / "kipnerter-evidence-proxy-peers.txt"
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as handle:
+                metadata = os.fstat(handle.fileno())
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o022:
+                    raise ValueError("unsafe evidence peer configuration")
+                if not 1 <= metadata.st_size <= 4096:
+                    raise ValueError("invalid evidence peer configuration size")
+                raw = handle.read(4097)
+                if len(raw) > 4096:
+                    raise ValueError("oversized evidence peer configuration")
+                configured = raw.decode("utf-8")
+        except (OSError, ValueError):
+            configured = ""
+    try:
+        peers = {ipaddress.ip_address(v.strip()) for v in configured.replace("\n", ",").split(",") if v.strip()}
+        observed = ipaddress.ip_address(request.client.host) if request.client else None
+    except ValueError:
+        peers, observed = set(), None
+    if observed not in peers or not peers:
+        raise HTTPException(status_code=403, detail={"error": "evidence_proxy_peer_required"})
 
 
 def _account_id(login: str) -> str:
@@ -662,6 +693,126 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             "account_id": _account_id(login),
             "session_expires_at": None,
         }
+
+    def trace_surface_enabled(*, receipts=False):
+        if (os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") != "1"
+                or (receipts and os.getenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS", "0") != "1")):
+            raise HTTPException(status_code=404, detail="Trace surface unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+
+    def trace_identity(request: Request):
+        try:
+            _require_evidence_peer(request)
+            return _tailnet_identity(request)
+        except HTTPException as exc:
+            # Never cache identity failures from this privileged surface.
+            raise HTTPException(status_code=exc.status_code, detail="Trace access denied",
+                                headers={"Cache-Control": "private, no-store"}) from None
+
+    def trace_operator_account(request: Request) -> str:
+        # Fleet-wide metadata is a separate privileged scope, not implied by
+        # permission to chat. The deployment must explicitly grant this scope.
+        trace_surface_enabled()
+        identity = trace_identity(request)
+        allowed = {item.strip().lower() for item in
+                   os.getenv("KIPNERTER_TRACE_OPERATOR_LOGINS", "").split(",")
+                   if item.strip()}
+        if identity is None or identity[0].strip().lower() not in allowed:
+            raise HTTPException(status_code=403, detail="Trace operator access required",
+                                headers={"Cache-Control": "private, no-store"})
+        return _account_id(identity[0])
+
+    @router.get("/api/v1/traces", tags=["kipnerter-mobile"])
+    def mobile_trace_index(request: Request):
+        from .mobile_trace_projection import read_index
+        account = trace_operator_account(request)
+        try:
+            result = read_index(account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Trace index unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        if trace_operator_account(request) != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed",
+                                headers={"Cache-Control": "private, no-store"})
+        return JSONResponse(content=result, headers={"Cache-Control": "private, no-store"})
+
+    @router.get("/api/v1/traces/timeline", tags=["kipnerter-mobile"])
+    def mobile_trace_timeline(request: Request, correlation_id: str):
+        from .mobile_trace_projection import read_timeline, valid_id
+        account = trace_operator_account(request)
+        if not valid_id(correlation_id):
+            raise HTTPException(status_code=422, detail="Invalid trace identifier",
+                                headers={"Cache-Control": "private, no-store"})
+        try:
+            result = read_timeline(correlation_id, account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Trace timeline unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        if trace_operator_account(request) != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed",
+                                headers={"Cache-Control": "private, no-store"})
+        if result is None:
+            raise HTTPException(status_code=404, detail="Trace unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        return JSONResponse(content=result, headers={"Cache-Control": "private, no-store"})
+
+    @router.get("/api/v1/traces/execution-accounting", tags=["kipnerter-mobile"])
+    def mobile_execution_accounting(request: Request):
+        from .execution_receipt_selection import read_selected, parse_selection
+        no_cache = {"Cache-Control": "private, no-store"}
+
+        def authorize():
+            if os.getenv("KIPNERTER_EXECUTION_ACCOUNTING_ENABLED", "0") != "1":
+                raise HTTPException(status_code=404, detail="Execution accounting unavailable", headers=no_cache)
+            # Direct receipt access has its own independent enable switch.
+            trace_surface_enabled(receipts=True)
+            return trace_operator_account(request)
+
+        account = authorize()
+        try:
+            pairs = list(request.query_params.multi_items())
+            if len(pairs) > 2 or len({key for key, _ in pairs}) != len(pairs):
+                raise ValueError("invalid selection")
+            values = dict(pairs)
+            if set(values) - {"mobile_ids", "specialist_ids"}:
+                raise ValueError("invalid selection")
+            mobile, specialist = parse_selection(values.get("mobile_ids", ""), values.get("specialist_ids", ""))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid accounting selection", headers=no_cache) from None
+        try:
+            result = read_selected(account, mobile, specialist)
+        except Exception:
+            # Missing, foreign, malformed or unavailable graph data share one
+            # response; never disclose which selected ID belongs to another user.
+            if authorize() != account:
+                raise HTTPException(status_code=403, detail="Trace identity changed", headers=no_cache)
+            raise HTTPException(status_code=503, detail="Execution accounting unavailable", headers=no_cache) from None
+        if authorize() != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed", headers=no_cache)
+        return JSONResponse(content=result, headers=no_cache)
+
+    @router.get("/api/v1/model/inference-receipt", tags=["kipnerter-mobile"])
+    def mobile_inference_receipt(request: Request, request_id: str):
+        trace_surface_enabled(receipts=True)
+        from . import mobile_inference_receipts as receipts
+        identity = trace_identity(request)
+        no_cache = {"Cache-Control": "private, no-store"}
+        if identity is None:
+            raise HTTPException(status_code=403, detail="Account access required", headers=no_cache)
+        account = _account_id(identity[0])
+        if not receipts.valid_request_id(request_id):
+            raise HTTPException(status_code=422, detail="Invalid request identifier", headers=no_cache)
+        try:
+            result = receipts.read(request_id, account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Receipt unavailable", headers=no_cache)
+        trace_surface_enabled(receipts=True)
+        confirmed = trace_identity(request)
+        if confirmed is None or _account_id(confirmed[0]) != account:
+            raise HTTPException(status_code=403, detail="Identity changed", headers=no_cache)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Receipt unavailable", headers=no_cache)
+        return JSONResponse(content=result, headers=no_cache)
 
     @router.get("/api/v1/runtime/catalog", tags=["kipnerter-mobile"])
     def mobile_runtime_catalog(
