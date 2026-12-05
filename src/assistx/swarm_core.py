@@ -1278,6 +1278,9 @@ def list_traces(
             }
             for row in rows
         ]
+        # Only exact agent-loop IDs already selected by the bounded index.
+        from .agent_loop_trace_summary import enrich_index
+        enrich_index(s, traces)
     return {"traces": traces, "total": total, "limit": limit, "offset": offset}
 
 
