@@ -903,6 +903,69 @@ def register_mobile_agent_routes(
                 detail={"error": "runtime_catalog_unavailable"},
             ) from exc
 
+    @router.get("/api/v1/agent/harness-targets", tags=["kipnerter-mobile"])
+    def mobile_harness_targets(request: Request):
+        # Deliberately separate from legacy Basic authentication and the
+        # artifact-only direct catalog. No dispatch authority is issued here.
+        headers = {"Cache-Control": "private, no-store"}
+
+        def authorize():
+            try:
+                _require_evidence_peer(request)
+                identity = _tailnet_identity(request)
+                allowed = {value.strip().lower() for value in
+                           os.getenv("KIPNERTER_HARNESS_ALLOWED_LOGINS", "").split(",")
+                           if value.strip()}
+                if identity is None or identity[0].strip().lower() not in allowed:
+                    raise HTTPException(status_code=403)
+                return _account_id(identity[0])
+            except HTTPException:
+                raise HTTPException(status_code=403, detail="Harness catalog access denied",
+                                    headers=headers) from None
+
+        if os.getenv("KIPNERTER_MOBILE_HARNESS_CATALOG", "0") != "1":
+            raise HTTPException(status_code=404, detail="Harness catalog unavailable",
+                                headers=headers)
+        account = authorize()
+        try:
+            from .mobile_harness_targets import candidates, public_candidate
+            projection = _current_runtime_projection()
+            if projection.get("schema_version") != "2":
+                raise ValueError("canonical projection required")
+            targets = candidates(projection, handle_secret=_configured_mobile_handle_secret())
+            # Fixed policy labels, never raw provider routing coordinates.
+            labels = {
+                "local/inkling-2-mini": ("Inkling 2 Mini", "X1-370"),
+                "local/qwen4-35b-a3b": ("Qwen4 35B A3B", "X1-370"),
+                "local/xwing-inkling-2-mini": ("Inkling 2 Mini", "X-Wing"),
+                "local/deathstar-lfm3-omni-2b-q8": ("LFM3 Omni 2B", "Deathstar"),
+                "local/macbook-air-lfm3-omni-2b": ("LFM3 Omni 2B", "MacBook Air"),
+            }
+            rows = []
+            for target in targets:
+                name, host = labels[target.endpoint.alias]
+                rows.append({**public_candidate(target), "display_name": name,
+                             "host_label": host})
+            result = {
+                "schema_version": "1",
+                "source": "assistx-core-harness-candidates",
+                "account_id": account,
+                "generated_at_ms": projection["generated_at_ms"],
+                "expires_at_ms": projection["expires_at_ms"],
+                "targets": rows,
+            }
+        except Exception:
+            raise HTTPException(status_code=503, detail="Harness catalog unavailable",
+                                headers=headers) from None
+        if (os.getenv("KIPNERTER_MOBILE_HARNESS_CATALOG", "0") != "1"
+                or authorize() != account):
+            raise HTTPException(status_code=403, detail="Harness catalog access denied",
+                                headers=headers)
+        if result["expires_at_ms"] <= int(time.time() * 1000):
+            raise HTTPException(status_code=503, detail="Harness catalog unavailable",
+                                headers=headers)
+        return JSONResponse(content=result, headers=headers)
+
     @router.post("/api/v1/model/chat/completions", tags=["kipnerter-mobile"])
     async def mobile_model_chat(
         body: MobileModelChatIn,
