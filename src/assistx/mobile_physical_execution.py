@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from .fleet_resource_slot_ledger import FencedSlotLedger, MAX_LEASE_MS, SlotLease
 from .mobile_broker_admission import MobileAdmissionIdentity, MobileTarget
-from .mobile_host_lease_check import slot_binding_from_lease
+from .mobile_physical_lease_check import binding_from_lease
 
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -121,7 +121,7 @@ class MobilePhysicalEffectLease:
             raise MobileExecutionHold("invalid physical execution configuration")
         try:
             target.validate()
-            binding = slot_binding_from_lease(lease)
+            binding = binding_from_lease(lease)
         except Exception:
             raise MobileExecutionHold("invalid physical execution identity") from None
         if ((lease.runtime_id, lease.generation) !=
@@ -148,9 +148,9 @@ class MobilePhysicalEffectLease:
         self._stop = threading.Event()
         self.cancel_event = threading.Event()
         self.lease_lost = threading.Event()
-        self._heartbeat = None
+        self._heartbeat: threading.Thread | None = None
         self._effect_started = False
-        self._effect_started_at_ms = None
+        self._effect_started_at_ms: int | None = None
         self._terminal_verified = False
         self._released = False
         self._completed = False
@@ -161,9 +161,9 @@ class MobilePhysicalEffectLease:
         self.prefix = hashlib.sha256(ledger.runtime_id.encode("utf-8")).hexdigest()
         self.lock_name = f"{self.prefix}.slot-{lease.slot}.lock"
         self.marker_name = f"{self.prefix}.slot-{lease.slot}.inflight"
-        self._dir_fd = None
-        self._lock_fd = None
-        self._marker_fd = None
+        self._dir_fd: int | None = None
+        self._lock_fd: int | None = None
+        self._marker_fd: int | None = None
         self._marker_state = {
             "schema": "assistx-mobile-physical-effect.v1",
             "execution_id": self.execution_id,
@@ -212,47 +212,46 @@ class MobilePhysicalEffectLease:
         if (not self.root.is_absolute() or self.root.is_symlink()
                 or self.root.resolve(strict=True) != self.root):
             raise MobileExecutionHold("invalid physical marker directory")
-        self._dir_fd = os.open(
+        dir_fd = os.open(
             self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         )
-        directory = os.fstat(self._dir_fd)
+        self._dir_fd = dir_fd
+        directory = os.fstat(dir_fd)
         if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid()
                 or directory.st_mode & 0o077):
             raise MobileExecutionHold("physical marker directory custody invalid")
 
-        self._lock_fd = os.open(
+        lock_fd = os.open(
             self.lock_name,
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
             0o600,
-            dir_fd=self._dir_fd,
+            dir_fd=dir_fd,
         )
-        lock_stat = os.fstat(self._lock_fd)
-        if ((directory_stat.st_dev, directory_stat.st_ino) !=
-                (directory_path_stat.st_dev, directory_path_stat.st_ino)
-                or not stat.S_ISDIR(directory_stat.st_mode)
-                or directory_stat.st_uid != os.geteuid() or directory_stat.st_mode & 0o077
-                or not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
+        self._lock_fd = lock_fd
+        lock_stat = os.fstat(lock_fd)
+        if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
                 or lock_stat.st_mode & 0o077 or lock_stat.st_nlink != 1):
             raise MobileExecutionHold("physical lock custody invalid")
         try:
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise MobileExecutionHold("physical slot already locked") from None
 
         try:
-            os.stat(self.marker_name, dir_fd=self._dir_fd, follow_symlinks=False)
+            os.stat(self.marker_name, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             raise MobileExecutionHold("unresolved physical effect marker")
 
-        self._marker_fd = os.open(
+        marker_fd = os.open(
             self.marker_name,
             os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o600,
-            dir_fd=self._dir_fd,
+            dir_fd=dir_fd,
         )
-        marker_stat = os.fstat(self._marker_fd)
+        self._marker_fd = marker_fd
+        marker_stat = os.fstat(marker_fd)
         if (not stat.S_ISREG(marker_stat.st_mode) or marker_stat.st_uid != os.geteuid()
                 or marker_stat.st_mode & 0o077 or marker_stat.st_nlink != 1):
             raise MobileExecutionHold("physical marker custody invalid")
@@ -260,25 +259,30 @@ class MobilePhysicalEffectLease:
 
     def _write_marker(self) -> None:
         raw = _canonical(self._marker_state)
-        if len(raw) > _MAX_MARKER or self._marker_fd is None or self._dir_fd is None:
+        marker_fd = self._marker_fd
+        dir_fd = self._dir_fd
+        if len(raw) > _MAX_MARKER or marker_fd is None or dir_fd is None:
             raise MobileExecutionHold("physical marker invalid")
-        os.ftruncate(self._marker_fd, 0)
-        os.lseek(self._marker_fd, 0, os.SEEK_SET)
-        _write_all(self._marker_fd, raw)
-        os.fsync(self._marker_fd)
-        os.fsync(self._dir_fd)
+        os.ftruncate(marker_fd, 0)
+        os.lseek(marker_fd, 0, os.SEEK_SET)
+        _write_all(marker_fd, raw)
+        os.fsync(marker_fd)
+        os.fsync(dir_fd)
         self._marker_raw = raw
         self.marker_sha256 = hashlib.sha256(raw).hexdigest()
 
     def _assert_owned(self) -> None:
-        if self._dir_fd is None or self._lock_fd is None or self._marker_fd is None:
+        dir_fd = self._dir_fd
+        lock_fd = self._lock_fd
+        marker_fd = self._marker_fd
+        if dir_fd is None or lock_fd is None or marker_fd is None:
             raise MobileExecutionHold("physical effect lock closed")
-        directory_stat = os.fstat(self._dir_fd)
+        directory_stat = os.fstat(dir_fd)
         directory_path_stat = os.stat(self.root, follow_symlinks=False)
-        lock_stat = os.fstat(self._lock_fd)
-        marker_stat = os.fstat(self._marker_fd)
-        lock_path_stat = os.stat(self.lock_name, dir_fd=self._dir_fd, follow_symlinks=False)
-        path_stat = os.stat(self.marker_name, dir_fd=self._dir_fd, follow_symlinks=False)
+        lock_stat = os.fstat(lock_fd)
+        marker_stat = os.fstat(marker_fd)
+        lock_path_stat = os.stat(self.lock_name, dir_fd=dir_fd, follow_symlinks=False)
+        marker_path_stat = os.stat(self.marker_name, dir_fd=dir_fd, follow_symlinks=False)
         if ((directory_stat.st_dev, directory_stat.st_ino) !=
                 (directory_path_stat.st_dev, directory_path_stat.st_ino)
                 or not stat.S_ISDIR(directory_stat.st_mode)
@@ -290,13 +294,13 @@ class MobilePhysicalEffectLease:
                 or not stat.S_ISREG(marker_stat.st_mode) or marker_stat.st_uid != os.geteuid()
                 or marker_stat.st_mode & 0o077 or marker_stat.st_nlink != 1
                 or (marker_stat.st_dev, marker_stat.st_ino) !=
-                   (path_stat.st_dev, path_stat.st_ino)):
+                   (marker_path_stat.st_dev, marker_path_stat.st_ino)):
             raise MobileExecutionHold("physical effect custody changed")
         try:
-            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise MobileExecutionHold("physical effect lock lost") from None
-        raw = os.pread(self._marker_fd, _MAX_MARKER + 1, 0)
+        raw = os.pread(marker_fd, _MAX_MARKER + 1, 0)
         if raw != self._marker_raw or hashlib.sha256(raw).hexdigest() != self.marker_sha256:
             raise MobileExecutionHold("physical effect marker changed")
 
@@ -316,14 +320,13 @@ class MobilePhysicalEffectLease:
             raise MobileExecutionHold("independent owner custody unavailable")
         return lease
 
-    def attest(self, target, identity, binding, owner_receipt_sha256) -> bool:
-        """Adapter for MobileHostLeaseCheck.owner_attest; never acquires a lock."""
+    def check_lock(self, lease: SlotLease, target: MobileTarget,
+                   identity: MobileAdmissionIdentity) -> bool:
+        """Adapter for MobilePhysicalLeaseCheck.effect_lock_check."""
         try:
-            if (target != self.target or identity != self.identity or binding != self.binding
-                    or owner_receipt_sha256 != self.ledger.owner_receipt_sha256
+            if (target != self.target or identity != self.identity or lease != self.lease
                     or self._closed or self._completed or self.lease_lost.is_set()):
                 return False
-            lease = self.lease
             self._assert_owned()
             self.ledger.validate_effect(lease)
             return self._owner_attests(lease)
@@ -343,11 +346,12 @@ class MobilePhysicalEffectLease:
             self._marker_state["state"] = "effect_may_have_started"
             self._marker_state["effect_started_at_ms"] = self._effect_started_at_ms
             self._write_marker()
-            self._heartbeat = threading.Thread(
+            heartbeat = threading.Thread(
                 target=self._renew_loop, name=f"mobile-slot-{self.binding.slot}-renew",
                 daemon=True,
             )
-            self._heartbeat.start()
+            self._heartbeat = heartbeat
+            heartbeat.start()
             return self.cancel_event
         except Exception:
             self._hold_uncertain()
@@ -364,7 +368,7 @@ class MobilePhysicalEffectLease:
                 renewed = self.ledger.renew(
                     current, duration_ms=self.lease_duration_ms
                 )
-                if slot_binding_from_lease(renewed) != self.binding:
+                if binding_from_lease(renewed) != self.binding:
                     raise MobileExecutionHold("physical slot binding changed")
                 self.ledger.validate_effect(renewed)
                 with self._lease_lock:
@@ -405,21 +409,26 @@ class MobilePhysicalEffectLease:
         self._closed = True
 
     def _remove_created_marker(self) -> None:
-        if self._marker_fd is None or self._dir_fd is None:
+        marker_fd = self._marker_fd
+        dir_fd = self._dir_fd
+        if marker_fd is None or dir_fd is None:
             return
         try:
-            current = os.stat(self.marker_name, dir_fd=self._dir_fd, follow_symlinks=False)
-            marker = os.fstat(self._marker_fd)
+            current = os.stat(self.marker_name, dir_fd=dir_fd, follow_symlinks=False)
+            marker = os.fstat(marker_fd)
             if (current.st_dev, current.st_ino) == (marker.st_dev, marker.st_ino):
-                os.unlink(self.marker_name, dir_fd=self._dir_fd)
-                os.fsync(self._dir_fd)
+                os.unlink(self.marker_name, dir_fd=dir_fd)
+                os.fsync(dir_fd)
         except OSError:
             pass
 
     def _remove_marker(self) -> None:
         self._assert_owned()
-        os.unlink(self.marker_name, dir_fd=self._dir_fd)
-        os.fsync(self._dir_fd)
+        dir_fd = self._dir_fd
+        if dir_fd is None:
+            raise MobileExecutionHold("physical marker directory closed")
+        os.unlink(self.marker_name, dir_fd=dir_fd)
+        os.fsync(dir_fd)
 
     def _hold_uncertain(self) -> None:
         self._stop_heartbeat()
@@ -469,14 +478,16 @@ class MobilePhysicalEffectLease:
         terminal: MobileTerminalObservation,
     ) -> None:
         now = self._now()
-        if (not isinstance(receipt, MobileTerminalPersistenceReceipt)
+        started_at_ms = self._effect_started_at_ms
+        if (started_at_ms is None
+                or not isinstance(receipt, MobileTerminalPersistenceReceipt)
                 or not _HEX32.fullmatch(receipt.journal_id)
                 or receipt.execution_id != self.execution_id
                 or receipt.target_sha256 != self.target_sha256
                 or receipt.slot_binding_sha256 != self.binding.sha256
                 or receipt.response_sha256 != terminal.response_sha256
                 or type(receipt.persisted_at_ms) is not int
-                or receipt.persisted_at_ms < self._effect_started_at_ms
+                or receipt.persisted_at_ms < started_at_ms
                 or receipt.persisted_at_ms > now + 2_500
                 or type(receipt.witness_generation) is not int
                 or receipt.witness_generation < 1
@@ -539,7 +550,6 @@ class MobilePhysicalEffectLease:
     def __enter__(self) -> "MobilePhysicalEffectLease":
         return self
 
-    def __exit__(self, exc_type, exc, traceback) -> bool:
+    def __exit__(self, exc_type, exc, traceback) -> None:
         if not self._closed and not self._completed:
             self.close()
-        return False
