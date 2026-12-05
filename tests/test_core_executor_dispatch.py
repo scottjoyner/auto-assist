@@ -147,3 +147,19 @@ def test_fresh_delivery_fence_withholds_core_completion(fault):
         wait_until_idle(e)
         assert called==[True] and not state.completed
     finally:e.stop()
+
+def test_projection_loader_cancellation_prevents_token_issue():
+    alias="local/inkling-2-mini"
+    projection=projected(alias)
+    cancelled=threading.Event()
+    def load():
+        cancelled.set()
+        return projection
+    def forbidden(*args,**kwargs):
+        pytest.fail("side effect after cancellation")
+    dispatch=CoreExecutorDispatch(forbidden,forbidden,forbidden,forbidden,
+                                  projection_loader=load)
+    with pytest.raises(PermissionError,match="cancelled"):
+        dispatch(alias=alias,request="Review",task_id="task1",claim_id="claim1",
+                 agent_id="agent1",projection=projection,task_family="engineering",
+                 cancel_event=cancelled,neo_factory=forbidden,wall_seconds=10)
