@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
+import stat
 import json
 import os
 from pathlib import Path
@@ -127,6 +129,35 @@ def _tailnet_identity(request: Request) -> tuple[str, str] | None:
     return login, display_name
 
 
+def _require_evidence_peer(request: Request) -> None:
+    """The evidence lane must originate at an explicitly provisioned proxy peer."""
+    configured = os.getenv("KIPNERTER_EVIDENCE_PROXY_PEERS", "").strip()
+    if not configured:
+        state = Path(os.getenv("ASSISTX_FLEET_STATE_DIR", "/app/fleet-state"))
+        try:
+            path = state / "kipnerter-evidence-proxy-peers.txt"
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as handle:
+                metadata = os.fstat(handle.fileno())
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o022:
+                    raise ValueError("unsafe evidence peer configuration")
+                if not 1 <= metadata.st_size <= 4096:
+                    raise ValueError("invalid evidence peer configuration size")
+                raw = handle.read(4097)
+                if len(raw) > 4096:
+                    raise ValueError("oversized evidence peer configuration")
+                configured = raw.decode("utf-8")
+        except (OSError, ValueError):
+            configured = ""
+    try:
+        peers = {ipaddress.ip_address(v.strip()) for v in configured.replace("\n", ",").split(",") if v.strip()}
+        observed = ipaddress.ip_address(request.client.host) if request.client else None
+    except ValueError:
+        peers, observed = set(), None
+    if observed not in peers or not peers:
+        raise HTTPException(status_code=403, detail={"error": "evidence_proxy_peer_required"})
+
+
 def _account_id(login: str) -> str:
     digest = hashlib.sha256(login.strip().lower().encode("utf-8")).hexdigest()[:24]
     return f"tailscale:{digest}"
@@ -186,6 +217,12 @@ def _mobile_agent_failure_code(result: dict[str, Any]) -> str:
     )
     if any(marker in diagnostic for marker in projection_markers):
         return "runtime_projection_unavailable"
+    if result.get("error") == "executor_task_token_missing" or any(marker in diagnostic for marker in (
+        "executor_task_token_missing", "invalid executor bootstrap token",
+        "executor token must contain three segments", "executor token expired",
+        "executor token invalid", "invalid executor token",
+    )):
+        return "executor_authentication_failed"
     return str(result.get("error") or "hermes_execution_failed")[:240]
 
 
@@ -223,6 +260,38 @@ def _sse_chunks(output: str, model: str, session_id: str, chunk_size: int = 256)
 
 
 
+_DEFAULT_MOBILE_HANDLE_SECRET_FILE = "/run/secrets/kipnerter_mobile_model_handle"
+
+
+def _configured_mobile_handle_secret() -> str:
+    """Use explicit environment configuration or a private mounted secret file.
+
+    Do not create or rotate a key on read. Missing, insecure, or malformed
+    files leave model handles unavailable rather than minting unstable IDs.
+    """
+    configured = os.getenv("KIPNERTER_MOBILE_MODEL_HANDLE_SECRET", "").strip()
+    if configured:
+        return configured
+    path = os.getenv("KIPNERTER_MOBILE_MODEL_HANDLE_SECRET_FILE", _DEFAULT_MOBILE_HANDLE_SECRET_FILE).strip()
+    if not path or not os.path.isabs(path):
+        return ""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as handle:
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+                return ""
+            if not 1 <= metadata.st_size <= 4096:
+                return ""
+            raw = handle.read(4097)
+            if len(raw) > 4096:
+                return ""
+            secret = raw.decode("utf-8").strip()
+            return secret if len(secret) >= 32 and not any(ch.isspace() or ord(ch) < 33 for ch in secret) else ""
+    except (OSError, UnicodeError):
+        return ""
+
+
 def _mobile_model_handle(
     model: dict[str, Any],
     *,
@@ -243,7 +312,7 @@ def _mobile_model_handle(
     handle_secret = (
         secret
         if secret is not None
-        else os.getenv("KIPNERTER_MOBILE_MODEL_HANDLE_SECRET", "")
+        else _configured_mobile_handle_secret()
     ).strip()
     if not handle_secret:
         return None
@@ -253,6 +322,16 @@ def _mobile_model_handle(
         hashlib.sha256,
     ).hexdigest()[:32]
     return f"model:v1:{digest}"
+
+
+def _mobile_model_display_name(value: Any) -> str:
+    # Artifact aliases sometimes originate from a local filename rather than
+    # a presentation label. Never disclose the parent directory to a phone.
+    name = str(value or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(ch for ch in name if ch.isprintable()).strip()
+    if name.lower().endswith(".gguf"):
+        name = name[:-5].strip()
+    return name[:160] if name not in {"", ".", ".."} else "Fleet model"
 
 
 def _sanitize_runtime_projection_for_mobile(
@@ -328,7 +407,7 @@ def _sanitize_runtime_projection_for_mobile(
                 # artifact identity. If an older/incomplete record slips through,
                 # keep aggregate visibility but do not mint an unstable handle.
                 continue
-            display_name = str(model.get("alias") or "").strip()
+            display_name = _mobile_model_display_name(model.get("alias"))
             if not display_name:
                 continue
             accumulator = model_accumulators.setdefault(
@@ -489,7 +568,7 @@ def _resolve_mobile_model_handle(
             matches.append(
                 {
                     "artifact_fingerprint": fingerprint,
-                    "display_name": str(model.get("alias") or "").strip(),
+                    "display_name": _mobile_model_display_name(model.get("alias")),
                     "capabilities": {
                         str(value)
                         for value in (model.get("capabilities") or [])
@@ -531,6 +610,16 @@ def _mobile_router_config() -> tuple[str, str]:
     if not base_url or not token:
         raise RuntimeError("mobile fleet-model router is not configured")
     return base_url, token
+
+
+def _mobile_router_failure(status_code: int) -> HTTPException:
+    """Distinguish upstream authority and deadline failures without exposing details."""
+    code = {
+        401: "fleet_model_authority_unavailable",
+        403: "fleet_model_authority_unavailable",
+        504: "fleet_model_deadline_exceeded",
+    }.get(status_code, "fleet_model_unavailable")
+    return HTTPException(status_code=503, detail={"error": code})
 
 
 def _mobile_model_router_payload(
@@ -618,7 +707,10 @@ async def _sanitized_router_stream(
         await client.aclose()
 
 
-def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..., str]) -> None:
+def register_mobile_agent_routes(
+    router: APIRouter, auth_dependency: Callable[..., str],
+    *, fleet_evidence_factory: Callable[..., Any] | None = None,
+) -> None:
     def mobile_auth(
         request: Request,
         credentials: HTTPBasicCredentials | None = Depends(_mobile_security),
@@ -663,6 +755,126 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             "session_expires_at": None,
         }
 
+    def trace_surface_enabled(*, receipts=False):
+        if (os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") != "1"
+                or (receipts and os.getenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS", "0") != "1")):
+            raise HTTPException(status_code=404, detail="Trace surface unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+
+    def trace_identity(request: Request):
+        try:
+            _require_evidence_peer(request)
+            return _tailnet_identity(request)
+        except HTTPException as exc:
+            # Never cache identity failures from this privileged surface.
+            raise HTTPException(status_code=exc.status_code, detail="Trace access denied",
+                                headers={"Cache-Control": "private, no-store"}) from None
+
+    def trace_operator_account(request: Request) -> str:
+        # Fleet-wide metadata is a separate privileged scope, not implied by
+        # permission to chat. The deployment must explicitly grant this scope.
+        trace_surface_enabled()
+        identity = trace_identity(request)
+        allowed = {item.strip().lower() for item in
+                   os.getenv("KIPNERTER_TRACE_OPERATOR_LOGINS", "").split(",")
+                   if item.strip()}
+        if identity is None or identity[0].strip().lower() not in allowed:
+            raise HTTPException(status_code=403, detail="Trace operator access required",
+                                headers={"Cache-Control": "private, no-store"})
+        return _account_id(identity[0])
+
+    @router.get("/api/v1/traces", tags=["kipnerter-mobile"])
+    def mobile_trace_index(request: Request):
+        from .mobile_trace_projection import read_index
+        account = trace_operator_account(request)
+        try:
+            result = read_index(account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Trace index unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        if trace_operator_account(request) != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed",
+                                headers={"Cache-Control": "private, no-store"})
+        return JSONResponse(content=result, headers={"Cache-Control": "private, no-store"})
+
+    @router.get("/api/v1/traces/timeline", tags=["kipnerter-mobile"])
+    def mobile_trace_timeline(request: Request, correlation_id: str):
+        from .mobile_trace_projection import read_timeline, valid_id
+        account = trace_operator_account(request)
+        if not valid_id(correlation_id):
+            raise HTTPException(status_code=422, detail="Invalid trace identifier",
+                                headers={"Cache-Control": "private, no-store"})
+        try:
+            result = read_timeline(correlation_id, account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Trace timeline unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        if trace_operator_account(request) != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed",
+                                headers={"Cache-Control": "private, no-store"})
+        if result is None:
+            raise HTTPException(status_code=404, detail="Trace unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        return JSONResponse(content=result, headers={"Cache-Control": "private, no-store"})
+
+    @router.get("/api/v1/traces/execution-accounting", tags=["kipnerter-mobile"])
+    def mobile_execution_accounting(request: Request):
+        from .execution_receipt_selection import read_selected, parse_selection
+        no_cache = {"Cache-Control": "private, no-store"}
+
+        def authorize():
+            if os.getenv("KIPNERTER_EXECUTION_ACCOUNTING_ENABLED", "0") != "1":
+                raise HTTPException(status_code=404, detail="Execution accounting unavailable", headers=no_cache)
+            # Direct receipt access has its own independent enable switch.
+            trace_surface_enabled(receipts=True)
+            return trace_operator_account(request)
+
+        account = authorize()
+        try:
+            pairs = list(request.query_params.multi_items())
+            if len(pairs) > 2 or len({key for key, _ in pairs}) != len(pairs):
+                raise ValueError("invalid selection")
+            values = dict(pairs)
+            if set(values) - {"mobile_ids", "specialist_ids"}:
+                raise ValueError("invalid selection")
+            mobile, specialist = parse_selection(values.get("mobile_ids", ""), values.get("specialist_ids", ""))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid accounting selection", headers=no_cache) from None
+        try:
+            result = read_selected(account, mobile, specialist)
+        except Exception:
+            # Missing, foreign, malformed or unavailable graph data share one
+            # response; never disclose which selected ID belongs to another user.
+            if authorize() != account:
+                raise HTTPException(status_code=403, detail="Trace identity changed", headers=no_cache)
+            raise HTTPException(status_code=503, detail="Execution accounting unavailable", headers=no_cache) from None
+        if authorize() != account:
+            raise HTTPException(status_code=403, detail="Trace identity changed", headers=no_cache)
+        return JSONResponse(content=result, headers=no_cache)
+
+    @router.get("/api/v1/model/inference-receipt", tags=["kipnerter-mobile"])
+    def mobile_inference_receipt(request: Request, request_id: str):
+        trace_surface_enabled(receipts=True)
+        from . import mobile_inference_receipts as receipts
+        identity = trace_identity(request)
+        no_cache = {"Cache-Control": "private, no-store"}
+        if identity is None:
+            raise HTTPException(status_code=403, detail="Account access required", headers=no_cache)
+        account = _account_id(identity[0])
+        if not receipts.valid_request_id(request_id):
+            raise HTTPException(status_code=422, detail="Invalid request identifier", headers=no_cache)
+        try:
+            result = receipts.read(request_id, account)
+        except Exception:
+            raise HTTPException(status_code=503, detail="Receipt unavailable", headers=no_cache)
+        trace_surface_enabled(receipts=True)
+        confirmed = trace_identity(request)
+        if confirmed is None or _account_id(confirmed[0]) != account:
+            raise HTTPException(status_code=403, detail="Identity changed", headers=no_cache)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Receipt unavailable", headers=no_cache)
+        return JSONResponse(content=result, headers=no_cache)
+
     @router.get("/api/v1/runtime/catalog", tags=["kipnerter-mobile"])
     def mobile_runtime_catalog(
         request: Request,
@@ -697,7 +909,7 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
         request: Request,
         user: str = Depends(mobile_auth),
     ):
-        _tailnet_identity(request)
+        identity = _tailnet_identity(request)
 
         try:
             projection = _current_runtime_projection()
@@ -725,11 +937,58 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             ) from exc
 
         mobile_request_id = f"kmr:{uuid.uuid4().hex}"
+        receipt_account = None
+        if (not body.stream and identity is not None
+                and os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") == "1"
+                and os.getenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS", "") == "1"):
+            _require_evidence_peer(request)
+            from . import mobile_inference_receipts as receipts
+            receipt_account = _account_id(identity[0])
+            try:
+                await asyncio.to_thread(receipts.start, mobile_request_id, receipt_account, body.model_handle)
+            except Exception:
+                raise HTTPException(status_code=503, detail={"error": "receipt_start_unavailable"},
+                                    headers={"Cache-Control": "no-store"})
+
+        async def finish_receipt(decoded=None):
+            if receipt_account is None:
+                return "not_recorded"
+            from . import mobile_inference_receipts as receipts
+            try:
+                attribution = None
+                if isinstance(decoded, dict) and isinstance(resolved.get("artifact_fingerprint"), str):
+                    attribution = receipts.validated_attribution(
+                        decoded.get("mobile_execution_attribution"), mobile_request_id,
+                        body.model_handle, resolved["artifact_fingerprint"])
+                    if attribution is not None and decoded.get("model") != attribution["provider_model"]:
+                        attribution = None
+                if attribution is not None:
+                    return await asyncio.to_thread(receipts.finish, mobile_request_id, receipt_account,
+                                                   decoded, attribution=attribution)
+                return await asyncio.to_thread(receipts.finish, mobile_request_id, receipt_account, decoded)
+            except Exception:
+                # Never turn a delivered completion into an automatic retry.
+                return "unavailable"
+
+        async def confirm_receipt_identity():
+            if receipt_account is None:
+                return
+            try:
+                trace_surface_enabled(receipts=True)
+                confirmed = trace_identity(request)
+                if confirmed is None or _account_id(confirmed[0]) != receipt_account:
+                    raise HTTPException(status_code=403, detail="Inference identity changed",
+                                        headers={"Cache-Control": "private, no-store"})
+            except HTTPException:
+                await finish_receipt()
+                raise
+
         payload = _mobile_model_router_payload(
             body,
             resolved,
             mobile_request_id=mobile_request_id,
         )
+        await confirm_receipt_identity()
         response_headers = {
             "Cache-Control": "no-store",
             "X-Kipnerter-Model-Authority": "assistx-runtime-projection",
@@ -748,22 +1007,33 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
                 response = await client.post(endpoint, headers=headers, json=payload)
             except httpx.HTTPError as exc:
                 await client.aclose()
+                await finish_receipt()
                 raise HTTPException(
                     status_code=503,
                     detail={"error": "fleet_model_unavailable"},
                 ) from exc
             try:
                 if response.status_code >= 400:
-                    raise HTTPException(
-                        status_code=503,
-                        detail={"error": "fleet_model_unavailable"},
-                    )
-                decoded = response.json()
+                    await finish_receipt()
+                    raise _mobile_router_failure(response.status_code)
+                try:
+                    decoded = response.json()
+                except ValueError:
+                    decoded = None
                 if not isinstance(decoded, dict):
+                    await finish_receipt()
                     raise HTTPException(
                         status_code=502,
                         detail={"error": "invalid_fleet_model_response"},
                     )
+                response_headers["X-Kipnerter-Trace-Receipt"] = await finish_receipt(decoded)
+                # Do not publish the completion to an account revoked during execution.
+                if receipt_account is not None:
+                    trace_surface_enabled(receipts=True)
+                    confirmed = trace_identity(request)
+                    if confirmed is None or _account_id(confirmed[0]) != receipt_account:
+                        raise HTTPException(status_code=403, detail="Inference identity changed",
+                                            headers={"Cache-Control": "private, no-store"})
                 return JSONResponse(
                     content=_sanitize_router_completion(
                         decoded,
@@ -792,10 +1062,7 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             await response.aread()
             await stream_context.__aexit__(None, None, None)
             await client.aclose()
-            raise HTTPException(
-                status_code=503,
-                detail={"error": "fleet_model_unavailable"},
-            )
+            raise _mobile_router_failure(response.status_code)
         return StreamingResponse(
             _sanitized_router_stream(
                 response,
@@ -805,6 +1072,20 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             ),
             media_type="text/event-stream",
             headers=response_headers,
+        )
+
+    @router.get("/api/v1/agent/capabilities", tags=["kipnerter-mobile"])
+    def mobile_agent_capabilities(
+        request: Request,
+        user: str = Depends(mobile_auth),
+    ):
+        if _tailnet_identity(request) is None:
+            raise HTTPException(status_code=403, detail={"error": "tailnet_identity_required"})
+        _require_evidence_peer(request)
+        from .mobile_agent_evidence import capability_profile
+        return JSONResponse(
+            content=capability_profile(evidence_configured=fleet_evidence_factory is not None),
+            headers={"Cache-Control": "no-store"},
         )
 
     @router.post("/api/v1/agent/chat/completions", tags=["kipnerter-mobile"])
@@ -819,6 +1100,69 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
         # enforce the optional Kipnerter login allowlist here as well. Basic
         # auth remains available as an explicit legacy operator fallback.
         _tailnet_identity(request)
+
+        # Only the explicitly allowlisted Tailnet identity can access the
+        # aggregate fleet tool. Legacy Basic and generic chat remain unchanged.
+        from .mobile_agent_evidence import (
+            is_fleet_status, fleet_status, render_fleet_status,
+            is_inference_status, inference_status, render_inference_status,
+            is_gateway_status, gateway_health, render_gateway_health,
+            is_workflow_status, workflow_status, render_workflow_status,
+            is_handbook_query, render_handbook,
+        )
+        fleet_intent = is_fleet_status(body.messages)
+        inference_intent = is_inference_status(body.messages)
+        gateway_intent = is_gateway_status(body.messages)
+        workflow_intent = is_workflow_status(body.messages)
+        handbook_intent = is_handbook_query(body.messages)
+        if fleet_evidence_factory is not None and (fleet_intent or inference_intent or gateway_intent or workflow_intent or handbook_intent):
+            if _tailnet_identity(request) is None:
+                raise HTTPException(status_code=403, detail={"error": "tailnet_identity_required"})
+            _require_evidence_peer(request)
+            try:
+                if fleet_intent:
+                    evidence = await asyncio.to_thread(fleet_status, fleet_evidence_factory)
+                    output = render_fleet_status(evidence)
+                elif inference_intent:
+                    projection = await asyncio.to_thread(_current_runtime_projection)
+                    output = render_inference_status(inference_status(projection))
+                elif workflow_intent:
+                    evidence = await asyncio.to_thread(workflow_status, fleet_evidence_factory)
+                    output = render_workflow_status(evidence)
+                elif handbook_intent:
+                    output = render_handbook(body.messages)
+                else:
+                    evidence = await asyncio.to_thread(gateway_health, os.getenv("AUTO_ROUTER_BASE_URL", ""))
+                    output = render_gateway_health(evidence)
+            except Exception:
+                raise HTTPException(status_code=503, detail={"error": "fleet_evidence_unavailable"}) from None
+            session_id = f"fleet-evidence:{uuid.uuid4().hex}"
+            response_model = "kipnerter-agent-v1"
+            headers = {
+                "X-Kipnerter-Agent-Executor": "fleet-evidence",
+                "X-Hermes-Session-Id": session_id,
+                "Cache-Control": "no-store",
+            }
+            if not body.stream:
+                return JSONResponse(content=_openai_response(output, response_model, session_id), headers=headers)
+            return StreamingResponse(_sse_chunks(output, response_model, session_id),
+                                     media_type="text/event-stream", headers=headers)
+
+        # The mobile route must respect the same runtime admission view it
+        # publishes to clients. Do not start Hermes when no agent runtime is
+        # admitted, and never interpret catalog failure as permission to run.
+        try:
+            catalog = await asyncio.to_thread(_mobile_runtime_catalog)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "runtime_projection_unavailable", "executor": "hermes"},
+            ) from exc
+        if catalog.get("agent_auto_available") is not True:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "agent_runtime_unavailable", "executor": "hermes"},
+            )
 
         prompt = _prompt_from_messages(body.messages)
         model_override = _requested_hermes_model(body.model)
