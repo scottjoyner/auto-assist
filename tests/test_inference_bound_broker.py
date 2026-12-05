@@ -19,7 +19,7 @@ CONSUME = "synthetic-consume-credential-for-tests"
 def setup(recoverable, change=None):
     ledger, token, grant, binding, witness, _ = recoverable
     calls = []
-    state = dict(active=True, task_id=grant.task_id, claim_id=grant.claim_id,
+    state = dict(active=True, status="RUNNING", task_id=grant.task_id, claim_id=grant.claim_id,
                  agent_id=grant.agent_id, owner_issuer=grant.owner_issuer,
                  owner_subject=grant.owner_subject, projection_generation=grant.projection_generation,
                  lease_expires_at_ts=grant.expires_at_ms, projection_expires_at_ts=grant.expires_at_ms)
@@ -144,3 +144,24 @@ def test_sqlite_failure_during_consumption_is_hold(recoverable, monkeypatch):
     monkeypatch.setattr(ledger, "_transaction", unavailable)
     assert send(client, body, "consume").status_code == 503
     assert state(recoverable) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("when,expected",[(1,(0,0,0)),(2,(1,0,1)),(3,(1,0,1)),(4,(1,1,2))])
+def test_pause_at_each_broker_boundary_retains_durable_spend(recoverable,when,expected):
+    def pause(row,count):
+        if count>=when:
+            row["status"]="PAUSING"
+    client,body,_=setup(recoverable,pause)
+    first=send(client,body)
+    if when<=2:
+        assert first.status_code==409
+    else:
+        assert first.status_code==200
+        assert send(client,body,"consume").status_code==409
+    assert state(recoverable)==expected
+
+
+def test_missing_status_cannot_authorize_new_bound_attempt(recoverable):
+    client,body,_=setup(recoverable,lambda row,_:row.pop("status"))
+    assert send(client,body).status_code==409
+    assert state(recoverable)==(0,0,0)
