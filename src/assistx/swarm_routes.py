@@ -28,6 +28,7 @@ from .swarm_core import (
     record_event,
     record_trace_event,
     record_trace_from_envelope,
+    trace_occurrence_ms,
     release_expired_task_leases,
     set_task_lease,
     upsert_model_endpoint,
@@ -200,6 +201,9 @@ def api_events(body: EventEnvelopeIn, user: str = Depends(_default_auth)):
     # fields (event_id, source_service, idempotency_key, ...); project only the
     # canonical subset so the strict envelope (extra="forbid") accepts it.
     try:
+        if not body.event_id.strip():
+            raise ValueError("canonical event id required")
+        trace_occurrence_ms(body.occurred_at)
         envelope = EventEnvelope.model_validate(
             {
                 "schema_version": body.schema_version,
@@ -222,18 +226,15 @@ def api_events(body: EventEnvelopeIn, user: str = Depends(_default_auth)):
         result = record_event(neo, body.model_dump())
         try:
             record_trace_from_envelope(
-                neo,
-                envelope,
-                source=body.source_repo,
-                source_event_id=body.event_id,
+                neo, envelope, source=body.source_repo,
+                source_event_id=str(result["event_id"]),
             )
-        except Exception as trace_exc:
-            logger.warning(
-                "trace recording skipped for %s: %s",
-                envelope.correlation_id,
-                trace_exc,
-            )
+        except Exception:
+            logger.warning("canonical event trace projection failed")
+            raise HTTPException(status_code=503, detail="Event trace projection unavailable")
         return result
+    except HTTPException:
+        raise
     except EventValidationError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except EventConflictError as e:

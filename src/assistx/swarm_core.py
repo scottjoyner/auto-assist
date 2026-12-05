@@ -996,6 +996,32 @@ TRACE_STATE_ORDER = [
 ]
 
 
+def trace_event_identity(source_event_id: str, source: str) -> str:
+    """Stable identity for the accepted canonical event, not its delivery attempt."""
+    if not isinstance(source_event_id, str) or not source_event_id.strip():
+        raise EventValidationError("canonical event id is required")
+    return f"trace:{uuid.uuid5(uuid.NAMESPACE_URL, f'assistx:trace:{source}:{source_event_id}').hex}"
+
+
+def trace_occurrence_ms(value: str | datetime) -> int:
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("timezone required")
+        return int(parsed.timestamp() * 1000)
+    except (TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
+        raise EventValidationError("invalid timezone-aware event occurrence") from exc
+
+
+def validate_trace_links(links: List[Dict[str, Any]]) -> None:
+    """Reject invalid dynamic Cypher identifiers before persisting an event."""
+    for link in links:
+        rel = str(link.get("rel") or "FOR_TASK").upper()
+        target_type = str(link.get("target_type") or "Task")
+        if rel not in EVENT_LINK_TARGETS or target_type not in EVENT_LINK_TARGETS[rel]:
+            raise EventValidationError("unsupported trace link relationship/target pair")
+
+
 def record_route_decision_trace(
     neo: Neo4jClient,
     event: Dict[str, Any],
@@ -1012,7 +1038,11 @@ def record_route_decision_trace(
         task_id=str(payload.get("task_id") or "").strip() or None,
         dispatch_id=str(payload.get("dispatch_id") or "").strip() or None,
         route_id=str(payload.get("route_id") or "").strip() or None,
+        assignment_id=str(payload.get("assignment_id") or "").strip() or None,
         payload=payload,
+        links=event.get("links") if isinstance(event.get("links"), list) else None,
+        source_event_id=str(event["event_id"]) if event.get("event_id") else None,
+        occurred_at_ms=trace_occurrence_ms(event["occurred_at"]) if event.get("occurred_at") else None,
     )
 
 
@@ -1030,6 +1060,7 @@ def record_trace_event(
     links: Optional[List[Dict[str, Any]]] = None,
     source_event_id: Optional[str] = None,
     occurred_at: Optional[datetime] = None,
+    occurred_at_ms: Optional[int] = None,
 ) -> str:
     """Persist a ``(:TraceEvent)`` and wire it into its ``(:TraceGroup)``.
 
@@ -1043,19 +1074,13 @@ def record_trace_event(
     ``TraceGroup.current_state`` is recomputed from the latest event in the
     group so the control plane always reflects the most recent observation.
     """
-    # Events arriving through the durable outbox need a stable trace identity.
-    # A retry/replay must MERGE the original TraceEvent, not manufacture another
-    # random event under the same correlation group.
-    if source_event_id:
-        stable_key = f"assistx:trace:{source}:{source_event_id}"
-        event_id = f"trace:{uuid.uuid5(uuid.NAMESPACE_URL, stable_key).hex}"
-    else:
-        event_id = f"trace:{correlation_id}:{event_type}:{uuid.uuid4().hex[:12]}"
+    if occurred_at is not None:
+        stamp = trace_occurrence_ms(occurred_at)
+        if occurred_at_ms is not None and occurred_at_ms != stamp:
+            raise EventValidationError("conflicting occurrence timestamps")
+        occurred_at_ms = stamp
+    event_id = trace_event_identity(source_event_id, source) if source_event_id is not None else f"trace:{correlation_id}:{event_type}:{uuid.uuid4().hex[:12]}"
     payload_json = _json_dumps(payload or {})
-    event_ts = occurred_at or datetime.now(timezone.utc)
-    if event_ts.tzinfo is None:
-        event_ts = event_ts.replace(tzinfo=timezone.utc)
-    event_ts_ms = int(event_ts.timestamp() * 1000)
 
     # Derive explicit links from the scalar ids when the caller supplied them
     # without a structured link list.
@@ -1069,125 +1094,94 @@ def record_trace_event(
     if assignment_id and not any(l.get("target_type") == "Assignment" for l in resolved_links):
         resolved_links.append({"rel": "FOR_ASSIGNMENT", "target_type": "Assignment", "target_id": assignment_id})
 
-    # Validate all dynamic Cypher identifiers before opening a database session.
-    # Relationship types and labels are not parameterizable in Cypher, so only
-    # contract-approved pairs may reach the query construction below.
-    for link in resolved_links:
-        rel = str(link.get("rel") or "FOR_TASK").upper()
-        target_type = str(link.get("target_type") or "Task")
-        if rel not in EVENT_LINK_TARGETS or target_type not in EVENT_LINK_TARGETS[rel]:
-            raise EventValidationError("unsupported trace link relationship/target pair")
+    validate_trace_links(resolved_links)
 
     with neo._session() as s:
-        result = s.run(
-            """
-            MERGE (t:TraceEvent {event_id:$event_id})
-            ON CREATE SET
-                t.created_at=datetime(),
-                t.created_at_ts=timestamp(),
-                t.correlation_id=$correlation_id,
-                t.event_type=$event_type,
-                t.source=$source,
-                t.source_event_id=$source_event_id,
-                t.task_id=$task_id,
-                t.dispatch_id=$dispatch_id,
-                t.route_id=$route_id,
-                t.assignment_id=$assignment_id,
-                t.payload_json=$payload_json,
-                t.ts=$event_ts,
-                t.ts_ms=$event_ts_ms
-            RETURN t.correlation_id AS correlation_id,
-                   t.event_type AS event_type,
-                   t.source AS source,
-                   t.source_event_id AS source_event_id,
-                   t.payload_json AS payload_json
-            """,
-            {
-                "event_id": event_id,
-                "correlation_id": correlation_id,
-                "event_type": event_type,
-                "source": source,
-                "source_event_id": source_event_id,
-                "event_ts": event_ts,
-                "event_ts_ms": event_ts_ms,
-                "task_id": task_id,
-                "dispatch_id": dispatch_id,
-                "route_id": route_id,
-                "assignment_id": assignment_id,
-                "payload_json": payload_json,
-            },
-        )
-        trace = result.single()
-        if (
-            not trace
-            or trace["correlation_id"] != correlation_id
-            or trace["event_type"] != event_type
-            or trace["source"] != source
-            or trace["source_event_id"] != source_event_id
-            or trace["payload_json"] != payload_json
-        ):
-            raise ValueError("stable trace event identity conflicts with existing content")
-
-        # Link to the domain nodes this event is about.
-        for link in resolved_links:
-            rel = str(link.get("rel") or "FOR_TASK").upper()
-            target_type = str(link.get("target_type") or "Task")
-            target_id = str(link.get("target_id") or "")
-            if rel not in EVENT_LINK_TARGETS or target_type not in EVENT_LINK_TARGETS[rel]:
-                raise EventValidationError("unsupported trace link relationship/target pair")
-            if not target_id:
-                continue
-            s.run(
-                f"""
-                MATCH (t:TraceEvent {{event_id:$event_id}})
-                MERGE (n:{target_type} {{id:$target_id}})
-                MERGE (t)-[:{rel}]->(n)
+        with s.begin_transaction() as tx:
+            # Acquire the correlation-group write lock before any event writes.
+            # Concurrent events in the same group serialize state recomputation.
+            tx.run(
+                """
+                MERGE (g:TraceGroup {correlation_id:$correlation_id})
+                ON CREATE SET g.created_at=datetime(), g.created_at_ts=timestamp()
+                SET g.updated_at=datetime(), g.updated_at_ts=timestamp()
                 """,
-                {"event_id": event_id, "target_id": target_id},
+                {"correlation_id": correlation_id},
             ).consume()
-
-        # Link to correlation group and recompute current_state from the latest
-        # event in the group.
-        s.run(
-            """
-            MERGE (g:TraceGroup {correlation_id:$correlation_id})
-            ON CREATE SET g.created_at=datetime(), g.created_at_ts=timestamp()
-            SET g.updated_at=datetime(), g.updated_at_ts=timestamp()
-            WITH g
-            MATCH (t:TraceEvent {event_id:$event_id})
-            MERGE (g)-[:HAS_EVENT]->(t)
-            """,
-            {"event_id": event_id, "correlation_id": correlation_id},
-        ).consume()
-        s.run(
-            """
-            MATCH (g:TraceGroup {correlation_id:$correlation_id})-[:HAS_EVENT]->(t:TraceEvent)
-            WITH g, t ORDER BY t.ts_ms DESC
-            WITH g, collect(t.event_type) AS types
-            CALL apoc.do.when(
-              size(types) > 0,
-              'SET g.current_state = CASE types[0]
-                 WHEN "assignment.completed" THEN "completed"
-                 WHEN "assignment.failed" THEN "failed"
-                 WHEN "route.blocked" THEN "blocked"
-                 WHEN "assignment.expired" THEN "expired"
-                 WHEN "assignment.released" THEN "pending_assignment"
-                 WHEN "assignment.heartbeat" THEN "running"
-                 WHEN "assignment.claimed" THEN "running"
-                 WHEN "route.selected" THEN "pending_assignment"
-                 WHEN "router.route_decision" THEN "pending_assignment"
-                 WHEN "dispatch.accepted" THEN "pending_route"
-                 WHEN "voice.auth.rejected" THEN "rejected"
-                 WHEN "dispatch.rejected" THEN "rejected"
-                 WHEN "assignment.requested" THEN "pending_assignment"
-                 ELSE "pending" END,
-              g.current_state)',
-              '',
-              {g:g, types:types}) YIELD value
-            RETURN value
-            """,
-            {"correlation_id": correlation_id},
-        ).consume() if _has_apoc(neo) else _update_trace_state_inline(neo, correlation_id)
+            identity = tx.run(
+                """
+                MERGE (t:TraceEvent {event_id:$event_id})
+                ON CREATE SET t.created_at=datetime(), t.created_at_ts=timestamp(),
+                    t.correlation_id=$correlation_id, t.event_type=$event_type,
+                    t.source=$source, t.task_id=$task_id, t.dispatch_id=$dispatch_id,
+                    t.route_id=$route_id, t.assignment_id=$assignment_id,
+                    t.payload_json=$payload_json, t.source_event_id=$source_event_id,
+                    t.ts=datetime({epochMillis:coalesce($occurred_at_ms,timestamp())}),
+                    t.ts_ms=coalesce($occurred_at_ms,timestamp())
+                RETURN t.source_event_id AS source_event_id, t.correlation_id AS correlation_id,
+                       t.event_type AS event_type, t.source AS source,
+                       t.payload_json AS payload_json, t.ts_ms AS ts_ms
+                """,
+                {"event_id": event_id, "correlation_id": correlation_id,
+                 "event_type": event_type, "source": source, "task_id": task_id,
+                 "dispatch_id": dispatch_id, "route_id": route_id,
+                 "assignment_id": assignment_id, "payload_json": payload_json,
+                 "source_event_id": source_event_id, "occurred_at_ms": occurred_at_ms},
+            ).single()
+            if identity is None:
+                raise EventConflictError("trace identity missing")
+            if source_event_id is not None:
+                expected = {"source_event_id": source_event_id, "correlation_id": correlation_id,
+                            "event_type": event_type, "source": source, "payload_json": payload_json}
+                if any(identity[k] != v for k, v in expected.items()) or (
+                    occurred_at_ms is not None and identity["ts_ms"] != occurred_at_ms
+                ):
+                    raise EventConflictError("trace identity conflicts with accepted event")
+            for link in resolved_links:
+                rel = str(link.get("rel") or "FOR_TASK").upper()
+                target_type = str(link.get("target_type") or "Task")
+                target_id = str(link.get("target_id") or "")
+                if not target_id:
+                    continue
+                tx.run(
+                    f"""
+                    MATCH (t:TraceEvent {{event_id:$event_id}})
+                    MERGE (n:{target_type} {{id:$target_id}})
+                    MERGE (t)-[:{rel}]->(n)
+                    """,
+                    {"event_id": event_id, "target_id": target_id},
+                ).consume()
+            tx.run(
+                """
+                MATCH (g:TraceGroup {correlation_id:$correlation_id})
+                MATCH (t:TraceEvent {event_id:$event_id})
+                MERGE (g)-[:HAS_EVENT]->(t)
+                """,
+                {"event_id": event_id, "correlation_id": correlation_id},
+            ).consume()
+            tx.run(
+                """
+                MATCH (g:TraceGroup {correlation_id:$correlation_id})-[:HAS_EVENT]->(t:TraceEvent)
+                WITH g, t ORDER BY t.ts_ms DESC, t.event_id DESC LIMIT 1
+                SET g.current_state=CASE t.event_type
+                    WHEN "assignment.completed" THEN "completed"
+                    WHEN "assignment.failed" THEN "failed"
+                    WHEN "route.blocked" THEN "blocked"
+                    WHEN "assignment.expired" THEN "expired"
+                    WHEN "assignment.released" THEN "pending_assignment"
+                    WHEN "assignment.heartbeat" THEN "running"
+                    WHEN "assignment.claimed" THEN "running"
+                    WHEN "route.selected" THEN "pending_assignment"
+                    WHEN "router.route_decision" THEN "pending_assignment"
+                    WHEN "dispatch.accepted" THEN "pending_route"
+                    WHEN "voice.auth.rejected" THEN "rejected"
+                    WHEN "dispatch.rejected" THEN "rejected"
+                    WHEN "assignment.requested" THEN "pending_assignment"
+                    ELSE "pending" END
+                """,
+                {"correlation_id": correlation_id},
+            ).consume()
+            tx.commit()
     return event_id
 
 
@@ -1209,7 +1203,7 @@ def _update_trace_state_inline(neo: Neo4jClient, correlation_id: str) -> None:
             """
             MATCH (t:TraceEvent {correlation_id:$correlation_id})
             RETURN t.event_type AS et
-            ORDER BY t.ts_ms DESC
+            ORDER BY t.ts_ms DESC, t.event_id DESC
             """,
             {"correlation_id": correlation_id},
         )
@@ -1258,8 +1252,12 @@ def record_trace_from_envelope(
         source=source or str(envelope.source_repo),
         payload=dict(envelope.payload or {}),
         links=links,
+        task_id=str(envelope.payload.get("task_id") or "").strip() or None,
+        dispatch_id=str(envelope.payload.get("dispatch_id") or "").strip() or None,
+        route_id=str(envelope.payload.get("route_id") or "").strip() or None,
+        assignment_id=str(envelope.payload.get("assignment_id") or "").strip() or None,
         source_event_id=source_event_id,
-        occurred_at=envelope.ts,
+        occurred_at_ms=trace_occurrence_ms(envelope.ts),
     )
 
 

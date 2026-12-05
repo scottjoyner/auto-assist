@@ -20,6 +20,9 @@ class CapturingSession:
         self._store.record(cypher, parameters or {})
         return CapturingResult(self._store, cypher, parameters or {})
 
+    def begin_transaction(self):
+        return CapturingTransaction(self._store)
+
     def close(self) -> None:  # pragma: no cover - interface parity
         return None
 
@@ -28,6 +31,17 @@ class CapturingSession:
 
     def __exit__(self, *exc: Any) -> None:
         return None
+
+
+class CapturingTransaction(CapturingSession):
+    """Buffer the fake store until commit, mirroring rollback on exception."""
+    def __init__(self, store):
+        import copy
+        super().__init__(copy.deepcopy(store))
+        self._original = store
+
+    def commit(self):
+        self._original.__dict__.update(self._store.__dict__)
 
 
 class CapturingResult:
@@ -42,6 +56,8 @@ class CapturingResult:
         # dbms.procedures() probe for APOC availability.
         if "dbms.procedures" in self._cypher:
             return {"c": 1 if self._store.apoc else 0}
+        if "MERGE (t:TraceEvent" in self._cypher and "RETURN t.source_event_id" in self._cypher:
+            return {k: self._params.get(k) for k in ("source_event_id","correlation_id","event_type","source","payload_json")} | {"ts_ms": self._params.get("occurred_at_ms")}
         # Generic single-row fetch returns None (no pre-existing nodes).
         return None
 
@@ -124,5 +140,8 @@ class FakeNeo4j:
         # Return the LAST current_state SET (latest event wins).
         for r in reversed(self.runs):
             if "current_state" in r["cypher"] and f":{label}" in r["cypher"]:
+                if "CASE t.event_type" in r["cypher"]:
+                    state = {"assignment.completed":"completed","assignment.failed":"failed","router.route_decision":"pending_assignment","assignment.claimed":"running"}
+                    return state.get(self._trace_event_types[-1], "pending") if self._trace_event_types else None
                 return r["params"].get("state")
         return None
