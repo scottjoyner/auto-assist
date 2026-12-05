@@ -5,6 +5,7 @@ from assistx import mobile_trace_projection as traces
 
 
 def client(monkeypatch):
+    monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "1")
     monkeypatch.setenv("TRUSTED_AUTH_HEADER", "Tailscale-User-Login")
     monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS", "operator@example.com,chat@example.com")
     monkeypatch.setenv("KIPNERTER_TRACE_OPERATOR_LOGINS", "operator@example.com")
@@ -98,3 +99,21 @@ def test_agent_round_projection_only_exposes_recorded_metadata():
     assert "agent_loop" not in traces.project_events([{**inference,"source":"unrelated"}])[0]
     assert "agent_loop" not in traces.project_events([{**inference,"agent_profile":[]}])[0]
     assert "agent_loop" not in traces.project_events([{**tool,"tool":"shell.exec"}])[0]
+
+
+def test_trace_switch_is_closed_by_default_and_rechecked(monkeypatch):
+    c = client(monkeypatch)
+    monkeypatch.delenv("KIPNERTER_GATEWAY_TRACE_SURFACE")
+    calls = []
+    def read(account):
+        calls.append(account)
+        monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","0")
+        return traces.project_index({"traces":[]},account)
+    monkeypatch.setattr(traces,"read_index",read)
+    response=c.get("/api/v1/traces",headers=OPERATOR)
+    assert response.status_code == 404
+    assert response.headers["cache-control"] == "private, no-store"
+    assert not calls
+    monkeypatch.setenv("KIPNERTER_GATEWAY_TRACE_SURFACE","1")
+    assert c.get("/api/v1/traces",headers=OPERATOR).status_code == 404
+    assert len(calls)==1
