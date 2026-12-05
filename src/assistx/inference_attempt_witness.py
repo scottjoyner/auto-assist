@@ -51,7 +51,9 @@ def state_root(conn: sqlite3.Connection) -> str:
     )}
     if present and present != {name for name, _ in mobile_tables}:
         raise AttemptDenied("mobile_witness_schema_incomplete")
-    for table, key in _TABLES + (mobile_tables if present else ()):
+    terminal_tables = (("core_terminals", "request_key"),) if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='core_terminals'").fetchone() else ()
+    for table, key in _TABLES + (mobile_tables if present else ()) + terminal_tables:
         add(table)
         for i, row in enumerate(conn.execute(f"SELECT * FROM {table} ORDER BY {key}")):
             if i >= MAX_ROWS_PER_TABLE:

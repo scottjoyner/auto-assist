@@ -60,6 +60,7 @@ class CoreAttempt:
     provider_model: str
     input_tokens: int
     output_tokens: int
+    stable_request_id: str
 
 
 @dataclass(frozen=True)
@@ -190,7 +191,8 @@ class CorePhysicalBroker:
                             claims["task_id"],claims["claim_id"],claims["agent_id"],
                             generation,endpoint.alias,endpoint.runtime_id,
                             endpoint.model_instance_id,endpoint.artifact_fingerprint,
-                            policy.resource_group,policy.provider_model,count,output)
+                            policy.resource_group,policy.provider_model,count,output,
+                            "core-round:"+digest("core-round-v1",[owner,claims["task_id"],round_number]))
         identity=MobileAdmissionIdentity(
             digest("core-reservation-v1",[owner,claims["task_id"]]),
             digest("core-plan-v1",attempt.__dict__),
