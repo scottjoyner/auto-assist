@@ -24,7 +24,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .fleet_resource_slot_ledger import FencedSlotLedger, MAX_LEASE_MS, SlotLease
-from .mobile_broker_admission import MobileAdmissionIdentity, MobileSlotBinding, MobileTarget
+from .mobile_broker_admission import MobileAdmissionIdentity, MobileTarget
 from .mobile_host_lease_check import slot_binding_from_lease
 
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
@@ -227,7 +227,11 @@ class MobilePhysicalEffectLease:
             dir_fd=self._dir_fd,
         )
         lock_stat = os.fstat(self._lock_fd)
-        if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
+        if ((directory_stat.st_dev, directory_stat.st_ino) !=
+                (directory_path_stat.st_dev, directory_path_stat.st_ino)
+                or not stat.S_ISDIR(directory_stat.st_mode)
+                or directory_stat.st_uid != os.geteuid() or directory_stat.st_mode & 0o077
+                or not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
                 or lock_stat.st_mode & 0o077 or lock_stat.st_nlink != 1):
             raise MobileExecutionHold("physical lock custody invalid")
         try:
@@ -269,6 +273,8 @@ class MobilePhysicalEffectLease:
     def _assert_owned(self) -> None:
         if self._dir_fd is None or self._lock_fd is None or self._marker_fd is None:
             raise MobileExecutionHold("physical effect lock closed")
+        directory_stat = os.fstat(self._dir_fd)
+        directory_path_stat = os.stat(self.root, follow_symlinks=False)
         lock_stat = os.fstat(self._lock_fd)
         marker_stat = os.fstat(self._marker_fd)
         lock_path_stat = os.stat(self.lock_name, dir_fd=self._dir_fd, follow_symlinks=False)
