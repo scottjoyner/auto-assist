@@ -103,3 +103,14 @@ def test_constructor_rejects_tampered_or_unprovisioned_schema(terminal_store):
         c.execute("DROP TABLE core_terminals")
     with pytest.raises(AttemptDenied,match="terminal_witness_state_mismatch"):
         CoreWitnessedTerminalStore(t.authority,t.key)
+
+@pytest.mark.parametrize("binding,stamp",[("wrong",100),("expected",101),("expected",0)])
+def test_spend_binding_and_persistence_time_boundary(rig,terminal_store,binding,stamp):
+    from assistx.inference_attempt_ledger import AttemptDenied
+    import sqlite3
+    with sqlite3.connect(":memory:") as c:
+        c.execute("CREATE TABLE dispatch_fences(request_key TEXT,binding_digest TEXT,consumed_at_ms INTEGER)")
+        c.execute("INSERT INTO dispatch_fences VALUES(?,?,?)",("request",binding,stamp))
+        metadata={"request_key":"request","dispatch_sha256":"expected","persisted_at_ms":100}
+        with pytest.raises(AttemptDenied,match="terminal_without_consumed_physical_attempt"):
+            terminal_store.store._require_spend(c,metadata)
