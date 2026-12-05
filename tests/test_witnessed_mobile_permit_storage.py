@@ -160,3 +160,82 @@ def test_concurrent_reservations_only_one_spend(witnessed):
         results = list(pool.map(try_reserve, range(12)))
     assert results.count(True) == 1
     assert rows(authority) == (1, 0, 1) and witness.generation == 1
+
+
+def test_signed_v2_slot_identity_and_no_version_downgrade(harness, witnessed):
+    from dataclasses import replace
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from assistx.mobile_broker_admission import (
+        MobileBrokerAdmission, MobileSlotBinding, MobilePermit, permit_payload,
+        canonical, identity_from_claim, _DOMAIN,
+    )
+    issue, token, payload, target, _, _, _, _, port, verifier = harness
+    authority, witness, _ = witnessed
+    owner = Ed25519PrivateKey.generate()
+    attempt = uuid4().hex
+    slot = MobileSlotBinding(target.runtime_id, target.runtime_generation, 0, 1, "f"*64)
+    checks = []
+    allowed = [True]
+    def check(t, ident, r, binding):
+        checks.append(binding)
+        return allowed[0] and binding == slot
+    common = dict(ledger=port, claim_verifier=verifier, owner_public_key=owner.public_key(),
+                  authority_id="fixture-owner", authority_generation=1,
+                  broker_id="fixture-broker", broker_generation=1, live_check=lambda *_: True)
+    broker = MobileBrokerAdmission(**common, physical_slot_check=check)
+    legacy = MobileBrokerAdmission(**common)
+    def proof(phase, binding=None, version=2):
+        now = int(time.time()*1000)
+        ident = identity_from_claim(token=token, verifier=verifier, payload=payload, target=target, now_ms=now)
+        doc = permit_payload(identity=ident, attempt_id=attempt, phase=phase,
+            authority_id="fixture-owner", authority_generation=1, broker_id="fixture-broker",
+            broker_generation=1, permit_id=uuid4().hex, issued_at_ms=now, expires_at_ms=now+10000,
+            slot_binding=binding, version=version)
+        raw = canonical(doc)
+        return MobilePermit(raw.decode(), owner.sign(_DOMAIN+raw).hex())
+    def consume(phase, permit, binding=None, selected=broker):
+        return selected.consume(token=token, payload=payload, target=target, attempt_id=attempt,
+                                permit=permit, phase=phase, slot_binding=binding)
+    with pytest.raises(MobileAdmissionDenied):
+        consume("preflight", proof("preflight", version=1))
+    consume("preflight", proof("preflight"))
+    assert rows(authority) == (1, 0, 1)
+    with pytest.raises(MobileAdmissionDenied):
+        consume("dispatch", proof("dispatch", version=1), selected=legacy)
+    for changed in (replace(slot, slot=1), replace(slot, epoch=2),
+                    replace(slot, lease_token_sha256="e"*64),
+                    replace(slot, runtime_generation=target.runtime_generation+1)):
+        with pytest.raises(MobileAdmissionDenied):
+            consume("dispatch", proof("dispatch", slot), changed)
+        with pytest.raises(MobileAdmissionDenied):
+            consume("dispatch", proof("dispatch", changed), changed)
+    allowed[0] = False
+    with pytest.raises(MobileAdmissionDenied):
+        consume("dispatch", proof("dispatch", slot), slot)
+    assert rows(authority) == (1, 0, 1) and witness.generation == 1
+    allowed[0] = True
+    consume("dispatch", proof("dispatch", slot), slot)
+    assert checks[-2:] == [slot, slot]
+    with sqlite3.connect(authority.path) as conn:
+        assert conn.execute("SELECT permit_version,slot_binding_sha256 FROM mobile_reservations").fetchone() == (2, slot.sha256)
+        assert state_root(conn) == witness.root
+    with pytest.raises(MobileAdmissionDenied):
+        consume("dispatch", proof("dispatch", slot), slot)
+    assert rows(authority) == (1, 1, 2) and witness.generation == 2
+
+
+def test_v2_slot_binding_is_recovered_after_lost_witness_ack(witnessed, tmp_path):
+    authority, witness, port = witnessed
+    now = int(time.time()*1000)
+    common = dict(attempt_id="a"*32, request_sha256="b"*64, plan_sha256="c"*64)
+    port.reserve_slot_bound(**common, preflight_permit_id="d"*32, now_ms=now)
+    witness.mode = "lost"
+    with pytest.raises(AttemptDenied):
+        port.mark_dispatch_slot_bound(**common, dispatch_permit_id="e"*32,
+                                      now_ms=int(time.time()*1000), slot_binding_sha256="f"*64)
+    witness.mode = None
+    target = tmp_path / "v2-recovered.sqlite"
+    assert authority.export_candidate(target) == (2, witness.root)
+    with sqlite3.connect(target) as conn:
+        assert conn.execute("SELECT permit_version,slot_binding_sha256 FROM mobile_reservations").fetchone() == (2, "f"*64)
+        assert state_root(conn) == witness.root
