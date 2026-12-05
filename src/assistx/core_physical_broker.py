@@ -73,7 +73,7 @@ class CorePhysicalBroker:
     def __init__(self, *, resources, verifier, neo_factory, projection_loader,
                  resource_guard, owner_check, consume_attempt, upstream,
                  persist_terminal, verify_terminal, cancel_upstream,
-                 count_tokens):
+                 count_tokens, return_physical_completion=False):
         if (not isinstance(verifier,ExecutorTokenCodec) or verifier.public_key is None
                 or not all(callable(x) for x in (neo_factory,projection_loader,
                     resource_guard,owner_check,consume_attempt,upstream,persist_terminal,
@@ -103,6 +103,9 @@ class CorePhysicalBroker:
         self.verify_terminal=verify_terminal
         self.cancel_upstream=cancel_upstream
         self.count_tokens=count_tokens
+        if type(return_physical_completion) is not bool:
+            raise CoreBrokerHold("invalid terminal evidence mode")
+        self.return_physical_completion=return_physical_completion
 
     def __call__(self, token, model, payload, timeout, correlation_id, round_number):
         if (type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout<=0
@@ -235,7 +238,10 @@ class CorePhysicalBroker:
             # Persist terminal bytes before release even when the final answer
             # is invalid; the caller receives only a valid structured decision.
             current()
-            effect.finish(terminal,raw)
+            receipt=effect.finish(terminal,raw)
             current()
             decode_decision(parsed,policy.provider_model)
+            if self.return_physical_completion:
+                from .core_physical_completion import from_verified_terminal
+                return from_verified_terminal(parsed,endpoint,attempt,terminal,receipt)
             return parsed
