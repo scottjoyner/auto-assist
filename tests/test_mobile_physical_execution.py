@@ -9,13 +9,19 @@ from uuid import uuid4
 import pytest
 
 from assistx.fleet_resource_slot_ledger import FencedSlotLedger
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from assistx import executor_security as auth, mobile_agent_routes as mobile
+from assistx.fleet_resource_slot_ledger import FencedSlotLedger
 from assistx.mobile_broker_admission import (
     MobileAdmissionIdentity,
     MobileTarget,
     identity_from_claim,
 )
 from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease
-from test_mobile_broker_admission import harness  # noqa: F401
+from assistx.mobile_request_digest import mobile_request_digest
+from test_owner_signed_router_contract import NativeMemoryFake, task, token_response, OWNER_A
 from assistx.mobile_physical_execution import (
     MobileExecutionHold,
     MobilePhysicalEffectLease,
@@ -345,10 +351,58 @@ def test_marker_tampering_is_detected_and_retained(host):
 
 
 
-def test_real_mobile_physical_lease_checker_uses_held_effect_lock(harness, tmp_path):
-    issue, token, payload, target, _, _, _, _, _, verifier = harness
-    claims = verifier.decode(token, audience="auto-router")
+
+def test_real_mobile_physical_lease_checker_uses_held_effect_lock(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASSISTX_REQUIRE_OWNER_BINDING", "true")
+    monkeypatch.setenv("ASSISTX_EXECUTOR_BOOTSTRAP_TOKEN", "synthetic-bootstrap-only")
+    monkeypatch.setenv("KIPNERTER_MOBILE_MODEL_HANDLE_SECRET", "synthetic-test-only")
+    key = Ed25519PrivateKey.generate()
+    codec = auth.ExecutorTokenCodec(private_key=key, key_id="test-mobile")
+    verifier = auth.ExecutorTokenCodec(public_key=key.public_key(), key_id="test-mobile")
+    monkeypatch.setattr(
+        auth.ExecutorTokenCodec, "signer_from_env",
+        classmethod(lambda cls: codec),
+    )
+    artifact = "sha256:" + "a" * 64
+    handle = mobile._mobile_model_handle({"artifact_fingerprint": artifact})
     now = int(time.time() * 1000)
+    monkeypatch.setattr(
+        mobile, "_current_runtime_projection",
+        lambda: {
+            "generation": 81,
+            "expires_at_ms": now + 60_000,
+            "providers": [{"models": [{"artifact_fingerprint": artifact, "alias": "fixture"}]}],
+        },
+    )
+    payload = mobile._mobile_model_router_payload(
+        mobile.MobileModelChatIn(
+            model_handle=handle,
+            messages=[{"role": "user", "content": "synthetic"}],
+            max_tokens=16,
+            stream=False,
+        ),
+        {"artifact_fingerprint": artifact},
+        mobile_request_id="kmr:" + "b" * 32,
+    )
+    owner_task = task(OWNER_A, claim="claim-alpha")
+    owner_task.update(
+        kind="mobile_model_inference_v1",
+        payload_json=json.dumps(payload),
+        mobile_wire_sha256=mobile_request_digest(payload),
+    )
+    app = FastAPI()
+    app.include_router(auth.build_executor_security_router(
+        lambda: NativeMemoryFake(owner_task)
+    ))
+    response = token_response(TestClient(app), claim="claim-alpha")
+    assert response.status_code == 200, response.text
+    token = response.json()["token"]
+    target = MobileTarget("runtime-a", 3, artifact)
+    identity = identity_from_claim(
+        token=token, verifier=verifier, payload=payload, target=target, now_ms=now
+    )
+    claims = verifier.decode(token, audience="auto-router")
+
     root = tmp_path / "mobile-physical-check"
     root.mkdir(mode=0o700)
     db_path = root / "slots.sqlite"
@@ -377,9 +431,6 @@ def test_real_mobile_physical_lease_checker_uses_held_effect_lock(harness, tmp_p
     lease = ledger.acquire(claims["task_id"], claims["claim_id"], duration_ms=10_000)
     marker_dir = root / "markers"
     marker_dir.mkdir(mode=0o700)
-    identity = identity_from_claim(
-        token=token, verifier=verifier, payload=payload, target=target, now_ms=now
-    )
     effect = MobilePhysicalEffectLease(
         ledger=ledger, lease=lease, target=target, identity=identity,
         marker_directory=marker_dir, owner_check=lambda *_: True,
@@ -393,3 +444,4 @@ def test_real_mobile_physical_lease_checker_uses_held_effect_lock(harness, tmp_p
     assert checker(token, identity, target, binding_from_lease(lease)) is True
     effect.close()
     assert ledger.free_slots() == (0,)
+
