@@ -76,6 +76,15 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
             if clock() >= deadline:
                 return None
             claims = verifier.decode(token, audience="assistx-executor")
+            # Existing issuer signs both audiences. Never exchange or mint a
+            # broader token in the worker. Dedicated one-shot mobile artifact
+            # credentials are not a general-purpose agent loop grant.
+            router_claims = verifier.decode(token, audience="auto-router")
+            if claims != router_claims or "mobile_artifact_scope" in claims:
+                return None
+            from .owner_identity import task_owner
+            if task_owner(claims, strict=True) != task_owner(router_claims, strict=True):
+                return None
             if any(claims.get(key) != identity[key] for key in
                    ("task_id","claim_id","agent_id","projection_generation")):
                 return None
@@ -93,6 +102,16 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
                     return None
             state = read_claim_state(neo_factory,task_id)
             assert_claim_matches(claims,state)
+            # The shared broker is owner-bound even if legacy task routes
+            # happen to be running without global owner enforcement.
+            if task_owner(claims,strict=True)!=task_owner(state,strict=True):
+                return None
+            if state.get("kind")=="mobile_model_inference_v1":
+                return None
+            if (type(claims.get("exp")) is not int or
+                type(state.get("projection_expires_at_ts")) is not int or
+                claims["exp"]*1000>state["projection_expires_at_ts"]):
+                return None
             neo = neo_factory()
             try:
                 if current_supply_permits_effect(neo,projection).allowed is not True:
@@ -143,6 +162,14 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
             raise TimeoutError("loop deadline")
         return evidence_reader(token,task_id,tool,query,remaining)
 
-    adapter = ChatAdapter(model.binding,model.provider_model,transport,budget,count_tokens)
+    def live_count(binding,messages):
+        claims=authority("inference")
+        if claims is None or binding!=model.binding:
+            raise PermissionError("live token budget unavailable")
+        count=count_tokens(binding,messages)
+        if type(count) is not int or not 0<count<=min(budget,claims["max_input_tokens"]):
+            raise ValueError("live input budget exceeded")
+        return count
+    adapter = ChatAdapter(model.binding,model.provider_model,transport,budget,live_count)
     return run_loop(model.binding,request,run_id,authorize=authorize,invoke=adapter,
                     read_tool=read_tool,emit=journal,max_rounds=max_rounds)
