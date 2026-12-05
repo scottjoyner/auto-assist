@@ -67,7 +67,8 @@ class HeavySlotBroker:
         self.pre_dispatch_check=pre_dispatch_check
         self.lease_identity=lease_identity
         effect_mode=effect_lease_factory is not None
-        if effect_mode != (callable(pre_dispatch_check) and callable(lease_identity)):
+        if (effect_mode != (callable(pre_dispatch_check) and callable(lease_identity))
+                or not effect_mode and (pre_dispatch_check is not None or lease_identity is not None)):
             raise AdmissionUnavailable("incomplete mobile physical effect integration")
         if effect_mode and not callable(effect_lease_factory):
             raise AdmissionUnavailable("invalid mobile physical effect factory")
@@ -249,6 +250,9 @@ class HeavySlotBroker:
                         physical_effect=self.effect_lease_factory(lease,call,profile,planned)
                         if (physical_effect.lease!=lease
                                 or Path(physical_effect.root).resolve(strict=True)!=self.root.resolve(strict=True)
+                                or physical_effect.target.runtime_id!=self.target.pin.runtime_instance_id
+                                or physical_effect.target.runtime_generation!=self.target.generation
+                                or physical_effect.target.artifact_fingerprint!=self.target.pin.artifact_fingerprint
                                 or not all(callable(getattr(physical_effect,name,None)) for name in
                                     ("begin_effect","finish_terminal","check_lock","close"))):
                             raise AdmissionUnavailable("mobile physical effect owner mismatch")
