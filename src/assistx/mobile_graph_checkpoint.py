@@ -146,12 +146,16 @@ class MobileGraphPhysicalEffect:
             self.release_confirmed = True
             return True
         except MobileExecutionHold:
+            # Recovery is allowed only after the effect accepted the signed receipt.
+            if not self.effect.terminal_verified:
+                raise
             # If persistence/witness succeeded but release or marker cleanup did
             # not, the exact checkpointed completion is still safe to review.
             # The physical slot remains fenced by the durable inflight marker.
             receipt = self._receipt_box.get("receipt")
             if receipt is None or not self.bridge.verify_receipt(
-                    receipt, observation, completion, self.task_id, self.effect.binding.sha256):
+                    receipt, observation, completion, self.task_id, self.effect.binding.sha256,
+                    self.effect.effect_started_at_ms):
                 raise
             self.release_confirmed = False
             return False
@@ -317,7 +321,8 @@ class MobileGraphCheckpointBridge:
         )
         return MobileGraphPhysicalEffect(self, effect, task_id, completion_box, receipt_box)
 
-    def verify_receipt(self, receipt, terminal, completion, task_id, binding_sha256):
+    def verify_receipt(self, receipt, terminal, completion, task_id, binding_sha256,
+                       effect_started_at_ms=None):
         try:
             if (not isinstance(receipt, MobileTerminalPersistenceReceipt)
                     or not isinstance(completion, Completion)
@@ -334,6 +339,9 @@ class MobileGraphCheckpointBridge:
                     or receipt.response_sha256 != terminal.response_sha256
                     or type(receipt.persisted_at_ms) is not int
                     or receipt.persisted_at_ms <= 0
+                    or (effect_started_at_ms is not None
+                        and (receipt.persisted_at_ms < effect_started_at_ms
+                             or receipt.persisted_at_ms > int(time.time() * 1000) + 2500))
                     or type(receipt.witness_generation) is not int
                     or receipt.witness_generation < 1
                     or not _SHA.fullmatch(receipt.witness_root_sha256)
