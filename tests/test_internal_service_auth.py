@@ -33,3 +33,22 @@ def test_internal_service_token_requires_both_configured_and_supplied(monkeypatc
 def test_internal_service_token_matches_constant_scope(monkeypatch):
     monkeypatch.setenv("ASSISTX_INTERNAL_SERVICE_TOKEN", " synthetic-token ")
     assert internal_service_identity(_request("synthetic-token")) == "assistx-internal-service"
+
+
+def test_duplicate_internal_service_headers_fail_closed(monkeypatch):
+    monkeypatch.setenv("ASSISTX_INTERNAL_SERVICE_TOKEN", "synthetic-token")
+    for values in (
+        (b"synthetic-token", b"wrong-token"),
+        (b"wrong-token", b"synthetic-token"),
+        (b"synthetic-token", b"synthetic-token"),
+    ):
+        request = _request(None)
+        request.scope["headers"] = [(b"x-assistx-internal-token", value) for value in values]
+        assert internal_service_identity(request) is None
+
+
+def test_non_ascii_internal_service_header_fails_closed(monkeypatch):
+    monkeypatch.setenv("ASSISTX_INTERNAL_SERVICE_TOKEN", "synthetic-token")
+    request = _request(None)
+    request.scope["headers"] = [(b"x-assistx-internal-token", b"\xff")]
+    assert internal_service_identity(request) is None
