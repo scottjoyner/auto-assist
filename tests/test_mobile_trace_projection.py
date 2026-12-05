@@ -136,3 +136,18 @@ def test_consolidated_trace_routes_require_real_proxy_peer(monkeypatch):
     monkeypatch.setenv("KIPNERTER_EVIDENCE_PROXY_PEERS","127.0.0.1")
     assert c.get("/api/v1/traces",headers=OPERATOR).status_code==200
     assert len(calls)==1
+
+
+def test_core_macbook_text_profile_projects_without_vision_or_payload_claims():
+    row = {"ts_ms": 100, "source": "model_specific_agent_loop",
+           "event_type": "agentloop.inference.received", "agent_profile": "omni_text",
+           "agent_round": 1, "model_handle": "exact-macbook-instance",
+           "prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10,
+           "usage_source": "provider_reported", "payload": "private", "hardware_attested": True}
+    event = traces.project_events([row])[0]
+    assert event["agent_loop"] == {
+        "profile": "omni_text", "round": 1, "model_handle": "exact-macbook-instance",
+        "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+        "usage_source": "provider_reported"}
+    assert set(event) == {"ts_ms", "event_type", "agent_loop"}
+    assert "agent_loop" not in traces.project_events([{**row, "agent_profile": "invented"}])[0]
