@@ -1,0 +1,312 @@
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from assistx.fleet_resource_slot_ledger import FencedSlotLedger
+from assistx.mobile_broker_admission import (
+    MobileAdmissionIdentity,
+    MobileTarget,
+)
+from assistx.mobile_host_lease_check import slot_binding_from_lease
+from assistx.mobile_physical_execution import (
+    MobileExecutionHold,
+    MobilePhysicalEffectLease,
+    MobileTerminalObservation,
+    MobileTerminalPersistenceReceipt,
+)
+
+OWNER = "a" * 64
+RUNTIME = "mobile-runtime"
+GENERATION = 7
+TARGET = MobileTarget(RUNTIME, GENERATION, "sha256:" + "b" * 64)
+IDENTITY = MobileAdmissionIdentity("c" * 64, "d" * 64, "e" * 64, "f" * 64)
+RESPONSE = b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+
+
+@pytest.fixture
+def host(tmp_path):
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir(mode=0o700)
+    path = ledger_dir / "slots.sqlite"
+    now = int(time.time() * 1000)
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            CREATE TABLE resource_grant (
+                id INTEGER PRIMARY KEY, runtime_id TEXT NOT NULL, generation INTEGER NOT NULL,
+                capacity INTEGER NOT NULL, owner_receipt_sha256 TEXT NOT NULL,
+                expires_at_ms INTEGER NOT NULL, status TEXT NOT NULL, clock_highwater_ms INTEGER NOT NULL
+            );
+            CREATE TABLE resource_slot (
+                slot INTEGER PRIMARY KEY, fence_epoch INTEGER NOT NULL, token_sha256 TEXT,
+                task_id TEXT, claim_id TEXT, lease_expires_at_ms INTEGER NOT NULL
+            );
+        """)
+        conn.execute(
+            "INSERT INTO resource_grant VALUES (1,?,?,?,?,?,?,?)",
+            (RUNTIME, GENERATION, 1, OWNER, now + 120_000, "active", now - 1),
+        )
+        conn.execute("INSERT INTO resource_slot VALUES (0,0,NULL,NULL,NULL,0)")
+    path.chmod(0o600)
+    ledger = FencedSlotLedger(
+        path, runtime_id=RUNTIME, generation=GENERATION, capacity=1,
+        owner_receipt_sha256=OWNER,
+    )
+    lease = ledger.acquire("task-mobile", "claim-mobile", duration_ms=10_000)
+    marker_dir = tmp_path / "markers"
+    marker_dir.mkdir(mode=0o700)
+    return ledger, lease, marker_dir
+
+
+def make_effect(host, *, persist=None, verify=None, cancel=None,
+                heartbeat_seconds=5.0, lease_duration_ms=25_000,
+                owner_check=None):
+    ledger, lease, marker_dir = host
+    events = []
+    cancelled = threading.Event()
+
+    def owner(*args):
+        return True if owner_check is None else owner_check(*args)
+
+    def persist_default(execution_id, target, identity, binding, terminal, response):
+        events.append("persist")
+        return receipt_for(execution_id, target, binding, terminal)
+
+    def verify_default(receipt, terminal):
+        events.append("verify")
+        return True
+
+    effect = MobilePhysicalEffectLease(
+        ledger=ledger,
+        lease=lease,
+        target=TARGET,
+        identity=IDENTITY,
+        marker_directory=marker_dir,
+        owner_check=owner,
+        persist_terminal=persist or persist_default,
+        verify_terminal=verify or verify_default,
+        cancel_upstream=lambda execution_id: cancelled.set(),
+        lease_duration_ms=lease_duration_ms,
+        heartbeat_seconds=heartbeat_seconds,
+    )
+    return effect, events, cancelled
+
+
+def receipt_for(execution_id, target, binding, terminal):
+    target_sha = hashlib.sha256(
+        json.dumps({
+            "runtime_id": target.runtime_id,
+            "runtime_generation": target.runtime_generation,
+            "artifact_fingerprint": target.artifact_fingerprint,
+        }, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return MobileTerminalPersistenceReceipt(
+        journal_id=uuid4().hex,
+        execution_id=execution_id,
+        target_sha256=target_sha,
+        slot_binding_sha256=binding.sha256,
+        response_sha256=terminal.response_sha256,
+        persisted_at_ms=int(time.time() * 1000),
+        witness_generation=1,
+        witness_root_sha256="9" * 64,
+        signature="8" * 128,
+        durable=True,
+    )
+
+
+def terminal_for(effect, response=RESPONSE, **changes):
+    lease = effect.lease
+    fields = dict(
+        execution_id=effect.execution_id,
+        runtime_id=lease.runtime_id,
+        runtime_generation=lease.generation,
+        artifact_fingerprint=effect.target.artifact_fingerprint,
+        slot=lease.slot,
+        epoch=lease.epoch,
+        lease_token_sha256=effect.binding.lease_token_sha256,
+        response_sha256=hashlib.sha256(response).hexdigest(),
+        finish_reason="stop",
+        terminal=True,
+    )
+    fields.update(changes)
+    return MobileTerminalObservation(**fields)
+
+
+def marker_path(effect, host):
+    return host[2] / effect.marker_name
+
+
+def test_terminal_is_persisted_and_independently_verified_before_release(host):
+    ledger, _, _ = host
+    effect, events, _ = make_effect(host)
+    effect.begin_effect()
+    marker = marker_path(effect, host)
+    assert marker.exists()
+    receipt = effect.finish(terminal_for(effect), RESPONSE)
+    assert events == ["persist", "verify"]
+    assert receipt.execution_id == effect.execution_id
+    assert not marker.exists()
+    assert ledger.free_slots() == (0,)
+
+
+def test_heartbeat_renews_during_generation_and_terminal_persistence(host):
+    ledger, _, _ = host
+    entered = threading.Event()
+    release = threading.Event()
+    captured = {}
+
+    def persist(execution_id, target, identity, binding, terminal, response):
+        captured["effect_lease"] = effect.lease
+        entered.set()
+        assert release.wait(2)
+        captured["latest_lease"] = effect.lease
+        return receipt_for(execution_id, target, binding, terminal)
+
+    effect, _, _ = make_effect(
+        host, persist=persist, heartbeat_seconds=0.03, lease_duration_ms=1_500
+    )
+    initial_expiry = effect.lease.expires_at_ms
+    effect.begin_effect()
+    time.sleep(0.10)
+    assert effect.lease.expires_at_ms > initial_expiry
+    terminal = terminal_for(effect)
+    result = {}
+
+    def complete():
+        result["receipt"] = effect.finish(terminal, RESPONSE)
+
+    worker = threading.Thread(target=complete)
+    worker.start()
+    assert entered.wait(1)
+    during_persist_expiry = effect.lease.expires_at_ms
+    time.sleep(0.10)
+    assert effect.lease.expires_at_ms > during_persist_expiry
+    release.set()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert result["receipt"].execution_id == effect.execution_id
+    assert ledger.free_slots() == (0,)
+
+
+def test_heartbeat_failure_requests_cancel_but_retains_slot_and_marker(host):
+    ledger, _, _ = host
+    effect, _, cancelled = make_effect(
+        host, heartbeat_seconds=0.03, lease_duration_ms=1_500
+    )
+
+    def fail_renewal(*args, **kwargs):
+        raise OSError("synthetic lease store failure")
+
+    ledger.renew = fail_renewal
+    marker = marker_path(effect, host)
+    effect.begin_effect()
+    assert effect.lease_lost.wait(1)
+    assert cancelled.wait(1)
+    effect.close()
+    assert marker.exists()
+    assert ledger.free_slots() == ()
+
+
+def test_ambiguous_close_retains_marker_and_blocks_reacquisition(host):
+    ledger, lease, marker_dir = host
+    effect, _, _ = make_effect(host)
+    effect.begin_effect()
+    effect.close()
+    assert marker_path(effect, host).exists()
+    assert ledger.free_slots() == ()
+    with pytest.raises(MobileExecutionHold):
+        MobilePhysicalEffectLease(
+            ledger=ledger, lease=lease, target=TARGET, identity=IDENTITY,
+            marker_directory=marker_dir, owner_check=lambda *_: True,
+            persist_terminal=lambda *_: None, verify_terminal=lambda *_: True,
+            cancel_upstream=lambda *_: None,
+        )
+
+
+def test_pre_effect_refusal_releases_lease_and_marker(host):
+    ledger, _, _ = host
+    effect, _, _ = make_effect(host)
+    marker = marker_path(effect, host)
+    assert marker.exists()
+    effect.close()
+    assert not marker.exists()
+    assert ledger.free_slots() == (0,)
+
+
+def test_terminal_persistence_failure_never_releases_physical_slot(host):
+    ledger, _, _ = host
+
+    def fail(*args):
+        raise OSError("synthetic journal unavailable")
+
+    effect, _, _ = make_effect(host, persist=fail)
+    effect.begin_effect()
+    marker = marker_path(effect, host)
+    with pytest.raises(MobileExecutionHold):
+        effect.finish(terminal_for(effect), RESPONSE)
+    assert marker.exists()
+    assert ledger.free_slots() == ()
+
+
+def test_invalid_terminal_identity_never_releases_physical_slot(host):
+    ledger, _, _ = host
+    effect, events, _ = make_effect(host)
+    effect.begin_effect()
+    marker = marker_path(effect, host)
+    bad = terminal_for(effect, epoch=effect.lease.epoch + 1)
+    with pytest.raises(MobileExecutionHold):
+        effect.finish(bad, RESPONSE)
+    assert events == []
+    assert marker.exists()
+    assert ledger.free_slots() == ()
+
+
+def test_independent_terminal_receipt_rejection_retains_slot(host):
+    ledger, _, _ = host
+    effect, _, _ = make_effect(host, verify=lambda *_: False)
+    effect.begin_effect()
+    marker = marker_path(effect, host)
+    with pytest.raises(MobileExecutionHold):
+        effect.finish(terminal_for(effect), RESPONSE)
+    assert marker.exists()
+    assert ledger.free_slots() == ()
+
+
+def test_mobile_host_attestation_includes_exact_effect_lock(host):
+    effect, _, _ = make_effect(host)
+    assert effect.attest(TARGET, IDENTITY, effect.binding, OWNER)
+    assert not effect.attest(
+        TARGET, IDENTITY, replace(effect.binding, epoch=effect.binding.epoch + 1), OWNER
+    )
+    effect.close()
+
+
+def test_live_effect_lock_excludes_second_coordinator(host):
+    ledger, lease, marker_dir = host
+    effect, _, _ = make_effect(host)
+    with pytest.raises(MobileExecutionHold):
+        MobilePhysicalEffectLease(
+            ledger=ledger, lease=lease, target=TARGET, identity=IDENTITY,
+            marker_directory=marker_dir, owner_check=lambda *_: True,
+            persist_terminal=lambda *_: None, verify_terminal=lambda *_: True,
+            cancel_upstream=lambda *_: None,
+        )
+    effect.close()
+
+
+def test_marker_tampering_is_detected_and_retained(host):
+    ledger, _, _ = host
+    effect, _, _ = make_effect(host)
+    effect.begin_effect()
+    marker = marker_path(effect, host)
+    marker.write_text("{}")
+    assert not effect.attest(TARGET, IDENTITY, effect.binding, OWNER)
+    effect.close()
+    assert marker.exists()
+    assert ledger.free_slots() == ()
