@@ -4,7 +4,6 @@ import sqlite3
 import threading
 import time
 from dataclasses import replace
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -159,13 +158,10 @@ def test_heartbeat_renews_during_generation_and_terminal_persistence(host):
     ledger, _, _ = host
     entered = threading.Event()
     release = threading.Event()
-    captured = {}
 
     def persist(execution_id, target, identity, binding, terminal, response):
-        captured["effect_lease"] = effect.lease
         entered.set()
         assert release.wait(2)
-        captured["latest_lease"] = effect.lease
         return receipt_for(execution_id, target, binding, terminal)
 
     effect, _, _ = make_effect(
