@@ -727,20 +727,25 @@ class FleetExecutor:
             else:
                 status, result = self._result_from_router(response)
             summary = str(result.get("content") or result.get("error") or "")[:1000]
-            completed = neo.complete_task(
-                task_id,
-                EXECUTOR_AGENT_ID,
-                status,
-                summary=summary or None,
-                result={
-                    **result,
-                    "projection_generation": projection.generation,
-                    "projection_revision": projection.revision,
-                    "claim_id": claim_id,
-                },
-                idempotency_key=f"safe-fleet/complete/{task_id}/{claim_id}",
-                claim_id=claim_id,
-            )
+            if core_task:
+                completed = neo.complete_core_task(
+                    task_id=task_id, agent_id=EXECUTOR_AGENT_ID, claim_id=claim_id,
+                    projection=fresh, result=result)
+            else:
+                completed = neo.complete_task(
+                    task_id,
+                    EXECUTOR_AGENT_ID,
+                    status,
+                    summary=summary or None,
+                    result={
+                        **result,
+                        "projection_generation": projection.generation,
+                        "projection_revision": projection.revision,
+                        "claim_id": claim_id,
+                    },
+                    idempotency_key=f"safe-fleet/complete/{task_id}/{claim_id}",
+                    claim_id=claim_id,
+                )
             if not completed:
                 logger.warning(
                     "fleet executor: stale completion rejected for task %s",
