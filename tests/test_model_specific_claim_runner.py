@@ -14,8 +14,8 @@ def fixture(monkeypatch):
               "max_input_tokens":4096,"max_output_tokens":4096,
               "owner_issuer":"synthetic-issuer","owner_subject":"synthetic-owner",
               "exp":9999999999}
-    active = {"value":True}
-    monkeypatch.setattr(executor_claims,"read_claim_state",lambda *_:{"active":active["value"],
+    active = {"value":True,"status":"RUNNING"}
+    monkeypatch.setattr(executor_claims,"read_claim_state",lambda *_:{"active":active["value"],"status":active["status"],
         "owner_issuer":"synthetic-issuer","owner_subject":"synthetic-owner",
         "projection_expires_at_ts":9999999999000,"kind":"synthetic-agent-loop"})
     def assert_claim(_claims,state):
@@ -141,3 +141,38 @@ def test_claim_cannot_outlive_projection(monkeypatch):
     claims["exp"]+=1
     assert run_claimed_model_loop(**args).status=="denied"
     assert not calls and not events
+
+
+@pytest.mark.parametrize("status",["PAUSING","PAUSED",None])
+def test_preemption_before_new_loop_has_no_effects(monkeypatch,status):
+    args,claims,active,events,calls,tools=fixture(monkeypatch)
+    active["status"]=status
+    assert run_claimed_model_loop(**args).status=="denied"
+    assert not events and not calls and not tools
+
+
+def test_pause_after_first_inference_keeps_usage_but_stops_tool(monkeypatch):
+    args,claims,active,events,calls,tools=fixture(monkeypatch)
+    original=args["broker"]
+    def pausing(*a):
+        result=original(*a)
+        active["status"]="PAUSING"
+        return result
+    args["broker"]=pausing
+    result=run_claimed_model_loop(**args)
+    assert result.status=="denied" and not result.text
+    assert len(calls)==1 and not tools
+    assert sum(e.get("total_tokens",0) for e in events)==8
+
+
+def test_pause_during_tool_prevents_second_round(monkeypatch):
+    args,claims,active,events,calls,tools=fixture(monkeypatch)
+    original=args["evidence_reader"]
+    def pausing(*a):
+        value=original(*a)
+        active["status"]="PAUSING"
+        return value
+    args["evidence_reader"]=pausing
+    result=run_claimed_model_loop(**args)
+    assert result.status=="denied" and not result.text
+    assert len(calls)==1 and len(tools)==1
