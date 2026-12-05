@@ -202,7 +202,8 @@ class MobileBrokerAdmission:
             if not doc["issued_at_ms"]<=now<doc["expires_at_ms"] or identity_from_claim(token=token,verifier=self.verifier,payload=payload,target=target,now_ms=now)!=ident:
                 raise ValueError()
             if phase=="preflight":
-                self.ledger.reserve(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
+                reserve = self.ledger.reserve_slot_bound if version == 2 else self.ledger.reserve
+                reserve(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
                     plan_sha256=ident.plan_sha256,preflight_permit_id=doc["permit_id"],now_ms=now)
             elif phase=="dispatch" and version == 2:
                 self.ledger.mark_dispatch_slot_bound(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
@@ -212,6 +213,17 @@ class MobileBrokerAdmission:
                 self.ledger.mark_dispatch_bound(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
                     plan_sha256=ident.plan_sha256,dispatch_permit_id=doc["permit_id"],now_ms=now)
             else:raise ValueError()
+            # After a durable spend, loss of live authority is a HOLD, never a
+            # refund. The executor must still hold its physical effect lock.
+            if version == 2:
+                if self.live_check(token,ident,target,phase) is not True:
+                    raise ValueError()
+                if phase == "dispatch" and self.physical_slot_check(token,ident,target,slot_binding) is not True:
+                    raise ValueError()
+                now = self.clock_ms()
+                if not doc["issued_at_ms"] <= now < doc["expires_at_ms"] or identity_from_claim(
+                        token=token,verifier=self.verifier,payload=payload,target=target,now_ms=now)!=ident:
+                    raise ValueError()
             return ident
         except Exception:
             raise MobileAdmissionDenied("mobile broker admission denied") from None
