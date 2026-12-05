@@ -223,3 +223,52 @@ class ExactLoopCheckpoint:
                 return False
             with self._locked() as fd:return self._verify(fd,receipt,observation,response)
         except Exception:return False
+
+
+    def recover_terminal_metadata(self):
+        """Read a complete, independently witnessed terminal without replay.
+
+        Return metadata only; never publish response content or release a slot.
+        The pinned checkpoint identity must come from independently maintained
+        owner inventory, not from an untrusted directory or receipt.
+        A generation-one intent or an ambiguous witness advance stays HOLD.
+        """
+        with self._locked() as fd:
+            if self._get(fd,"intent.json",8192)!=self._intent():
+                raise ValueError()
+            raw=self._get(fd,"terminal.json",8192)
+            doc=json.loads(raw)
+            if not isinstance(doc,dict) or set(doc)!={"identity_sha256","previous_sha256",
+                    "state","response_sha256","response_size","persisted_at_ms","journal_id"}:
+                raise ValueError()
+            stored=self._get(fd,"response.bin",MAX_RESPONSE)
+            observation=MobileTerminalObservation(
+                execution_id=self.identity["execution_id"],
+                runtime_id=self.target.runtime_id,
+                runtime_generation=self.target.runtime_generation,
+                artifact_fingerprint=self.target.artifact_fingerprint,
+                slot=self.binding.slot,epoch=self.binding.epoch,
+                lease_token_sha256=self.binding.lease_token_sha256,
+                response_sha256=sha(stored),finish_reason="stop",terminal=True)
+            expected=self._terminal_doc(observation,stored,doc["persisted_at_ms"],doc["journal_id"])
+            if raw!=canonical(expected):
+                raise ValueError()
+            body,signature=self.witness.read_attestation(self.identity_sha256)
+            head=self._head(2,raw)
+            if body["head"]!=head:
+                raise ValueError()
+            # read_attestation verifies a fresh challenge, scope and signature.
+            # The bytes must remain identical throughout the locked read.
+            if (self._get(fd,"terminal.json",8192)!=raw
+                    or self._get(fd,"response.bin",MAX_RESPONSE)!=stored
+                    or self._get(fd,"intent.json",8192)!=self._intent()):
+                raise ValueError()
+            return dict(identity_sha256=self.identity_sha256,
+                request_id=self.identity["request_id"],attempt=self.identity["attempt"],
+                binding_sha256=self.dispatch.digest,execution_id=self.identity["execution_id"],
+                runtime_id=self.target.runtime_id,runtime_generation=self.target.runtime_generation,
+                slot=self.binding.slot,epoch=self.binding.epoch,
+                lease_token_sha256=self.binding.lease_token_sha256,
+                response_sha256=expected["response_sha256"],
+                persisted_at_ms=expected["persisted_at_ms"],
+                witness_generation=2,witness_root_sha256=head["checksum"])
