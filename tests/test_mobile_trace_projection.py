@@ -1,0 +1,82 @@
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
+from assistx import mobile_agent_routes as mobile
+from assistx import mobile_trace_projection as traces
+
+
+def client(monkeypatch):
+    monkeypatch.setenv("TRUSTED_AUTH_HEADER", "Tailscale-User-Login")
+    monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS", "operator@example.com,chat@example.com")
+    monkeypatch.setenv("KIPNERTER_TRACE_OPERATOR_LOGINS", "operator@example.com")
+    app = FastAPI()
+    router = APIRouter()
+    mobile.register_mobile_agent_routes(router, lambda *_: "legacy")
+    app.include_router(router)
+    return TestClient(app)
+
+
+OPERATOR = {"Tailscale-User-Login": "operator@example.com"}
+
+
+def test_scope_and_projection(monkeypatch):
+    c = client(monkeypatch)
+    calls = []
+    def read(account):
+        calls.append(account)
+        return traces.project_index({"traces": [
+            {"correlation_id": "run1", "outcome": "completed", "events": 0,
+             "duration_ms": True, "last_ts_ms": 100, "payload": "secret"},
+            {"correlation_id": "run1", "outcome": "open"},
+            {"correlation_id": "bad id", "outcome": "open"},
+        ]}, account)
+    monkeypatch.setattr(traces, "read_index", read)
+    assert c.get("/api/v1/traces").status_code == 403
+    assert c.get("/api/v1/traces", headers={"Tailscale-User-Login": "chat@example.com"}).status_code == 403
+    assert not calls
+    result = c.get("/api/v1/traces", headers=OPERATOR)
+    assert result.status_code == 200
+    assert result.headers["cache-control"] == "private, no-store"
+    body = result.json()
+    assert body["scope"] == "fleet_operator"
+    assert body["account_id"] == mobile._account_id("operator@example.com")
+    assert body["traces"] == [{"correlation_id":"run1","outcome":"completed",
+                              "events":0,"duration_ms":None,"last_ts_ms":100}]
+    assert "secret" not in result.text
+
+
+def test_revoked_before_publication(monkeypatch):
+    c = client(monkeypatch)
+    def read(account):
+        monkeypatch.delenv("KIPNERTER_TRACE_OPERATOR_LOGINS")
+        return traces.project_index({"traces":[]}, account)
+    monkeypatch.setattr(traces, "read_index", read)
+    assert c.get("/api/v1/traces", headers=OPERATOR).status_code == 403
+
+
+def test_timeline_limits_and_validation(monkeypatch):
+    c = client(monkeypatch)
+    calls = []
+    def read(cid, account):
+        calls.append(cid)
+        return {"schema_version":1,"source":"assistx_trace_index","scope":"fleet_operator",
+                "account_id":account,"correlation_id":cid,"truncated":False,"events":[]}
+    monkeypatch.setattr(traces, "read_timeline", read)
+    assert c.get("/api/v1/traces/timeline", params={"correlation_id":"bad id"}, headers=OPERATOR).status_code == 422
+    assert not calls
+    result = c.get("/api/v1/traces/timeline", params={"correlation_id":"run:1"}, headers=OPERATOR)
+    assert result.status_code == 200
+    assert result.json()["correlation_id"] == "run:1"
+    assert calls == ["run:1"]
+    rows = traces.project_events([{"ts_ms": 1, "event_type":"task.completed", "payload":"private"}]*101)
+    assert len(rows) == 100
+    assert set(rows[0]) == {"ts_ms","event_type"}
+
+
+def test_source_failure_is_generic(monkeypatch):
+    c = client(monkeypatch)
+    def read(_):
+        raise RuntimeError("private database detail")
+    monkeypatch.setattr(traces, "read_index", read)
+    result = c.get("/api/v1/traces", headers=OPERATOR)
+    assert result.status_code == 503
+    assert "private database detail" not in result.text
