@@ -3,12 +3,14 @@
 
 Run from the existing API container with `python3 - < script`. It only issues
 fixed Cypher MATCH/RETURN queries and one no-redirect local model-list GET.
-It NEVER reads token/signer values, renews timestamps or signs projections.
+It never emits credentials, renews timestamps or signs projections. A scoped
+configured API credential may be used only for the fixed local catalog GET.
 Even with all evidence fresh, this command exits 2 (operator approval HOLD).
 """
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -68,7 +70,13 @@ def read_local_loaded_models(
     client = opener or urllib.request.build_opener(
         urllib.request.ProxyHandler({}), _NoRedirect()
     )
-    request = urllib.request.Request(url, method="GET")
+    headers = {}
+    configured = os.getenv("OPENAI_BASE_URL", "").rstrip("/")
+    if configured == "http://host.docker.internal:1234/v1":
+        token = os.getenv("OPENAI_API_KEY", "")
+        if token:
+            headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers, method="GET")
     with client.open(request, timeout=4) as response:
         if response.status != 200:
             raise ValueError("model_catalog_not_healthy")
@@ -163,8 +171,20 @@ def main() -> int:
             snapshot = read_graph_snapshot(graph, now_ms)
         finally:
             graph.close()
-        model_names = read_local_loaded_models()
+        # A catalog transport failure must not erase independently observed graph holds.
+        try:
+            model_names = read_local_loaded_models()
+            catalog_status = "observed"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                urllib.error.URLError, json.JSONDecodeError):
+            model_names = []
+            catalog_status = "unavailable"
         output = assess(snapshot, model_names, now_ms)
+        output["catalog_status"] = catalog_status
+        if catalog_status == "unavailable":
+            output["reason_codes"] = sorted(set(
+                output["reason_codes"] + ["LOCAL_CATALOG_OBSERVATION_UNAVAILABLE"]
+            ))
     except (OSError, ValueError, KeyError, TypeError, AttributeError,
             urllib.error.URLError, json.JSONDecodeError):
         pass  # Never echo exceptions, URL headers, graph rows, tokens or keys.

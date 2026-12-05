@@ -214,3 +214,21 @@ def test_redirect_is_unconditionally_refused():
 def test_no_approval_or_task_write_functions_exposed():
     assert not any(hasattr(preflight, s) for s in
                    ("approve", "write_graph", "claim_task", "apply_admission", "sign_projection"))
+
+
+def test_local_catalog_bearer_is_origin_scoped(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://host.docker.internal:1234/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-secret")
+    seen = []
+    class Capture(FakeOpener):
+        def open(self, req, **kwargs):
+            seen.append(req.get_header("Authorization"))
+            return super().open(req, **kwargs)
+    client = Capture(b'{"data":[]}')
+    assert preflight.read_local_loaded_models(opener=client) == []
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://other:1234/v1")
+    assert preflight.read_local_loaded_models(opener=client) == []
+    assert seen == ["Bearer synthetic-secret", None]
+    with pytest.raises(ValueError, match="origin_not_pinned"):
+        preflight.read_local_loaded_models(opener=client, url="http://other:1234/api/v0/models")
+    assert len(seen) == 2
