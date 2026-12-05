@@ -38,7 +38,15 @@ def test_composed_real_http_witnessed_terminal(rig,http_native,terminal_store,mo
     cid="agentloop:"+hashlib.sha256(json.dumps(["task1","claim1","agent1",7],separators=(",",":")).encode()).hexdigest()
     model=ClaimedModel(Binding(ep.model_instance_id,ep.policy.profile),a,ep.policy.provider_model,ep.policy.input_ceiling,ep)
     result=dispatch.broker(token,model,{"model":ep.policy.provider_model,"messages":[{"role":"user","content":"review"}],"max_tokens":min(512,ep.policy.output_ceiling),"stream":False},10,cid,1)
-    assert result["model"]==ep.policy.provider_model
+    from assistx.core_physical_completion import PhysicalCompletion,validate_completion
+    assert type(result) is PhysicalCompletion
+    payload,evidence=validate_completion(result,ep,cid,1)
+    assert payload["model"]==ep.policy.provider_model
+    assert evidence["source"]=="witnessed_physical_completion"
+    assert len(evidence["physical_execution_id"])==32
+    assert "router_request_id" not in evidence
+    assert evidence["witness_generation"]==terminal_store.witness.generation
+    assert evidence["hardware_attested"] is False
     assert terminal_store.witness.generation==3
     assert not occupied(rig) and len(http_native.requests)==1
 
