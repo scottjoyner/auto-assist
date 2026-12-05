@@ -15,6 +15,7 @@ from assistx.mobile_broker_admission import (
     identity_from_claim,
 )
 from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease
+from test_mobile_broker_admission import harness  # noqa: F401
 from assistx.mobile_physical_execution import (
     MobileExecutionHold,
     MobilePhysicalEffectLease,
@@ -184,27 +185,33 @@ def test_heartbeat_renews_during_generation_and_terminal_persistence(host):
         return receipt_for(execution_id, target, binding, terminal)
 
     effect, _, _ = make_effect(
-        host, persist=persist, heartbeat_seconds=0.03, lease_duration_ms=10_000
+        host, persist=persist, heartbeat_seconds=0.2, lease_duration_ms=10_000
     )
     initial_expiry = effect.lease.expires_at_ms
     effect.begin_effect()
-    time.sleep(0.10)
+    time.sleep(0.25)
     assert effect.lease.expires_at_ms > initial_expiry
+    assert not effect.lease_lost.is_set()
+    effect._validate_live()
     terminal = terminal_for(effect)
     result = {}
 
     def complete():
-        result["receipt"] = effect.finish(terminal, RESPONSE)
+        try:
+            result["receipt"] = effect.finish(terminal, RESPONSE)
+        except Exception as exc:
+            result["error"] = exc
 
     worker = threading.Thread(target=complete)
     worker.start()
-    assert entered.wait(1)
+    assert entered.wait(1), repr(result.get("error"))
     during_persist_expiry = effect.lease.expires_at_ms
-    time.sleep(0.10)
+    time.sleep(0.25)
     assert effect.lease.expires_at_ms > during_persist_expiry
     release.set()
     worker.join(2)
     assert not worker.is_alive()
+    assert "error" not in result, repr(result.get("error"))
     assert result["receipt"].execution_id == effect.execution_id
     assert ledger.free_slots() == (0,)
 
