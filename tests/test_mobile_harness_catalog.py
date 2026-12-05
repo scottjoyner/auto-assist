@@ -32,8 +32,18 @@ def setup(monkeypatch, tmp_path):
     app.include_router(router)
     return app, p, calls
 
+def _peer_client(app, peer):
+    # The pinned Starlette version has no TestClient(client=...) argument.
+    # Set the ASGI transport peer directly, not a spoofable request header.
+    async def with_peer(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": (peer, 12345)}
+        await app(scope, receive, send)
+    return TestClient(with_peer)
+
+
 def get(app, headers=HEADERS, peer="127.0.0.1"):
-    return TestClient(app, client=(peer, 12345)).get(PATH, headers=headers)
+    return _peer_client(app, peer).get(PATH, headers=headers)
 
 def test_exact_hosts_account_bound_and_no_internal_coordinates(setup):
     app, p, calls = setup
