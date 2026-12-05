@@ -12,8 +12,11 @@ from assistx.fleet_resource_slot_ledger import FencedSlotLedger
 from assistx.mobile_broker_admission import (
     MobileAdmissionIdentity,
     MobileTarget,
+    identity_from_claim,
 )
-from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease\nfrom test_mobile_broker_admission import harness  # noqa: F401\nfrom assistx.mobile_physical_execution import (
+from assistx.mobile_physical_lease_check import MobilePhysicalLeaseCheck, binding_from_lease
+from test_mobile_broker_admission import harness  # noqa: F401
+from assistx.mobile_physical_execution import (
     MobileExecutionHold,
     MobilePhysicalEffectLease,
     MobileTerminalObservation,
