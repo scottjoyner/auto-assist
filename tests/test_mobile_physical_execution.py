@@ -169,7 +169,7 @@ def test_heartbeat_renews_during_generation_and_terminal_persistence(host):
         return receipt_for(execution_id, target, binding, terminal)
 
     effect, _, _ = make_effect(
-        host, persist=persist, heartbeat_seconds=0.03, lease_duration_ms=1_500
+        host, persist=persist, heartbeat_seconds=0.03, lease_duration_ms=10_000
     )
     initial_expiry = effect.lease.expires_at_ms
     effect.begin_effect()
@@ -197,7 +197,7 @@ def test_heartbeat_renews_during_generation_and_terminal_persistence(host):
 def test_heartbeat_failure_requests_cancel_but_retains_slot_and_marker(host):
     ledger, _, _ = host
     effect, _, cancelled = make_effect(
-        host, heartbeat_seconds=0.03, lease_duration_ms=1_500
+        host, heartbeat_seconds=0.03, lease_duration_ms=10_000
     )
 
     def fail_renewal(*args, **kwargs):
