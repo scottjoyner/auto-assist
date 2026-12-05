@@ -663,10 +663,25 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             "session_expires_at": None,
         }
 
+    def trace_surface_enabled(*, receipts=False):
+        if (os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") != "1"
+                or (receipts and os.getenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS", "0") != "1")):
+            raise HTTPException(status_code=404, detail="Trace surface unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+
+    def trace_identity(request: Request):
+        try:
+            return _tailnet_identity(request)
+        except HTTPException as exc:
+            # Never cache identity failures from this privileged surface.
+            raise HTTPException(status_code=exc.status_code, detail="Trace access denied",
+                                headers={"Cache-Control": "private, no-store"}) from None
+
     def trace_operator_account(request: Request) -> str:
         # Fleet-wide metadata is a separate privileged scope, not implied by
         # permission to chat. The deployment must explicitly grant this scope.
-        identity = _tailnet_identity(request)
+        trace_surface_enabled()
+        identity = trace_identity(request)
         allowed = {item.strip().lower() for item in
                    os.getenv("KIPNERTER_TRACE_OPERATOR_LOGINS", "").split(",")
                    if item.strip()}
@@ -711,8 +726,9 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
 
     @router.get("/api/v1/model/inference-receipt", tags=["kipnerter-mobile"])
     def mobile_inference_receipt(request: Request, request_id: str):
+        trace_surface_enabled(receipts=True)
         from . import mobile_inference_receipts as receipts
-        identity = _tailnet_identity(request)
+        identity = trace_identity(request)
         no_cache = {"Cache-Control": "private, no-store"}
         if identity is None:
             raise HTTPException(status_code=403, detail="Account access required", headers=no_cache)
@@ -723,7 +739,8 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
             result = receipts.read(request_id, account)
         except Exception:
             raise HTTPException(status_code=503, detail="Receipt unavailable", headers=no_cache)
-        confirmed = _tailnet_identity(request)
+        trace_surface_enabled(receipts=True)
+        confirmed = trace_identity(request)
         if confirmed is None or _account_id(confirmed[0]) != account:
             raise HTTPException(status_code=403, detail="Identity changed", headers=no_cache)
         if result is None:
@@ -794,6 +811,7 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
         mobile_request_id = f"kmr:{uuid.uuid4().hex}"
         receipt_account = None
         if (not body.stream and identity is not None
+                and os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") == "1"
                 and os.getenv("KIPNERTER_MOBILE_GRAPH_RECEIPTS", "") == "1"):
             from . import mobile_inference_receipts as receipts
             receipt_account = _account_id(identity[0])
@@ -823,11 +841,25 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
                 # Never turn a delivered completion into an automatic retry.
                 return "unavailable"
 
+        async def confirm_receipt_identity():
+            if receipt_account is None:
+                return
+            try:
+                trace_surface_enabled(receipts=True)
+                confirmed = trace_identity(request)
+                if confirmed is None or _account_id(confirmed[0]) != receipt_account:
+                    raise HTTPException(status_code=403, detail="Inference identity changed",
+                                        headers={"Cache-Control": "private, no-store"})
+            except HTTPException:
+                await finish_receipt()
+                raise
+
         payload = _mobile_model_router_payload(
             body,
             resolved,
             mobile_request_id=mobile_request_id,
         )
+        await confirm_receipt_identity()
         response_headers = {
             "Cache-Control": "no-store",
             "X-Kipnerter-Model-Authority": "assistx-runtime-projection",
@@ -869,6 +901,13 @@ def register_mobile_agent_routes(router: APIRouter, auth_dependency: Callable[..
                         detail={"error": "invalid_fleet_model_response"},
                     )
                 response_headers["X-Kipnerter-Trace-Receipt"] = await finish_receipt(decoded)
+                # Do not publish the completion to an account revoked during execution.
+                if receipt_account is not None:
+                    trace_surface_enabled(receipts=True)
+                    confirmed = trace_identity(request)
+                    if confirmed is None or _account_id(confirmed[0]) != receipt_account:
+                        raise HTTPException(status_code=403, detail="Inference identity changed",
+                                            headers={"Cache-Control": "private, no-store"})
                 return JSONResponse(
                     content=_sanitize_router_completion(
                         decoded,
