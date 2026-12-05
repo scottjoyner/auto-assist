@@ -93,3 +93,49 @@ def test_router_event_endpoint_rejects_unapproved_trace_link_before_writes(monke
     with pytest.raises(HTTPException) as exc:
         swarm_routes.api_events(body, user="synthetic-test")
     assert exc.value.status_code == 422
+
+
+def test_event_route_auth_uses_only_injected_service_auth_after_operator_401(monkeypatch):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    request = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/events",
+        "headers": [(b"x-assistx-internal-token", b"synthetic-event-token")],
+        "query_string": b"",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "scheme": "http",
+    })
+
+    def operator_auth(_request, _credentials):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    def service_auth(candidate):
+        if candidate.headers.get("X-AssistX-Internal-Token") == "synthetic-event-token":
+            return "assistx-internal-service"
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    monkeypatch.setattr(swarm_routes, "_injected_auth_dependency", operator_auth)
+    monkeypatch.setattr(swarm_routes, "_injected_service_auth_dependency", service_auth)
+    assert swarm_routes._event_auth(request, None) == "assistx-internal-service"
+    # Service auth must not fall through to the general operator dependency.
+    with pytest.raises(HTTPException) as scoped:
+        swarm_routes._default_auth(request, None)
+    assert scoped.value.status_code == 401
+
+    invalid = Request({
+        "type": "http",
+        "method": "POST",
+        "path": "/api/events",
+        "headers": [(b"x-assistx-internal-token", b"wrong-token")],
+        "query_string": b"",
+        "server": ("test", 80),
+        "client": ("test", 1),
+        "scheme": "http",
+    })
+    with pytest.raises(HTTPException) as exc:
+        swarm_routes._event_auth(invalid, None)
+    assert exc.value.status_code == 401
