@@ -44,6 +44,7 @@ class CoreExecutorDispatch:
                 raise PermissionError("core endpoint projection changed")
         check_cancel()
         check_projection()
+        check_cancel()
         token = self.issue_existing_claim_token(task_id, claim_id, agent_id, alias)
         check_cancel()
         from .core_physical_completion import PhysicalCompletion,validate_completion
