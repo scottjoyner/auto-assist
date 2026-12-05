@@ -196,6 +196,14 @@ class MobilePhysicalEffectLease:
             return self._lease
 
     @property
+    def terminal_verified(self) -> bool:
+        return self._terminal_verified
+
+    @property
+    def effect_started_at_ms(self) -> int | None:
+        return self._effect_started_at_ms
+
+    @property
     def target_sha256(self) -> str:
         return hashlib.sha256(_canonical({
             "runtime_id": self.target.runtime_id,
