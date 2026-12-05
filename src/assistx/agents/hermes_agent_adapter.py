@@ -855,16 +855,24 @@ def call_self_task_llm(prompt: str, model: str, max_tokens: int = SELFTASK_MAX_T
             if fleet is not None:
                 fleet.record_outcome(model, elapsed, None, success=False)
             return {"success": False, "output": "", "error": f"http_{resp.status_code}", "elapsed": elapsed}
-        data = resp.json()
-        content = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-        reasoning = (data.get("choices", [{}])[0].get("message", {}).get("reasoning_content") or "").strip()
-        # Some tiny reasoning models inline <think>...</think> in content; strip it.
-        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-        # Reasoning models may put the answer in content but fall back to reasoning if empty.
-        final = content or reasoning
-        ntok = (data.get("usage") or {}).get("completion_tokens")
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        choices = data.get("choices") if isinstance(data, dict) else None
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        finish = choice.get("finish_reason") if isinstance(choice, dict) else None
+        # Never substitute private reasoning for a usable final answer.
+        final = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip() if isinstance(content, str) else ""
+        usage = data.get("usage") if isinstance(data, dict) else None
+        ntok = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        success = bool(final) and finish == "stop" and "<think>" not in final and "</think>" not in final
         if fleet is not None:
-            fleet.record_outcome(model, elapsed, ntok, success=True)
+            fleet.record_outcome(model, elapsed, ntok, success=success)
+        if not success:
+            return {"success": False, "output": "", "error": "incomplete_or_empty_model_generation", "elapsed": elapsed}
         return {"success": True, "output": final, "error": None, "elapsed": elapsed}
     except requests.RequestException as exc:
         elapsed = time.monotonic() - start

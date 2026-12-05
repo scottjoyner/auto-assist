@@ -51,7 +51,7 @@ def test_valid_shape_forwards_claim_token_not_internal_identity(monkeypatch):
     class FakeResponse:
         status_code = 200
         def json(self):
-            return {"choices":[{"message":{"content":"fixture-result"}}],"usage":{"completion_tokens":1}}
+            return {"choices":[{"message":{"content":"fixture-result"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}
     def fake_post(url, **kwargs):
         seen["url"] = url
         seen.update(kwargs)
@@ -63,3 +63,29 @@ def test_valid_shape_forwards_claim_token_not_internal_identity(monkeypatch):
     assert seen["headers"] == {"Authorization": f"Bearer {token}"}
     assert seen["json"]["model"] == "local/allowed"
     assert "internal-must-never-forward" not in repr(seen)
+
+
+@pytest.mark.parametrize("choice", [
+    {"message": {"content": "", "reasoning_content": "not a final answer"}, "finish_reason": "length"},
+    {"message": {"content": "", "reasoning_content": "not a final answer"}, "finish_reason": "stop"},
+    {"message": {"content": "partial"}, "finish_reason": "length"},
+    {"message": {"content": "filtered"}, "finish_reason": "content_filter"},
+    {"message": {"content": "unknown end"}},
+    {"message": {"content": "<think>unfinished"}, "finish_reason": "stop"},
+    {"message": {"content": "<think>reasoning only</think>"}, "finish_reason": "stop"},
+    {},
+])
+def test_reasoning_and_truncation_never_count_as_completed_work(monkeypatch, choice):
+    monkeypatch.setenv("HERMES_EXECUTOR_TOKEN", fixture_jwt(["local/allowed"]))
+    class Response:
+        status_code = 200
+        def json(self):
+            return {"choices": [choice], "usage": {"completion_tokens": 768}}
+    monkeypatch.setattr(adapter.requests, "post", lambda *a, **kw: Response())
+    from unittest.mock import MagicMock
+    fleet = MagicMock()
+    monkeypatch.setattr(adapter, "fleet", fleet)
+    result = adapter.call_self_task_llm("fixture", "local/allowed")
+    assert result["success"] is False
+    assert result["output"] == ""
+    assert fleet.record_outcome.call_args.kwargs["success"] is False
