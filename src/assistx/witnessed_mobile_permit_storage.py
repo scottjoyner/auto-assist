@@ -22,8 +22,11 @@ CREATE TABLE mobile_reservations (
     attempt_id TEXT NOT NULL UNIQUE,
     plan_sha256 TEXT NOT NULL,
     reserved_at_ms INTEGER NOT NULL CHECK(reserved_at_ms > 0),
+    permit_version INTEGER NOT NULL CHECK(permit_version IN (1,2)),
     dispatched_at_ms INTEGER CHECK(dispatched_at_ms >= reserved_at_ms),
-    slot_binding_sha256 TEXT CHECK(slot_binding_sha256 IS NULL OR dispatched_at_ms IS NOT NULL)
+    slot_binding_sha256 TEXT CHECK(slot_binding_sha256 IS NULL OR dispatched_at_ms IS NOT NULL),
+    CHECK(dispatched_at_ms IS NULL OR (permit_version=1 AND slot_binding_sha256 IS NULL)
+          OR (permit_version=2 AND slot_binding_sha256 IS NOT NULL))
 );
 CREATE TABLE mobile_phase_permits (
     permit_id TEXT PRIMARY KEY NOT NULL,
@@ -62,14 +65,26 @@ class WitnessedMobilePermitStorage:
 
     def reserve(self, *, attempt_id, request_sha256, plan_sha256,
                 preflight_permit_id, now_ms):
+        return self._reserve(attempt_id=attempt_id, request_sha256=request_sha256,
+                             plan_sha256=plan_sha256, preflight_permit_id=preflight_permit_id,
+                             now_ms=now_ms, permit_version=1)
+
+    def reserve_slot_bound(self, *, attempt_id, request_sha256, plan_sha256,
+                           preflight_permit_id, now_ms):
+        return self._reserve(attempt_id=attempt_id, request_sha256=request_sha256,
+                             plan_sha256=plan_sha256, preflight_permit_id=preflight_permit_id,
+                             now_ms=now_ms, permit_version=2)
+
+    def _reserve(self, *, attempt_id, request_sha256, plan_sha256,
+                 preflight_permit_id, now_ms, permit_version):
         _validate(attempt_id, request_sha256, plan_sha256, preflight_permit_id, now_ms)
         try:
             with self._authority._transaction() as conn:
                 _fresh(now_ms)
                 conn.execute(
                     "INSERT INTO mobile_reservations "
-                    "(request_sha256,attempt_id,plan_sha256,reserved_at_ms) VALUES(?,?,?,?)",
-                    (request_sha256, attempt_id, plan_sha256, now_ms),
+                    "(request_sha256,attempt_id,plan_sha256,reserved_at_ms,permit_version) VALUES(?,?,?,?,?)",
+                    (request_sha256, attempt_id, plan_sha256, now_ms, permit_version),
                 )
                 conn.execute(
                     "INSERT INTO mobile_phase_permits VALUES(?,?,'preflight')",
@@ -103,11 +118,12 @@ class WitnessedMobilePermitStorage:
                 changed = conn.execute(
                     "UPDATE mobile_reservations SET dispatched_at_ms=?,slot_binding_sha256=? "
                     "WHERE request_sha256=? AND attempt_id=? AND plan_sha256=? "
-                    "AND dispatched_at_ms IS NULL AND reserved_at_ms<=? "
+                    "AND dispatched_at_ms IS NULL AND reserved_at_ms<=? AND permit_version=? "
                     "AND EXISTS (SELECT 1 FROM mobile_phase_permits p "
                     "WHERE p.request_sha256=mobile_reservations.request_sha256 "
                     "AND p.phase='preflight')",
-                    (now_ms, slot_binding_sha256, request_sha256, attempt_id, plan_sha256, now_ms),
+                    (now_ms, slot_binding_sha256, request_sha256, attempt_id, plan_sha256, now_ms,
+                     2 if slot_binding_sha256 is not None else 1),
                 ).rowcount
                 if changed != 1:
                     raise AttemptDenied("mobile_dispatch_binding_denied")
