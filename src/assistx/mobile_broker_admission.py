@@ -220,10 +220,12 @@ class MobileBrokerAdmission:
                     raise ValueError()
                 if phase == "dispatch" and self.physical_slot_check(token,ident,target,slot_binding) is not True:
                     raise ValueError()
-                now = self.clock_ms()
-                if not doc["issued_at_ms"] <= now < doc["expires_at_ms"] or identity_from_claim(
-                        token=token,verifier=self.verifier,payload=payload,target=target,now_ms=now)!=ident:
-                    raise ValueError()
+            # Both permit versions must reject expired acknowledgements or
+            # regressed clocks. The durable spend stays committed on HOLD.
+            after = self.clock_ms()
+            if not now <= after < doc["expires_at_ms"] or identity_from_claim(
+                    token=token,verifier=self.verifier,payload=payload,target=target,now_ms=after)!=ident:
+                raise ValueError()
             return ident
         except Exception:
             raise MobileAdmissionDenied("mobile broker admission denied") from None
@@ -252,23 +254,36 @@ class MobileLiveAdmissionCheck:
                 return False
             start = self.clock_ms()
             claims = self.verifier.decode(token, audience="auto-router", now=start//1000)
-            state = read_claim_state(self.neo_factory, claims["task_id"])
-            now = self.clock_ms()
-            assert_claim_matches(claims, state)
-            if (state.get("active") is not True or state.get("status") not in ("CLAIMED", "RUNNING")
-                    or state.get("kind") != "mobile_model_inference_v1"
-                    or state.get("mobile_wire_sha256") != claims["mobile_artifact_scope"]["request_sha256"]
-                    or canonical_identity(state) != canonical_identity(claims)
-                    or identity.principal_sha256 != digest(b"assistx-mobile-principal-v1", canonical_identity(claims))
-                    or state["projection_expires_at_ts"] <= now
-                    or state["lease_expires_at_ts"] <= now
-                    or claims["exp"]*1000 > state["projection_expires_at_ts"]
-                    or type(state["checked_at_ms"]) is not int
-                    or not 0 <= now-state["checked_at_ms"] <= 2000
-                    or target.artifact_fingerprint != claims["mobile_artifact_scope"]["artifact_fingerprint"]):
+            def current_claim_is_valid():
+                state = read_claim_state(self.neo_factory, claims["task_id"])
+                now = self.clock_ms()
+                assert_claim_matches(claims, state)
+                return (
+                    owner_required()
+                    and state.get("active") is True
+                    and state.get("status") in ("CLAIMED", "RUNNING")
+                    and state.get("kind") == "mobile_model_inference_v1"
+                    and state.get("mobile_wire_sha256") == claims["mobile_artifact_scope"]["request_sha256"]
+                    and canonical_identity(state) == canonical_identity(claims)
+                    and identity.principal_sha256 == digest(b"assistx-mobile-principal-v1", canonical_identity(claims))
+                    and state["projection_expires_at_ts"] > now
+                    and state["lease_expires_at_ts"] > now
+                    and now < claims["exp"] * 1000 <= state["projection_expires_at_ts"]
+                    and type(state["checked_at_ms"]) is int
+                    and 0 <= now-state["checked_at_ms"] <= 2000
+                    and 0 <= now-start <= 2000
+                    and target.artifact_fingerprint == claims["mobile_artifact_scope"]["artifact_fingerprint"]
+                )
+
+            if not current_claim_is_valid():
                 return False
             if self.slot_check(target, claims["projection_generation"], identity, phase) is not True:
                 return False
-            return 0 <= self.clock_ms() - start <= 2000
+            # Slot validation may block while the authoritative task is revoked
+            # or reassigned. Read again before reporting admission. This is a
+            # bounded recheck, not an atomic cross-service spend transaction.
+            if not 0 <= self.clock_ms() - start <= 2000:
+                return False
+            return current_claim_is_valid()
         except Exception:
             return False
