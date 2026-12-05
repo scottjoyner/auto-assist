@@ -125,3 +125,46 @@ def verify_resolved_claim(*, ledger, grant, census_sha256, checkpoint_sha256,
         return read_closed_claim_census(ledger,grant)==first
     except Exception:
         return False
+
+
+def reconcile_witnessed_terminals(census, checkpoints):
+    """Exact-set recovery for the consumed subset of a permanently closed grant.
+
+    checkpoints is an independently pinned list of ExactLoopCheckpoint
+    instances. Missing, extra, repeated or mismatched evidence fails closed.
+    A terminal checkpoint alone does not prove the runtime slot was released.
+    Consumed attempts with pre-effect refusals require a separate path.
+    """
+    from .exact_loop_checkpoint import ExactLoopCheckpoint
+    from .inference_attempt_ledger import _digest
+    try:
+        if (not isinstance(census,ClaimAttemptCensus)
+                or not isinstance(checkpoints,(list,tuple))
+                or len(checkpoints)>_MAX_ATTEMPTS):
+            raise ValueError()
+        expected={a.request_key:a for a in census.attempts if a.consumed_at_ms is not None}
+        if len(expected)!=len(checkpoints):
+            raise ValueError()
+        observed={}
+        scopes=set()
+        executions=set()
+        for cp in checkpoints:
+            if not isinstance(cp,ExactLoopCheckpoint):
+                raise ValueError()
+            row=cp.recover_terminal_metadata()
+            key=_digest("request/v1",row["request_id"])
+            attempt=expected.get(key)
+            scope=json.dumps(cp.witness.identity(),sort_keys=True,separators=(",",":"))
+            if (key in observed or scope in scopes or row["execution_id"] in executions
+                    or attempt is None or row["attempt"]!=attempt.attempt
+                    or row["binding_sha256"]!=attempt.binding_sha256
+                    or row["persisted_at_ms"]<attempt.consumed_at_ms):
+                raise ValueError()
+            scopes.add(scope)
+            executions.add(row["execution_id"])
+            observed[key]=row
+        if set(observed)!=set(expected):
+            raise ValueError()
+        return tuple(observed[k] for k in sorted(observed))
+    except Exception:
+        raise AttemptDenied("closed_claim_terminal_evidence_unavailable") from None
