@@ -98,3 +98,67 @@ def test_scripts_and_compose_reference_trace_gate():
     assert 'check-kipnerter-trace-surface.py" preflight' in deploy
     assert "KIPNERTER_TRACE_OPERATOR_LOGINS=" in compose
     assert "KIPNERTER_MOBILE_GRAPH_RECEIPTS=${KIPNERTER_MOBILE_GRAPH_RECEIPTS:-0}" in compose
+
+
+def _configuration_fixture(tmp_path, mixed=False):
+    import os
+    import shutil
+    import subprocess
+    env,proof,witness=fixture(tmp_path)
+    checkout=tmp_path/"repo"
+    scripts=checkout/"scripts"
+    scripts.mkdir(parents=True)
+    for name in ("configure-kipnerter-tailnet-serve.sh","check-kipnerter-trace-surface.py"):
+        shutil.copy2(ROOT/"scripts"/name,scripts/name)
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(checkout),*args],text=True).strip()
+    git("init","-q")
+    git("add",".")
+    git("-c","user.name=Test","-c","user.email=test@example.invalid","commit","-qm","fixture")
+    sha=git("rev-parse","HEAD")
+    env["KIPNERTER_GATEWAY_SOURCE_SHA"]=sha
+    witness.write_text(json.dumps({**proof,"source_sha":sha}))
+    fake=tmp_path/"fake-bin"
+    fake.mkdir()
+    log=tmp_path/"calls"
+    def command(name,body):
+        target=fake/name
+        target.write_text("#!/bin/sh\nset -eu\n"+body+"\n")
+        target.chmod(0o755)
+    command("curl","exit 0")
+    command("tailscale","exit 0")
+    command("ss","printf '%s\\n' 'LISTEN 0 4096 127.0.0.1:8000 0.0.0.0:*'"+(
+        " 'LISTEN 0 4096 100.64.0.1:8000 0.0.0.0:*'" if mixed else ""))
+    command("sudo",'''if [ "$*" = "tailscale serve status --json" ]; then
+    printf '%s\\n' '{"Web":{"fixture.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9000"}}}}}'
+elif [ "$*" = "tailscale serve status" ]; then
+    printf '%s\\n' '|-- / proxy http://127.0.0.1:9000'
+elif [ "$1" = "tailscale" ] && [ "$2" = "serve" ]; then
+    printf '%s\\n' "$*" >> "$TRACE_TEST_LOG"
+else
+    exit 99
+fi''')
+    env={**os.environ,**env,"KIPNERTER_GATEWAY_APPLY":"1","KIPNERTER_GATEWAY_APPLY_OPERATOR_APPROVED":"1",
+         "TRACE_TEST_LOG":str(log),"PATH":str(fake)+":"+os.environ["PATH"]}
+    return scripts/"configure-kipnerter-tailnet-serve.sh",env,log
+
+
+def test_actual_shell_configuration_refuses_mixed_listener(tmp_path):
+    import subprocess
+    script,env,log=_configuration_fixture(tmp_path,mixed=True)
+    result=subprocess.run(["bash",str(script)],env=env,capture_output=True,text=True,timeout=10)
+    assert result.returncode!=0
+    assert "non-loopback listener prevents trace publication" in result.stderr
+    assert not log.exists()
+
+
+def test_actual_shell_configuration_only_adds_exact_reviewed_paths(tmp_path):
+    import subprocess
+    script,env,log=_configuration_fixture(tmp_path)
+    result=subprocess.run(["bash",str(script)],env=env,capture_output=True,text=True,timeout=10)
+    assert result.returncode==0,result.stderr
+    calls=log.read_text().splitlines()
+    for path in surface.TRACE_PATHS:
+        assert calls.count("tailscale serve --https=8443 --set-path="+path+" --bg http://127.0.0.1:8000"+path)==1
+    assert len(calls)==8
+    assert not any("reset" in c or "funnel" in c or "--set-path=/ " in c for c in calls)
