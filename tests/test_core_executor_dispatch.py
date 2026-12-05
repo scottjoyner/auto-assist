@@ -109,3 +109,41 @@ def test_retired_xwing_alias_does_not_reenter_legacy_path():
         with pytest.raises(module.RuntimeProjectionBlocked,match="retired core alias"):
             e._select_task_alias({"model":"local/ornith-1.5-35b"},inventory)
     finally:e.stop()
+
+@pytest.mark.parametrize("fault",["runtime","artifact","revision","generation","digest","model","loader"])
+def test_fresh_delivery_fence_withholds_core_completion(fault):
+    import copy
+    import hashlib
+    alias="local/inkling-2-mini";p=projected(alias)
+    doc={"generation":p.generation,"revision":"core","expires_at_ms":p.expires_at_ms,"providers":p.providers}
+    current=copy.deepcopy(doc)
+    tasks=[{"id":"task1","priority":"interactive","payload":{"model":alias,"prompt":"Review"}}]
+    state=SharedState(tasks,capacity=1)
+    ep=module.resolve_projected_endpoint(p,alias)
+    called=[]
+    def run(**kwargs):
+        called.append(True)
+        text="Reviewed work"
+        r={"model":alias,"provider_model":ep.policy.provider_model,"node_id":ep.policy.node_id,
+           "runtime_instance_id":ep.runtime_id,"model_instance_id":ep.model_instance_id,
+           "artifact_fingerprint":ep.artifact_fingerprint,"execution_path":"claim_bound_core_harness",
+           "content":text,"content_sha256":hashlib.sha256(text.encode()).hexdigest(),"exit_code":0,"harness_rounds":1}
+        if fault=="runtime":current["providers"][0]["runtime_instance_id"]="new-runtime"
+        if fault=="artifact":current["providers"][0]["models"][0]["artifact_fingerprint"]="sha256:"+"b"*64
+        if fault=="revision":current["revision"]="new"
+        if fault=="generation":current["generation"]+=1
+        if fault=="digest":r["content_sha256"]="0"*64
+        if fault=="model":r["model"]="local/qwen4-35b-a3b"
+        return r
+    run.preflight=None
+    def load():
+        if fault=="loader" and called:raise RuntimeError("projection unavailable")
+        return copy.deepcopy(current)
+    e=module.FleetExecutor(neo_factory=FakeFactory(state),projection_loader=load,core_dispatch=run,
+                           router_runner=lambda *_:pytest.fail("legacy fallback"))
+    e._list_ready_llm_tasks=lambda *_:tasks
+    try:
+        assert e.run_once()["claimed"]==1
+        wait_until_idle(e)
+        assert called==[True] and not state.completed
+    finally:e.stop()
