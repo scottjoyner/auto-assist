@@ -63,6 +63,10 @@ for key in (
         raise SystemExit("ingress witness did not pass " + key)
 PY
 
+if [[ "${KIPNERTER_GATEWAY_TRACE_SURFACE:-0}" == "1" ]]; then
+  python3 "$ROOT/scripts/check-kipnerter-trace-surface.py" preflight "$required"
+fi
+
 # Read-only preflight is the default. Do NOT automatically change Tailnet Serve.
 if [[ "${KIPNERTER_GATEWAY_APPLY:-0}" != "1" ]]; then
   printf 'kipnerter_gateway_preflight=passed; apply=false; no Serve changes\n'
