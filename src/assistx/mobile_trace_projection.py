@@ -58,7 +58,7 @@ _TOOLS = frozenset({"knowledge.read","trace.read","fleet.read"})
 
 def _loop_projection(record, kind):
     if (record.get("source")!="model_specific_agent_loop" or kind not in _LOOP_KINDS
-            or record.get("agent_profile") not in _PROFILES
+            or not isinstance(record.get("agent_profile"),str) or record["agent_profile"] not in _PROFILES
             or type(record.get("agent_round")) is not int or not 1<=record["agent_round"]<=6):
         return None
     model=record.get("model_handle")
@@ -67,7 +67,7 @@ def _loop_projection(record, kind):
     result={"profile":record["agent_profile"],"round":record["agent_round"],"model_handle":model}
     tool=record.get("tool")
     if kind.startswith("agentloop.tool."):
-        if tool not in _TOOLS:
+        if not isinstance(tool,str) or tool not in _TOOLS:
             return None
         result["tool"]=tool
     counts=[record.get(key) for key in ("prompt_tokens","completion_tokens","total_tokens")]
