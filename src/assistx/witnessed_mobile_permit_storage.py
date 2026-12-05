@@ -22,7 +22,8 @@ CREATE TABLE mobile_reservations (
     attempt_id TEXT NOT NULL UNIQUE,
     plan_sha256 TEXT NOT NULL,
     reserved_at_ms INTEGER NOT NULL CHECK(reserved_at_ms > 0),
-    dispatched_at_ms INTEGER CHECK(dispatched_at_ms >= reserved_at_ms)
+    dispatched_at_ms INTEGER CHECK(dispatched_at_ms >= reserved_at_ms),
+    slot_binding_sha256 TEXT CHECK(slot_binding_sha256 IS NULL OR dispatched_at_ms IS NOT NULL)
 );
 CREATE TABLE mobile_phase_permits (
     permit_id TEXT PRIMARY KEY NOT NULL,
@@ -81,18 +82,32 @@ class WitnessedMobilePermitStorage:
 
     def mark_dispatch_bound(self, *, attempt_id, request_sha256, plan_sha256,
                             dispatch_permit_id, now_ms):
+        return self._mark_dispatch(attempt_id=attempt_id, request_sha256=request_sha256,
+                                   plan_sha256=plan_sha256, dispatch_permit_id=dispatch_permit_id,
+                                   now_ms=now_ms, slot_binding_sha256=None)
+
+    def mark_dispatch_slot_bound(self, *, attempt_id, request_sha256, plan_sha256,
+                                 dispatch_permit_id, now_ms, slot_binding_sha256):
+        if type(slot_binding_sha256) is not str or not _SHA.fullmatch(slot_binding_sha256):
+            raise AttemptDenied("mobile_slot_binding_invalid")
+        return self._mark_dispatch(attempt_id=attempt_id, request_sha256=request_sha256,
+                                   plan_sha256=plan_sha256, dispatch_permit_id=dispatch_permit_id,
+                                   now_ms=now_ms, slot_binding_sha256=slot_binding_sha256)
+
+    def _mark_dispatch(self, *, attempt_id, request_sha256, plan_sha256,
+                       dispatch_permit_id, now_ms, slot_binding_sha256):
         _validate(attempt_id, request_sha256, plan_sha256, dispatch_permit_id, now_ms)
         try:
             with self._authority._transaction() as conn:
                 _fresh(now_ms)
                 changed = conn.execute(
-                    "UPDATE mobile_reservations SET dispatched_at_ms=? "
+                    "UPDATE mobile_reservations SET dispatched_at_ms=?,slot_binding_sha256=? "
                     "WHERE request_sha256=? AND attempt_id=? AND plan_sha256=? "
                     "AND dispatched_at_ms IS NULL AND reserved_at_ms<=? "
                     "AND EXISTS (SELECT 1 FROM mobile_phase_permits p "
                     "WHERE p.request_sha256=mobile_reservations.request_sha256 "
                     "AND p.phase='preflight')",
-                    (now_ms, request_sha256, attempt_id, plan_sha256, now_ms),
+                    (now_ms, slot_binding_sha256, request_sha256, attempt_id, plan_sha256, now_ms),
                 ).rowcount
                 if changed != 1:
                     raise AttemptDenied("mobile_dispatch_binding_denied")
