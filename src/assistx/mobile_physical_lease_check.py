@@ -8,6 +8,7 @@ physical effect lock on behalf of the caller.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 
 from .executor_security import ExecutorTokenCodec
@@ -16,11 +17,12 @@ from .mobile_broker_admission import (
     MobileAdmissionDenied, MobileAdmissionIdentity, MobileSlotBinding,
     MobileTarget, digest,
 )
-from .owner_identity import canonical_identity
+from .owner_identity import canonical_identity, owner_required
 
 
 def binding_from_lease(lease: SlotLease) -> MobileSlotBinding:
-    if not isinstance(lease, SlotLease) or type(lease.token) is not str:
+    if (not isinstance(lease, SlotLease) or type(lease.token) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", lease.token) is None):
         raise MobileAdmissionDenied("invalid physical lease")
     binding = MobileSlotBinding(
         lease.runtime_id, lease.generation, lease.slot, lease.epoch,
@@ -53,14 +55,15 @@ class MobilePhysicalLeaseCheck:
     def __call__(self, token, identity, target, binding):
         try:
             start = int(time.time()*1000)
-            if (not isinstance(identity, MobileAdmissionIdentity)
+            if (not owner_required() or not isinstance(identity, MobileAdmissionIdentity)
                     or not isinstance(target, MobileTarget)
                     or not isinstance(binding, MobileSlotBinding)):
                 return False
             target.validate()
             claims = self._verifier.decode(token, audience="auto-router", now=start//1000)
             owner = canonical_identity(claims)
-            if (identity.principal_sha256 != digest(b"assistx-mobile-principal-v1", owner)
+            if (type(claims.get("max_attempts")) is not int or claims["max_attempts"] != 1
+                    or identity.principal_sha256 != digest(b"assistx-mobile-principal-v1", owner)
                     or identity.claim_sha256 != digest(b"assistx-mobile-claim-v1", [
                         claims["task_id"], claims["claim_id"], claims["agent_id"],
                         claims["jti"], claims["exp"]])
