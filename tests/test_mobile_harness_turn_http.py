@@ -39,8 +39,18 @@ def configured(monkeypatch, tmp_path):
         return a
     return app, wire, store
 
+def _peer_client(app, peer):
+    # The pinned Starlette version has no TestClient(client=...) argument.
+    # Set the ASGI transport peer directly, not a spoofable request header.
+    async def with_peer(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": (peer, 12345)}
+        await app(scope, receive, send)
+    return TestClient(with_peer)
+
+
 def client(app, verified=True, peer="127.0.0.1"):
-    return TestClient(app(verified),client=(peer,12345))
+    return _peer_client(app(verified), peer)
 
 def test_submit_observe_idempotent(configured):
     app, wire, store=configured
