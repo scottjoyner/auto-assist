@@ -54,6 +54,17 @@ def physical(harness, tmp_path):
     return slots,held,custody,calls,checker
 
 
+def test_strict_owner_mode_is_mandatory_for_physical_validation(harness, physical, monkeypatch):
+    _, token, payload, target, _, _, _, _, _, verifier = harness
+    _, held, _, _, check = physical
+    identity = identity_from_claim(token=token,verifier=verifier,payload=payload,target=target,
+                                  now_ms=int(time.time()*1000))
+    binding = binding_from_lease(held[0])
+    assert check(token,identity,target,binding)
+    monkeypatch.setenv("ASSISTX_REQUIRE_OWNER_BINDING","false")
+    assert not check(token,identity,target,binding)
+
+
 def test_real_host_lease_checker_rejects_substitution_and_revocation(harness, physical):
     _, token, payload, target, _, _, _, _, _, verifier = harness
     slots, held, custody, calls, check = physical
