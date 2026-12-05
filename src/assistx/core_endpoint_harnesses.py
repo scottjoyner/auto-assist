@@ -48,3 +48,97 @@ def match_core_harness(alias, provider_model, profile):
     if entry.provider_model != provider_model or entry.profile != profile:
         raise ValueError("core endpoint binding mismatch")
     return entry
+
+
+@dataclass(frozen=True)
+class ProjectedEndpoint:
+    alias: str
+    policy: EndpointHarness
+    runtime_id: str
+    model_instance_id: str
+    artifact_fingerprint: str
+    context_window: int
+
+
+def resolve_projected_endpoint(projection, alias):
+    """Resolve one unambiguous model from the currently approved inventory.
+
+    Provider names in the signed projection are generated from node/runtime
+    identities and need not equal the static router configuration names.
+    The caller still must validate fresh claim, supply, and physical slot.
+    """
+    import time
+    policy = CORE_HARNESSES.get(alias)
+    if policy is None:
+        raise ValueError("unknown core endpoint alias")
+    expiry = getattr(projection, "expires_at_ms", None)
+    generation = getattr(projection, "generation", None)
+    if (type(expiry) is not int or expiry <= int(time.time()*1000)
+            or type(generation) is not int or generation <= 0):
+        raise ValueError("stale core projection")
+    found = []
+    for provider in getattr(projection, "providers", ()):
+        if not isinstance(provider, dict) or provider.get("enabled", True) is not True:
+            continue
+        for model in provider.get("models", ()):
+            if not isinstance(model, dict) or model.get("alias") != alias:
+                continue
+            runtime = provider.get("runtime_instance_id")
+            instance = model.get("model_instance_id")
+            artifact = model.get("artifact_fingerprint")
+            context = model.get("context_window")
+            slots = provider.get("parallel_slots")
+            if (provider.get("node_id") != policy.node_id
+                    or model.get("provider_model") != policy.provider_model
+                    or type(slots) is not int or slots <= 0
+                    or not all(isinstance(v,str) and v.strip() and len(v)<=256
+                               for v in (runtime,instance,artifact))
+                    or type(context) is not int or context <= 1
+                    or not isinstance(model.get("capabilities"), list)
+                    or "local_only" not in model["capabilities"]):
+                raise ValueError("projected core identity or capacity mismatch")
+            found.append(ProjectedEndpoint(alias,policy,runtime,instance,artifact,
+                                           min(context,policy.context_ceiling)))
+    if not found or any(x != found[0] for x in found[1:]):
+        raise ValueError("core endpoint missing or ambiguous in projection")
+    return found[0]
+
+
+_FAMILY_ORDER = MappingProxyType({
+    "engineering": ("local/inkling-2-mini","local/ornith-1.5-35b"),
+    "reasoning": ("local/qwen4-35b-a3b","local/ornith-1.5-35b","local/inkling-2-mini"),
+    "specialist": ("local/ornith-1.5-35b","local/inkling-2-mini"),
+    "classification": ("local/macbook-air-lfm3-omni-2b","local/deathstar-lfm3-omni-2b-q8"),
+    "interactive": ("local/deathstar-lfm3-omni-2b-q8","local/macbook-air-lfm3-omni-2b"),
+})
+
+
+def plan_core_endpoint(projection, *, task_family, allowed_aliases, requested_alias=None,
+                       busy_groups=(), dispatch_counts=None):
+    """Select an authorized projected candidate; never reserve a slot.
+
+    Busy-group and count inputs are scheduling hints only; the independent
+    broker must enforce resource capacity and ambiguity fences at effect time.
+    An explicit model request is never substituted.
+    """
+    if task_family not in _FAMILY_ORDER:
+        raise ValueError("unknown core task family")
+    allowed = set(allowed_aliases)
+    order = _FAMILY_ORDER[task_family]
+    if requested_alias is not None:
+        if requested_alias not in order:
+            raise ValueError("requested core endpoint incompatible with task family")
+        order = (requested_alias,)
+    candidates = []
+    for rank,alias in enumerate(order):
+        if alias not in allowed or CORE_HARNESSES[alias].resource_group in busy_groups:
+            continue
+        try:
+            resolved = resolve_projected_endpoint(projection,alias)
+        except ValueError:
+            continue
+        count = (dispatch_counts or {}).get(alias,0)
+        if type(count) is not int or count < 0:
+            raise ValueError("invalid dispatch count")
+        candidates.append((count,rank,resolved))
+    return min(candidates,key=lambda row:row[:2])[2] if candidates else None
