@@ -72,7 +72,7 @@ def test_transaction_lock_order_and_delivery_bindings():
 
 @pytest.mark.parametrize("change",[
     {"generation":99},{"revision":"changed"},{"approval":"revoked"},
-    {"owner_receipt":""},{"supply_generation":99},{"supply_slots":2},
+    {"owner_receipt":""},{"owner_receipt":"g"*64},{"owner_receipt":"a"*63},{"owner_receipt":True},{"supply_generation":99},{"supply_slots":2},
     {"claim_id":"other"},{"agent_id":"other"},{"task_status":"DONE"},
     {"execution_attempt":0},{"execution_attempt":True},
     {"supply_time":1},{"approval_expiry":1},{"task_expiry":1},
@@ -242,3 +242,25 @@ def test_real_graph_lost_ack_after_successful_commit(seeded_neo4j):
           OPTIONAL MATCH (t)-[:RELATED_MEMORY]->(m:MemoryItem)
           RETURN t.status AS status,count(DISTINCT r) AS runs,count(DISTINCT m) AS memories""").single()
         assert dict(row)=={"status":"DONE","runs":1,"memories":1}
+
+@pytest.mark.parametrize("phase",[m._LOCK_PROJECTION,m._LOCK_SUPPLY,m._LOCK_TASK,m._STATE,m._COMMIT])
+def test_precommit_failure_never_attempts_readback_or_retry(phase):
+    p,r,s=case()
+    tx=Tx(s)
+    run=tx.run
+    def broken(q,params):
+        if q==phase:
+            tx.calls.append((q,dict(params)))
+            raise OSError("injected before commit")
+        return run(q,params)
+    tx.run=broken
+    reads=[]
+    def read(q,params):
+        reads.append(q)
+        pytest.fail("readback without attempted commit")
+    neo=SimpleNamespace(_session=lambda:nullcontext(SimpleNamespace(
+        begin_transaction=lambda **kw:nullcontext(tx),run=read)))
+    with pytest.raises(OSError,match="injected before commit"):
+        m.complete_core_task(neo,task_id="task",agent_id="worker",claim_id="claim",projection=p,result=r)
+    assert tx.commits==0 and not reads
+    assert [q for q,_ in tx.calls].count(phase)==1
