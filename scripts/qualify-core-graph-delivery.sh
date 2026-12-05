@@ -44,7 +44,7 @@ for attempt in range(45):
                 auth=("neo4j", os.environ["TEST_NEO4J_PASSWORD"]),
                 connection_timeout=2, max_transaction_retry_time=0) as driver:
             with driver.session(database="neo4j") as session:
-                row = session.run("CALL dbms.components() YIELD versions,edition RETURN versions,edition").single(strict=True)
+                row = session.run("CALL dbms.components() YIELD name,versions,edition WHERE name = 'Neo4j Kernel' RETURN versions,edition").single(strict=True)
                 if row["edition"] != "community":
                     raise SystemExit("unexpected graph edition")
                 print("Disposable graph:", row["versions"], row["edition"], flush=True)
