@@ -92,7 +92,34 @@ def test_invalid_permits_never_reserve(harness):
     with pytest.raises(MobileAdmissionDenied):consume('preflight',a,proof=proof)
     assert ledger.state(a) is None
 
-@pytest.mark.parametrize('case',['valid','paused','pausing','changed_owner','changed_claim','changed_generation','changed_wire','wrong_kind','expired_lease','expired_projection','slot_denied','slot_error','strict_disabled','stale_read'])
+@pytest.mark.parametrize("phase", ["preflight", "dispatch"])
+def test_expired_acknowledgement_denies_without_releasing_spent_permit(harness, monkeypatch, phase):
+    issue,token,payload,target,permit,consume,allow,now,ledger,verifier=harness
+    attempt=uuid4().hex
+    if phase == "dispatch":
+        consume("preflight", attempt)
+    proof=permit(phase,attempt,changes={"expires_at_ms":now[0]+1})
+    method="reserve" if phase=="preflight" else "mark_dispatch_bound"
+    original=getattr(ledger,method)
+
+    def slow_ack(**kwargs):
+        result=original(**kwargs)
+        now[0]+=1
+        return result
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(ledger,method,slow_ack)
+        with pytest.raises(MobileAdmissionDenied):
+            consume(phase,attempt,proof=proof)
+    expected="reserved" if phase=="preflight" else "dispatch_started"
+    assert ledger.state(attempt)==expected
+    # A fresh permit cannot replay an already-spent phase.
+    with pytest.raises(MobileAdmissionDenied):
+        consume(phase,attempt)
+    assert ledger.state(attempt)==expected
+
+
+@pytest.mark.parametrize('case',['valid','paused','pausing','changed_owner','changed_claim','changed_generation','changed_wire','wrong_kind','expired_lease','expired_projection','slot_denied','slot_error','strict_disabled','stale_read','revoked_during_slot','wire_changed_during_slot','projection_changed_during_slot','owner_changed_during_slot','second_read_error'])
 def test_live_admission_uses_authoritative_claim_and_slot(harness,monkeypatch,case):
     from assistx.mobile_broker_admission import MobileLiveAdmissionCheck
     issue,token,payload,target,permit,consume,allow,now,ledger,verifier=harness
@@ -119,15 +146,24 @@ def test_live_admission_uses_authoritative_claim_and_slot(harness,monkeypatch,ca
             assert 't.mobile_wire_sha256 AS mobile_wire_sha256' in query and 't.kind AS kind' in query
             reads.append(params)
             return self
-        def single(self):return row
+        def single(self):
+            if case == 'second_read_error' and len(reads) == 2:
+                raise RuntimeError('authoritative state unavailable')
+            return row
     def slot_check(t,g,i,phase):
         assert (t,g,i,phase)==(target,claims['projection_generation'],ident,'dispatch')
         slots.append(phase)
         if case=='slot_error':raise RuntimeError('unavailable')
+        if case == 'revoked_during_slot': row['status'] = 'PAUSED'
+        if case == 'wire_changed_during_slot': row['mobile_wire_sha256'] = '0' * 64
+        if case == 'projection_changed_during_slot': row['projection_generation'] += 1
+        if case == 'owner_changed_during_slot': row['owner_subject'] = 'other'
         return case!='slot_denied'
     if case=='strict_disabled':monkeypatch.setenv('ASSISTX_REQUIRE_OWNER_BINDING','false')
     check=MobileLiveAdmissionCheck(verifier=verifier,neo_factory=Fake,slot_check=slot_check,
         clock_ms=(lambda:current+10000) if case=='stale_read' else (lambda:int(time.time()*1000)))
     assert check(token,ident,target,'dispatch') is (case=='valid')
-    assert bool(slots) is (case in {'valid','slot_denied','slot_error'})
-    assert bool(reads) is (case!='strict_disabled')
+    post_slot_cases = {'valid','revoked_during_slot','wire_changed_during_slot',
+                       'projection_changed_during_slot','owner_changed_during_slot','second_read_error'}
+    assert bool(slots) is (case in post_slot_cases | {'slot_denied','slot_error'})
+    assert len(reads) == (2 if case in post_slot_cases else 0 if case == 'strict_disabled' else 1)
