@@ -195,6 +195,7 @@ class ExecutionControlPlane:
                 MATCH (t:Task {id:$task_id, status:'PAUSED'})
                 MATCH (target:SwarmNode {node_id:$target_agent_id})
                 WHERE t.checkpoint_id IS NOT NULL
+                  AND t.foreground_pause_request_id IS NULL
                   AND coalesce(t.migration_count, 0) <
                       coalesce(t.max_migrations, 2)
                   AND coalesce(t.paused_from_agent_id, '') <> $target_agent_id
@@ -312,6 +313,7 @@ class ExecutionControlPlane:
                     """
                     MATCH (t:Task {status:'PAUSED'})
                     WHERE t.checkpoint_id IS NOT NULL
+                      AND t.foreground_pause_request_id IS NULL
                       AND t.migration_target_agent_id IS NOT NULL
                     RETURN t.id AS task_id,
                            t.migration_target_agent_id AS target_agent_id
