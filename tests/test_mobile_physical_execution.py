@@ -273,7 +273,7 @@ def test_independent_terminal_receipt_rejection_retains_slot(host):
     assert ledger.free_slots() == ()
 
 
-def test_mobile_host_attestation_includes_exact_effect_lock(host):
+def test_mobile_physical_lease_check_callback_includes_exact_effect_lock(host):
     effect, _, _ = make_effect(host)
     assert effect.check_lock(effect.lease, TARGET, IDENTITY)
     assert not effect.check_lock(
