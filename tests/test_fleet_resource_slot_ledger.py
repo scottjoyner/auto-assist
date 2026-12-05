@@ -89,7 +89,7 @@ def test_reuse_after_lease_expiry_advances_fence_and_rejects_original(ledger):
     first = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.validate_effect(first, now_ms=NOW + 501)
-    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501)
+    other = ledger.acquire("task-two", "claim-two", duration_ms=500, now_ms=NOW + 501, allow_expired_reclaim=True)
     assert other.slot == first.slot and other.epoch == first.epoch + 1
     with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
         ledger.release(first, now_ms=NOW + 501)
@@ -262,6 +262,32 @@ def test_same_task_new_claim_must_wait_for_prior_lease(ledger):
     ledger.validate_effect(active, now_ms=NOW + 1)
 
 
+@pytest.mark.parametrize("allow_expired_reclaim", [False, True])
+def test_expired_occupied_task_cannot_acquire_second_slot(ledger, allow_expired_reclaim):
+    first = ledger.acquire("same-task", "claim-1", duration_ms=100, now_ms=NOW)
+    assert ledger.free_slots(now_ms=NOW+101) == (1,)
+    with pytest.raises(SlotLeaseDenied, match="duplicate_active_task_claim"):
+        ledger.acquire("same-task", "claim-2", now_ms=NOW+101, slot_index=1,
+                       allow_expired_reclaim=allow_expired_reclaim)
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT task_id,fence_epoch FROM resource_slot ORDER BY slot").fetchall() == [
+            ("same-task",first.epoch),(None,0)]
+    other = ledger.acquire("other-task","claim-3", now_ms=NOW+101, slot_index=1)
+    assert other.slot == 1
+
+
+def test_small_clock_regression_cannot_revive_observed_expired_lease(ledger):
+    first = ledger.acquire("clock-task", "claim-a", duration_ms=100, now_ms=NOW)
+    # Successful snapshot commits time beyond expiry while retaining occupancy.
+    assert ledger.free_slots(now_ms=NOW+101) == (1,)
+    with pytest.raises(SlotLeaseDenied, match="resource_clock_rollback_or_corruption"):
+        ledger.validate_effect(first, now_ms=NOW+99)
+    with pytest.raises(SlotLeaseDenied, match="resource_clock_rollback_or_corruption"):
+        ledger.renew(first, now_ms=NOW+99)
+    with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
+        ledger.validate_effect(first, now_ms=NOW+102)
+
+
 def test_clock_rollback_fails_even_when_grant_and_slot_still_current(ledger):
     acquired = ledger.acquire("clock-task", "claim-a", now_ms=NOW + 20_000)
     with pytest.raises(SlotLeaseDenied, match="resource_clock_rollback_or_corruption"):
@@ -292,3 +318,80 @@ def test_default_staging_cli_does_not_create_resource_grant_or_do_inference(tmp_
     assert '"task_admission": "HOLD"' in output.stdout
     assert "EXPLICIT_STAGING_ONLY" in output.stdout
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["validate", "renew", "release"])
+def test_lease_expiring_while_waiting_for_writer_lock_is_denied(ledger, monkeypatch, operation):
+    from types import SimpleNamespace
+    lease = ledger.acquire("task-one", "claim-one", duration_ms=500, now_ms=NOW)
+    clock = [NOW + 100]
+    monkeypatch.setattr(SLOT_MODULE, "time", SimpleNamespace(time=lambda: clock[0] / 1000))
+    connect = ledger._connection
+    def delayed_connect():
+        conn = connect()
+        # Deterministic stand-in for waiting on the SQLite writer lock.
+        clock[0] = NOW + 501
+        return conn
+    monkeypatch.setattr(ledger, "_connection", delayed_connect)
+    with pytest.raises(SlotLeaseDenied, match="fence_or_lease_invalid"):
+        if operation == "validate":
+            ledger.validate_effect(lease)
+        elif operation == "renew":
+            ledger.renew(lease)
+        else:
+            ledger.release(lease)
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT fence_epoch,lease_expires_at_ms FROM resource_slot WHERE slot=?",
+                            (lease.slot,)).fetchone() == (lease.epoch,lease.expires_at_ms)
+
+
+def test_grant_expiring_while_waiting_for_writer_lock_cannot_acquire(ledger, monkeypatch):
+    from types import SimpleNamespace
+    clock = [NOW + 149_000]
+    monkeypatch.setattr(SLOT_MODULE, "time", SimpleNamespace(time=lambda: clock[0] / 1000))
+    connect = ledger._connection
+    def delayed_connect():
+        conn = connect()
+        clock[0] = NOW + 150_001
+        return conn
+    monkeypatch.setattr(ledger, "_connection", delayed_connect)
+    with pytest.raises(SlotLeaseDenied, match="grant_invalid_or_expired"):
+        ledger.acquire("task-one","claim-one")
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM resource_slot WHERE token_sha256 IS NOT NULL").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE resource_slot SET task_id='orphan' WHERE slot=0",
+    "UPDATE resource_slot SET lease_expires_at_ms=1 WHERE slot=0",
+    "UPDATE resource_slot SET token_sha256='" + "f"*64 + "' WHERE slot=0",
+])
+def test_inconsistent_empty_or_occupied_slot_rows_hold(ledger, sql):
+    with sqlite3.connect(ledger.path) as conn:
+        conn.execute(sql)
+    with pytest.raises(SlotLeaseDenied, match="slot_layout_invalid"):
+        ledger.acquire("task-one","claim-one",now_ms=NOW)
+
+
+def test_expired_physical_effect_is_held_by_default(ledger):
+    first = ledger.acquire("task-one","claim-one",duration_ms=500,now_ms=NOW,slot_index=0)
+    assert ledger.free_slots(now_ms=NOW+501) == (1,)
+    with pytest.raises(SlotLeaseDenied,match="slots_exhausted"):
+        ledger.acquire("task-two","claim-two",now_ms=NOW+501,slot_index=0)
+    second = ledger.acquire("task-two","claim-two",now_ms=NOW+501)
+    assert second.slot == 1
+    assert ledger.free_slots(now_ms=NOW+502) == ()
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute("SELECT fence_epoch,task_id FROM resource_slot WHERE slot=0").fetchone() == (first.epoch,first.task_id)
+
+
+@pytest.mark.parametrize("slot",[-1,2,True,"0"])
+def test_invalid_exact_slot_selection_is_denied(ledger,slot):
+    with pytest.raises(SlotLeaseDenied,match="invalid_requested_slot"):
+        ledger.acquire("task-one","claim-one",now_ms=NOW,slot_index=slot)
+
+
+@pytest.mark.parametrize("policy",[0,1,None,"false"])
+def test_invalid_reclaim_policy_is_denied(ledger,policy):
+    with pytest.raises(SlotLeaseDenied,match="invalid_reclaim_policy"):
+        ledger.acquire("task-one","claim-one",now_ms=NOW,allow_expired_reclaim=policy)
