@@ -86,14 +86,22 @@ def build_bound_attempt_broker(
                 raise AttemptDenied("invalid_task_identity")
             binding = DispatchBinding(**body.dispatch.model_dump())
             digest = binding.digest
-            _check_live(claims, read_claim(task_id))
+            def check_current():
+                state = read_claim(task_id)
+                _check_live(claims, state)
+                # PAUSING is still a live claim for legacy heartbeat/recovery,
+                # but must not reserve or consume a NEW physical effect.
+                if state.get("status") not in ("CLAIMED", "RUNNING"):
+                    raise AttemptDenied("claim_inactive")
+
+            check_current()
             operation = ledger.consume_dispatch if consume else ledger.reserve
             attempt = operation(
                 body.executor_token, request_id=body.request_id, model=body.model,
                 input_tokens=body.input_tokens, output_tokens=body.output_tokens, dispatch=binding,
             )
             # A post-commit refusal never refunds or reissues the consumed right.
-            _check_live(claims, read_claim(task_id))
+            check_current()
         except AttemptDenied as exc:
             if str(exc) in _DEFINITE_DENIALS:
                 raise HTTPException(409, "attempt_not_authorized") from None
