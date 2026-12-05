@@ -288,7 +288,7 @@ def test_broker_persisted_terminal_is_not_appended_twice(tmp_path):
         assert checkpoint.load_completion(fragment.work.task_id) is not None
 
 
-def test_graph_workflow_recovers_witnessed_terminal_after_broker_release_error(tmp_path):
+def test_graph_workflow_recovers_checkpointed_terminal_after_broker_release_error(tmp_path):
     args,flags,metrics=setup(tmp_path,parallel=1)
     checkpoint=_checkpoint(tmp_path,args)
     original=args["broker"]
