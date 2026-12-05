@@ -99,9 +99,33 @@ class MobilePermit:
     signature: str
 
 
+@dataclass(frozen=True)
+class MobileSlotBinding:
+    runtime_id: str
+    runtime_generation: int
+    slot: int
+    epoch: int
+    lease_token_sha256: str
+
+    def document(self):
+        if (type(self.runtime_id) is not str or not _LABEL.fullmatch(self.runtime_id)
+                or type(self.runtime_generation) is not int or self.runtime_generation < 1
+                or type(self.slot) is not int or not 0 <= self.slot < 16
+                or type(self.epoch) is not int or not 1 <= self.epoch < 2**63
+                or type(self.lease_token_sha256) is not str or not _SHA.fullmatch(self.lease_token_sha256)):
+            raise MobileAdmissionDenied("invalid physical slot binding")
+        return {"runtime_id": self.runtime_id, "runtime_generation": self.runtime_generation,
+                "slot": self.slot, "epoch": self.epoch, "lease_token_sha256": self.lease_token_sha256}
+
+    @property
+    def sha256(self):
+        return digest(b"assistx-mobile-physical-slot-v1", self.document())
+
+
 def permit_payload(*, identity: MobileAdmissionIdentity, attempt_id: str, phase: str,
                    authority_id: str, authority_generation: int, broker_id: str,
-                   broker_generation: int, permit_id: str, issued_at_ms: int, expires_at_ms: int):
+                   broker_generation: int, permit_id: str, issued_at_ms: int, expires_at_ms: int,
+                   slot_binding: MobileSlotBinding | None = None, version: int = 1):
     if (phase not in ("preflight","dispatch")
             or any(type(x) is not str or not _HEX.fullmatch(x) for x in (attempt_id,permit_id))
             or any(type(x) is not str or not _SHA.fullmatch(x) for x in (identity.reservation_sha256,identity.plan_sha256,identity.principal_sha256,identity.claim_sha256))
@@ -109,10 +133,18 @@ def permit_payload(*, identity: MobileAdmissionIdentity, attempt_id: str, phase:
             or any(type(x) is not int or x < 1 for x in (authority_generation,broker_generation,issued_at_ms,expires_at_ms))
             or not 0 < expires_at_ms-issued_at_ms <= 15000):
         raise MobileAdmissionDenied("invalid mobile permit")
-    return {"schema":"mobile-owner-permit.v1", "reservation_sha256":identity.reservation_sha256,
+    if (type(version) is not int or version not in (1, 2)
+            or (version == 1 and slot_binding is not None)
+            or (version == 2 and ((phase == "dispatch") != isinstance(slot_binding, MobileSlotBinding)))
+            or (phase == "preflight" and slot_binding is not None)):
+        raise MobileAdmissionDenied("invalid slot permit version")
+    doc = {"schema":f"mobile-owner-permit.v{version}", "reservation_sha256":identity.reservation_sha256,
             "plan_sha256":identity.plan_sha256,"principal_sha256":identity.principal_sha256,"claim_sha256":identity.claim_sha256,
             "attempt_id":attempt_id,"phase":phase,"authority_id":authority_id,"authority_generation":authority_generation,
             "broker_id":broker_id,"broker_generation":broker_generation,"permit_id":permit_id,"issued_at_ms":issued_at_ms,"expires_at_ms":expires_at_ms}
+    if version == 2:
+        doc["slot_binding"] = slot_binding.document() if slot_binding is not None else None
+    return doc
 
 
 class MobileBrokerAdmission:
@@ -123,7 +155,8 @@ class MobileBrokerAdmission:
     independent owner signer remain mandatory for deployment.
     """
     def __init__(self, *, ledger, claim_verifier, owner_public_key, authority_id,
-                 authority_generation, broker_id, broker_generation, live_check, clock_ms=None):
+                 authority_generation, broker_id, broker_generation, live_check, clock_ms=None,
+                 physical_slot_check=None):
         if not isinstance(owner_public_key, Ed25519PublicKey) or not callable(live_check):
             raise MobileAdmissionDenied("independent admission unavailable")
         if not isinstance(claim_verifier, ExecutorTokenCodec) or claim_verifier.public_key is None:
@@ -135,23 +168,34 @@ class MobileBrokerAdmission:
         self.ledger=ledger;self.verifier=claim_verifier;self.owner_key=owner_public_key
         self.authority_id=authority_id;self.authority_generation=authority_generation
         self.broker_id=broker_id;self.broker_generation=broker_generation
+        if physical_slot_check is not None and not callable(physical_slot_check):
+            raise MobileAdmissionDenied("physical slot checker unavailable")
+        self.physical_slot_check = physical_slot_check
         self.live_check=live_check;self.clock_ms=clock_ms or (lambda:int(time.time()*1000))
 
-    def consume(self, *, token, payload, target, attempt_id, permit, phase):
+    def consume(self, *, token, payload, target, attempt_id, permit, phase, slot_binding=None):
         try:
             now=self.clock_ms()
             ident=identity_from_claim(token=token,verifier=self.verifier,payload=payload,target=target,now_ms=now)
             if not isinstance(permit,MobilePermit) or not re.fullmatch(r"[0-9a-f]{128}",permit.signature) or len(permit.payload_json)>4096:
                 raise ValueError()
             doc=json.loads(permit.payload_json)
+            version = 2 if self.physical_slot_check is not None else 1
+            if slot_binding is not None and (not isinstance(slot_binding, MobileSlotBinding)
+                    or slot_binding.runtime_id != target.runtime_id
+                    or slot_binding.runtime_generation != target.runtime_generation):
+                raise ValueError()
             expected=permit_payload(identity=ident,attempt_id=attempt_id,phase=phase,authority_id=self.authority_id,
                 authority_generation=self.authority_generation,broker_id=self.broker_id,broker_generation=self.broker_generation,
-                permit_id=doc["permit_id"],issued_at_ms=doc["issued_at_ms"],expires_at_ms=doc["expires_at_ms"])
+                permit_id=doc["permit_id"],issued_at_ms=doc["issued_at_ms"],expires_at_ms=doc["expires_at_ms"],
+                version=version,slot_binding=slot_binding)
             raw=canonical(expected)
             if raw.decode()!=permit.payload_json or not doc["issued_at_ms"]<=now<doc["expires_at_ms"]:
                 raise ValueError()
             self.owner_key.verify(bytes.fromhex(permit.signature),_DOMAIN+raw)
             if self.live_check(token,ident,target,phase) is not True:
+                raise ValueError()
+            if version == 2 and phase == "dispatch" and self.physical_slot_check(token, ident, target, slot_binding) is not True:
                 raise ValueError()
             # Recheck time after independent live admission, before spending.
             now=self.clock_ms()
@@ -160,6 +204,10 @@ class MobileBrokerAdmission:
             if phase=="preflight":
                 self.ledger.reserve(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
                     plan_sha256=ident.plan_sha256,preflight_permit_id=doc["permit_id"],now_ms=now)
+            elif phase=="dispatch" and version == 2:
+                self.ledger.mark_dispatch_slot_bound(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
+                    plan_sha256=ident.plan_sha256,dispatch_permit_id=doc["permit_id"],now_ms=now,
+                    slot_binding_sha256=slot_binding.sha256)
             elif phase=="dispatch":
                 self.ledger.mark_dispatch_bound(attempt_id=attempt_id,request_sha256=ident.reservation_sha256,
                     plan_sha256=ident.plan_sha256,dispatch_permit_id=doc["permit_id"],now_ms=now)
