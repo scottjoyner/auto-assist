@@ -40,6 +40,11 @@ class ReservationReceipt(BaseModel):
 
 
 def _check_live(claims: Mapping[str, Any], state: Mapping[str, Any]) -> None:
+    # Also fence the authoritative task kind, including a valid legacy token
+    # that omits the mobile scope. Never let a generic broker issue its spend.
+    if ("mobile_artifact_scope" in claims or state.get("kind") == "mobile_model_inference_v1"
+            or state.get("mobile_wire_sha256") is not None):
+        raise AttemptDenied("mobile_attempt_authority_required")
     if state.get("active") is not True:
         raise AttemptDenied("claim_inactive")
     for field in ("task_id", "claim_id", "agent_id", "projection_generation"):

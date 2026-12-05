@@ -144,3 +144,47 @@ def test_sqlite_failure_during_consumption_is_hold(recoverable, monkeypatch):
     monkeypatch.setattr(ledger, "_transaction", unavailable)
     assert send(client, body, "consume").status_code == 503
     assert state(recoverable) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("marker", ["signed_scope", "legacy_task_kind", "legacy_wire"])
+def test_mobile_claim_never_spends_generic_witnessed_budget(recoverable, lab, marker):
+    ledger, _, grant, binding, witness, capsules = recoverable
+    _, signer, claims, _, _ = lab
+    # The witness fixture uses the same lab signer and claim.
+    claims = dict(claims)
+    if marker == "signed_scope":
+        claims["mobile_artifact_scope"] = {
+            "model_handle": "model:v1:" + "b"*32,
+            "artifact_fingerprint": "sha256:" + "a"*64,
+            "request_sha256": "c"*64,
+        }
+    def mark(row, count):
+        if marker == "legacy_task_kind":
+            row["kind"] = "mobile_model_inference_v1"
+        elif marker == "legacy_wire":
+            row["mobile_wire_sha256"] = "c"*64
+    client, body, _ = setup(recoverable, mark)
+    body["executor_token"] = signer.encode(claims)
+    for operation in ("reserve", "consume"):
+        response = send(client, body, operation)
+        assert response.status_code == 409
+        assert response.json() == {"detail": "attempt_not_authorized"}
+    assert state(recoverable) == (0, 0, 0)
+    assert not list(capsules.iterdir())
+
+
+def test_direct_ledger_rejects_signed_mobile_scope_without_witness_mutation(recoverable, lab):
+    ledger, _, _, binding, witness, capsules = recoverable
+    _, signer, claims, _, _ = lab
+    token = signer.encode(dict(claims, mobile_artifact_scope={
+        "model_handle": "model:v1:" + "b"*32,
+        "artifact_fingerprint": "sha256:" + "a"*64,
+        "request_sha256": "c"*64,
+    }))
+    from assistx.inference_attempt_ledger import AttemptDenied
+    for operation in (ledger.reserve, ledger.consume_dispatch):
+        with pytest.raises(AttemptDenied, match="mobile_attempt_authority_required"):
+            operation(token, request_id="r1", model="local/model",
+                      input_tokens=10, output_tokens=10, dispatch=binding)
+    assert state(recoverable) == (0, 0, 0)
+    assert not list(capsules.iterdir())

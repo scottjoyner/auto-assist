@@ -181,6 +181,11 @@ class DurableAttemptLedger:
     def _verified_request(self, token: str, request_id: str, model: str,
                           input_tokens: int, output_tokens: int):
         claims = self.verifier.decode(token, audience="auto-router")
+        # Mobile requests require the stable owner/request identity, independent
+        # phase permits and physical slot fence. The generic claim/JTI budget
+        # cannot substitute for that contract, even with a valid executor token.
+        if "mobile_artifact_scope" in claims:
+            raise AttemptDenied("mobile_attempt_authority_required")
         owner = canonical_identity(claims)
         scopes = claims.get("scopes")
         aliases = claims.get("allowed_model_aliases")
