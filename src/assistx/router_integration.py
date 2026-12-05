@@ -124,7 +124,7 @@ def _graph_summary(neo_factory: Callable[[], Any]) -> dict[str, Any]:
     neo = None
     try:
         neo = neo_factory()
-        with neo.driver.session() as s:
+        with neo._session() as s:
             labels = {row["label"] for row in s.run("CALL db.labels() YIELD label RETURN label")}
             task_row = s.run(
                 """
@@ -323,7 +323,7 @@ def _read_backlog_candidates(neo_factory: Callable[[], Any], limit: int, queue: 
     neo = None
     try:
         neo = neo_factory()
-        with neo.driver.session() as s:
+        with neo._session() as s:
             rows = s.run(
                 """
                 MATCH (t:Task)
