@@ -80,6 +80,8 @@ def read_claim_state(neo_factory: Callable[[], Any], task_id: str) -> dict[str, 
                        t.execution_attempt AS execution_attempt,
                        t.owner_issuer AS owner_issuer,
                        t.owner_subject AS owner_subject,
+                       t.kind AS kind,
+                       t.mobile_wire_sha256 AS mobile_wire_sha256,
                        s.generation AS projection_generation,
                        s.status AS projection_status,
                        s.expires_at_ts AS projection_expires_at_ts
