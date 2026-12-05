@@ -200,14 +200,15 @@ def test_slot_exhaustion_no_model_calls(monkeypatch):
         assert ledger.validates == 0 and not ledger.releases
 
 
-def test_post_model_revocation_withholds_response_and_releases(monkeypatch):
+def test_post_model_revocation_withholds_response_and_retains_slot(monkeypatch):
     observed = []
     monkeypatch.setattr(bridge, "run_bounded_fixed_inference", lambda: observed.append(1) or {"completion_tokens": 2})
     ledger = FakeLedger(revoke_after_effect=True)
     with local_server(ledger=ledger) as srv:
         code, result = post(srv)
         assert code == 423 and result["task_admission"] == "HOLD"
-        assert len(observed) == 1 and ledger.validates == 2 and len(ledger.releases) == 1
+        assert len(observed) == 1 and ledger.validates == 2 and not ledger.releases
+        assert result["reason"] == "upstream_effect_uncertain_slot_retained"
 
 
 def test_no_model_inference_when_malformed_or_missing_http_signature(monkeypatch):
@@ -224,6 +225,32 @@ def test_wrong_model_output_never_authorizes_gateway(monkeypatch):
     with local_server() as srv:
         code, result = post(srv)
         assert code == 423 and result["task_admission"] == "HOLD"
+        assert not srv.ledger.releases
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, OSError, ValueError])
+def test_uncertain_upstream_failure_retains_slot(monkeypatch, failure):
+    def fail():
+        raise failure("synthetic uncertain upstream effect")
+    monkeypatch.setattr(bridge, "run_bounded_fixed_inference", fail)
+    ledger = FakeLedger()
+    with local_server(ledger=ledger) as srv:
+        code, result = post(srv)
+        assert code == 423 and result["reason"] == "upstream_effect_uncertain_slot_retained"
+        assert len(ledger.acquires) == 1 and not ledger.releases
+        assert "completion_tokens" not in result
+
+
+def test_pre_effect_refusal_still_releases_without_invoking_model(monkeypatch):
+    class RefusedBeforeEffect(FakeLedger):
+        def validate_effect(self, lease):
+            raise bridge.SlotLeaseDenied("synthetic pre-effect refusal")
+    monkeypatch.setattr(bridge, "run_bounded_fixed_inference", lambda: pytest.fail("no model call"))
+    ledger = RefusedBeforeEffect()
+    with local_server(ledger=ledger) as srv:
+        code, result = post(srv)
+        assert code == 423 and result["reason"] == "host_slot_or_physical_model_unavailable"
+        assert len(ledger.releases) == 1
 
 
 def test_server_rejects_non_docker_interface_metadata(monkeypatch, tmp_path):
