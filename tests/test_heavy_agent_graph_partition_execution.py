@@ -268,6 +268,26 @@ def _reopen_checkpoint(tmp_path,args):
         initialize=False,clock_ms=lambda:1500)
 
 
+def test_broker_persisted_terminal_is_not_appended_twice(tmp_path):
+    args,flags,metrics=setup(tmp_path,parallel=1)
+    checkpoint=_checkpoint(tmp_path,args)
+    original=args["broker"]
+
+    def persist_before_return(profile,planned,deadline):
+        completion=original(profile,planned,deadline)
+        checkpoint.mark_terminal(planned.work.task_id,completion)
+        return completion
+
+    args["checkpoint"]=checkpoint
+    args["broker"]=persist_before_return
+    result=run_partition_workflow(**args)
+    assert result["status"]=="verified"
+    states=checkpoint.snapshot()
+    assert all(states[f.work.task_id]["state"]=="verified" for f in args["plan"].fragments)
+    for fragment in args["plan"].fragments:
+        assert checkpoint.load_completion(fragment.work.task_id) is not None
+
+
 def test_checkpoint_writes_a_durable_dispatch_fence_and_finalizes(tmp_path):
     args,flags,metrics=setup(tmp_path)
     checkpoint=_checkpoint(tmp_path,args);args["checkpoint"]=checkpoint
