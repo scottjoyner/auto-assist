@@ -89,3 +89,56 @@ def validate_broker_completion(value, endpoint, correlation_id, round_number):
         "router_request_id": value.router_request_id, "response_sha256": value.response_sha256,
         **expected, "usage": usage, "usage_source": "provider_reported" if usage is not None else None,
     }
+
+
+
+def completion_journal_json(value, *, correlation_id, round_number, model_handle, usage):
+    """Revalidate the metadata-only receipt before durable journal publication.
+
+    No response bytes, credentials, provider-controlled identity or new authority
+    are admitted here. The caller must already have validated a trusted broker
+    completion against the exact projected endpoint.
+    """
+    expected_keys = {
+        "schema_version", "source", "hardware_attested", "correlation_id", "round",
+        "router_request_id", "response_sha256", "node_id", "runtime_instance_id",
+        "model_instance_id", "provider_model", "artifact_fingerprint", "usage", "usage_source",
+    }
+    if (type(value) is not dict or set(value) != expected_keys
+            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or value["source"] != "trusted_broker_reported_completion"
+            or value["hardware_attested"] is not False
+            or not isinstance(correlation_id, str)
+            or not re.fullmatch(r"agentloop:[0-9a-f]{64}", correlation_id)
+            or value["correlation_id"] != correlation_id
+            or type(round_number) is not int or not 1 <= round_number <= 6
+            or type(value["round"]) is not int or value["round"] != round_number
+            or value["model_instance_id"] != model_handle):
+        raise ValueError("journal completion identity mismatch")
+    for name in ("node_id", "runtime_instance_id", "model_instance_id", "provider_model", "artifact_fingerprint"):
+        field = value[name]
+        if (not isinstance(field, str) or not 1 <= len(field) <= 256
+                or any(not 32 <= ord(c) < 127 for c in field)):
+            raise ValueError("invalid journal completion binding")
+    router = value["router_request_id"]
+    try:
+        if not isinstance(router, str) or str(uuid.UUID(router)) != router:
+            raise ValueError("invalid journal router identity")
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("invalid journal router identity") from None
+    digest = value["response_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("invalid journal response digest")
+    actual = value["usage"]
+    if actual is None:
+        if usage is not None or value["usage_source"] is not None:
+            raise ValueError("journal completion usage mismatch")
+    else:
+        if (type(actual) is not dict or set(actual) != {"prompt_tokens", "completion_tokens", "total_tokens"}
+                or not ReportedUsage(actual["prompt_tokens"], actual["completion_tokens"], actual["total_tokens"]).valid()
+                or value["usage_source"] != "provider_reported" or actual != usage):
+            raise ValueError("journal completion usage mismatch")
+    encoded = json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    if len(encoded.encode("ascii")) > 8192:
+        raise ValueError("journal completion metadata too large")
+    return encoded
