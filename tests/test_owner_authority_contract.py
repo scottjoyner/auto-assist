@@ -128,9 +128,10 @@ def owned_create(store,owner=PERSON_A,key="retry-1"):
     )
 
 
-def test_owned_create_and_retry_cannot_rewrite_task(monkeypatch):
+@pytest.mark.parametrize("constraint_type", ["UNIQUENESS", "NODE_PROPERTY_UNIQUENESS"])
+def test_owned_create_and_retry_cannot_rewrite_task(monkeypatch,constraint_type):
     import assistx.neo4j_client as module
-    store=MemoryStore()
+    store=MemoryStore(constraint_type)
     called=[]
     monkeypatch.setattr(module,"notify_task_created",lambda **kw:called.append(kw))
     first=owned_create(store)
@@ -150,7 +151,7 @@ def test_same_client_retry_id_separate_owners_not_alias(monkeypatch):
     assert store.writes==2
 
 
-@pytest.mark.parametrize("schema",[None,"NODE_KEY","RANGE"])
+@pytest.mark.parametrize("schema",[None,"NODE_KEY","RANGE","RELATIONSHIP_UNIQUENESS","RELATIONSHIP_PROPERTY_UNIQUENESS"])
 def test_schema_missing_or_wrong_type_never_writes(monkeypatch,schema):
     import assistx.neo4j_client as module
     monkeypatch.setattr(module,"notify_task_created",lambda **kw:None)
