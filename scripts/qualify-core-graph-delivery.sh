@@ -32,7 +32,9 @@ cd "$ROOT"
 env -i PATH="$PATH" HOME="$scratch" PYTHONDONTWRITEBYTECODE=1 \
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH="$ROOT/src:$ROOT/tests" \
   TEST_NEO4J_URI="bolt://127.0.0.1:$port" TEST_NEO4J_USER=neo4j \
-  TEST_NEO4J_PASSWORD="$pass" python3 -B - <<'PY'
+  TEST_NEO4J_PASSWORD="$pass" ASSISTX_NATIVE_DISPOSABLE_GRAPH=1 \
+  ASSISTX_NATIVE_TEST_NEO4J_URI="bolt://127.0.0.1:$port" \
+  ASSISTX_NATIVE_TEST_NEO4J_PASSWORD="$pass" python3 -B - <<'PY'
 import os
 import time
 import pytest
@@ -58,6 +60,10 @@ required = {
     "test_graph_core_publication_once_and_rejects_revoked_generation",
     "test_graph_generation_writer_wins_before_delivery_lock",
     "test_real_graph_lost_ack_after_successful_commit",
+    "test_real_graph_completed_and_read_only",
+    *{"test_real_graph_reject_incomplete_or_ambiguous_delivery[" + case + "]" for case in (
+        "missing_run", "duplicate_run", "missing_outcome", "duplicate_group",
+        "duplicate_relationship", "missing_event", "wrong_claim", "tampered_usage")},
 }
 class RequireRealGraph:
     def __init__(self):
@@ -75,5 +81,6 @@ class RequireRealGraph:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider",
+    "tests/test_mobile_harness_delivery_neo4j.py",
     "tests/test_core_graph_delivery.py"], plugins=[RequireRealGraph()]))
 PY

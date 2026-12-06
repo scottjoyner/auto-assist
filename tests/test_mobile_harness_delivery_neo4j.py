@@ -17,7 +17,8 @@ def real_graph():
     uri = os.environ.get("ASSISTX_NATIVE_TEST_NEO4J_URI", "")
     if os.environ.get("ASSISTX_NATIVE_DISPOSABLE_GRAPH") != "1" or not uri.startswith("bolt://127.0.0.1:"):
         pytest.skip("explicit disposable loopback graph required")
-    driver = GraphDatabase.driver(uri, auth=None)
+    password = os.environ.get("ASSISTX_NATIVE_TEST_NEO4J_PASSWORD")
+    driver = GraphDatabase.driver(uri, auth=("neo4j", password) if password else None)
     with driver.session(database="neo4j") as session:
         assert session.run("MATCH (n) RETURN count(n) AS n").single()["n"] == 0
         assert session.run("SHOW CONSTRAINTS YIELD name RETURN count(*) AS n").single()["n"] == 0
