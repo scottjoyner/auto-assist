@@ -29,6 +29,7 @@ class ComposeContractTests(unittest.TestCase):
                     "ASSISTX_URL": "http://api:8000",
                 },
             }
+        self.model["services"]["worker"]["environment"]["RQ_QUEUE"] = "assistx"
         self.model["services"]["api"]["ports"] = [{"host_ip": "127.0.0.1", "target": 8000}]
         self.model["services"]["hermes-adapter"]["profiles"] = ["canary-executor"]
 
@@ -56,6 +57,17 @@ class ComposeContractTests(unittest.TestCase):
                 model = copy.deepcopy(self.model)
                 model["services"]["worker"]["environment"][key] = value
                 self.assertTrue(module.validate(model))
+
+    def test_worker_queue_matches_api_producer(self):
+        for value in (None, "", "production", "assistx-canary"):
+            with self.subTest(value=value):
+                model = copy.deepcopy(self.model)
+                env = model["services"]["worker"]["environment"]
+                if value is None:
+                    env.pop("RQ_QUEUE")
+                else:
+                    env["RQ_QUEUE"] = value
+                self.assertIn("worker: queue must match API producer on isolated Redis", module.validate(model))
 
     def test_external_volume_rejected(self):
         self.model["volumes"]["state"]["external"] = True
