@@ -61,6 +61,7 @@ required = {
     "test_graph_generation_writer_wins_before_delivery_lock",
     "test_real_graph_lost_ack_after_successful_commit",
     "test_real_graph_completed_and_read_only",
+    "test_native_owner_writer_concurrent_retries",
     *{"test_real_graph_reject_incomplete_or_ambiguous_delivery[" + case + "]" for case in (
         "missing_run", "duplicate_run", "missing_outcome", "duplicate_group",
         "duplicate_relationship", "missing_event", "wrong_claim", "tampered_usage")},
@@ -82,5 +83,6 @@ class RequireRealGraph:
 
 raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider",
     "tests/test_mobile_harness_delivery_neo4j.py",
+    "tests/test_native_owner_writer_neo4j.py",
     "tests/test_core_graph_delivery.py"], plugins=[RequireRealGraph()]))
 PY
