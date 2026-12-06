@@ -1186,6 +1186,8 @@ class Neo4jClient:
                 MATCH (t:Task {id:$task_id})
                 WHERE t.status='READY'
                   AND (t.claim_id IS NULL OR t.claim_id <> $claim_id)
+                  AND (coalesce(t.kind,'') <> 'native_harness_turn' OR
+                       (coalesce(t.execution_attempt,0)=0 AND 'native_harness_turn' IN $capabilities))
                 OPTIONAL MATCH (t)-[:HAS_ALLOCATION]->(ar:AllocationReservation {status:'ACTIVE'})
                 WHERE ar.expires_at_ts > timestamp()
                 WITH t, ar

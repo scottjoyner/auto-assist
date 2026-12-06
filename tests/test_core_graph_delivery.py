@@ -264,3 +264,12 @@ def test_precommit_failure_never_attempts_readback_or_retry(phase):
         m.complete_core_task(neo,task_id="task",agent_id="worker",claim_id="claim",projection=p,result=r)
     assert tx.commits==0 and not reads
     assert [q for q,_ in tx.calls].count(phase)==1
+
+@pytest.mark.parametrize("delta,allowed",[(5000,True),(5001,False),(-120000,True),(-120001,False)])
+def test_supply_clock_exact_boundaries(delta,allowed):
+    p,r,s=case()
+    s["supply_time"]=s["now_ms"]+delta
+    params={"generation":p.generation,"revision":p.revision,"slots":1,
+            "projection_expiry":p.expires_at_ms,"freshness_ms":120000,
+            "claim_id":"claim","agent_id":"worker"}
+    assert m._state_valid(s,params) is allowed

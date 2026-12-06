@@ -434,6 +434,27 @@ class FleetExecutor:
     def _select_task_alias(self, payload, projection, *, pinned=None, task=None):
         """Plan a core task only inside its declared scope; a signed claim and
         independent physical slot are still required at effect time."""
+        from .mobile_harness_turns import KIND, verify_projected_task
+        if (task or {}).get("kind") == KIND or "native_harness_turn" in payload or "native_harness_seal" in payload:
+            try:
+                from .mobile_agent_routes import _allowed_tailnet_login, _configured_mobile_handle_secret
+                from .owner_identity import owner_required
+                subject = (task or {}).get("owner_subject")
+                allowed = {v.strip().lower() for v in
+                           os.getenv("KIPNERTER_HARNESS_ALLOWED_LOGINS", "").split(",") if v.strip()}
+                if (os.getenv("KIPNERTER_MOBILE_HARNESS_TURNS", "0") != "1" or not owner_required()
+                        or not isinstance(subject, str) or subject.strip().lower() not in allowed
+                        or not _allowed_tailnet_login(subject)
+                        or self.core_dispatch is None
+                        or self.core_dispatch.require_physical_completion is not True):
+                    raise ValueError("native harness authority unavailable")
+                checked = verify_projected_task(task, projection=projection,
+                    secret=_configured_mobile_handle_secret(), agent_id=EXECUTOR_AGENT_ID,
+                    before_claim=pinned is None)
+                if checked != payload or (pinned is not None and pinned != checked["model"]):
+                    raise ValueError("native harness selection changed")
+            except Exception:
+                raise RuntimeProjectionBlocked("native harness turn binding unavailable") from None
         requested = str(payload.get("model") or "").strip()
         if requested in RETIRED_CORE_ALIASES or pinned in RETIRED_CORE_ALIASES:
             raise RuntimeProjectionBlocked("retired core alias requires fresh admission")
@@ -810,7 +831,7 @@ class FleetExecutor:
         claimed = neo.claim_task(
             task_id,
             EXECUTOR_AGENT_ID,
-            capabilities=["llm"],
+            capabilities=["llm", "native_harness_turn"] if task.get("kind") == "native_harness_turn" else ["llm"],
             lease_seconds=TASK_LEASE_SECONDS,
         )
         if not claimed or claimed.get("claimed") is not True:
@@ -987,10 +1008,14 @@ def _start_executor_loop(*, core_dispatch: CoreExecutorDispatch | None = None) -
         "on",
     }
     if not enabled:
+        if core_dispatch is not None:
+            raise RuntimeError("configured core executor is disabled")
         logger.info("fleet executor: disabled by ASSISTX_FLEET_EXECUTOR_ENABLED")
         return
     with _executor_start_lock:
         if _executor_started:
+            if core_dispatch is not None:
+                raise RuntimeError("configured core executor cannot replace an existing loop")
             return
         _executor_started = True
         executor = FleetExecutor(core_dispatch=core_dispatch)
