@@ -526,6 +526,8 @@ _api_logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from .core_startup import seal_core_executor, start_bound_executor
+    core_dispatch = seal_core_executor(app)
     validate_runtime_configuration(strict=True)
     try:
         neo = Neo4jClient()
@@ -564,8 +566,11 @@ async def lifespan(app: FastAPI):
         _lifespan_logger.warning(f"Stale claim reaper not started: {e}")
     try:
         from .fleet_executor import _start_executor_loop
-        _start_executor_loop()
+        start_bound_executor(core_dispatch, _start_executor_loop)
     except Exception as e:
+        if core_dispatch is not None:
+            # Explicitly bound startup must never silently fall back.
+            raise RuntimeError("configured core executor startup failed") from None
         _lifespan_logger.warning(f"Fleet executor not started: {e}")
     try:
         start_recovery_reconciler(Neo4jClient)
