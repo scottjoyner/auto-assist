@@ -145,7 +145,8 @@ def compose_projects_from_labels(rows) -> dict[str, list[str]]:
     """Turn ``com.docker.compose.*`` label rows into project -> config files.
 
     ``rows`` is any iterable of label mappings (as returned by a read-only
-    ``docker inspect`` collector). The config-files label is colon-separated.
+    ``docker inspect`` collector). Docker Compose uses comma-separated config paths; retain support for
+    historical colon-separated snapshots.
     Pure function: no docker call is made here.
     """
     projects: dict[str, set[str]] = {}
@@ -154,7 +155,8 @@ def compose_projects_from_labels(rows) -> dict[str, list[str]]:
         if not name:
             continue
         raw = labels.get("com.docker.compose.project.config_files") or ""
-        files = [part for part in str(raw).split(":") if part]
+        separator = "," if "," in str(raw) else ":"
+        files = [part for part in str(raw).split(separator) if part]
         projects.setdefault(str(name), set()).update(files)
     return {name: sorted(files) for name, files in projects.items()}
 
@@ -172,16 +174,22 @@ def load_compose_projects(path=None) -> tuple[dict[str, list[str]], str]:
         return {}, ""
     snapshot = Path(source)
     try:
-        data = json.loads(snapshot.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        return {}, f"unreadable compose provenance manifest {snapshot}: {exc}"
-    projects = data.get("projects", data) if isinstance(data, dict) else {}
-    if not isinstance(projects, dict):
-        return {}, f"compose provenance manifest {snapshot} has no 'projects' mapping"
-    return {
-        str(name): [str(f) for f in (files or [])]
-        for name, files in projects.items()
-    }, ""
+        data = json.loads(snapshot.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return {}, f"unreadable compose provenance manifest {snapshot}: {type(exc).__name__}"
+    if not isinstance(data, dict):
+        return {}, f"compose provenance manifest {snapshot} is not a mapping"
+    projects = data.get("projects", data)
+    if not isinstance(projects, dict) or not projects:
+        return {}, f"compose provenance manifest {snapshot} has no nonempty projects mapping"
+    for name, files in projects.items():
+        if not isinstance(name, str) or not name.strip():
+            return {}, f"compose provenance manifest {snapshot} has an invalid project name"
+        if not isinstance(files, list) or not all(
+            isinstance(f, str) and f.strip() and Path(f).is_absolute() for f in files
+        ):
+            return {}, f"compose provenance manifest {snapshot} has invalid config-file paths"
+    return projects, ""
 
 
 def compose_findings(projects, only_project=None) -> list[dict]:
