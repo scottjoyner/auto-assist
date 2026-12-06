@@ -37,3 +37,35 @@ def test_unready_supervisor_does_not_claim(queue):
     s=HeavyWorkerSupervisor(queue,[Worker('w',execute)],authorize_worker=ALLOW,authorize_owner=ALLOW,ready=lambda:False)
     assert s.tick()['outcomes']=={'unavailable':1}
     assert queue.get('a',a['task_id'])['status']=='queued'
+
+
+
+def test_partial_and_blocked_results_are_reported_as_degraded(monkeypatch):
+    import assistx.heavy_worker_supervisor as module
+
+    class FakeQueue:
+        def health(self):
+            return {"unresolved_claims": 0}
+
+    for state in ("partial", "blocked"):
+        monkeypatch.setattr(module, "run_one", lambda *args, _state=state, **kwargs: {"status": _state})
+        supervisor = HeavyWorkerSupervisor(
+            FakeQueue(), [Worker("w", lambda *_: None)],
+            authorize_worker=ALLOW, authorize_owner=ALLOW, ready=lambda: True,
+        )
+        assert supervisor.tick()["status"] == "hold"
+
+
+def test_supervisor_holds_when_queue_has_unresolved_claims(monkeypatch):
+    import assistx.heavy_worker_supervisor as module
+
+    class FakeQueue:
+        def health(self):
+            return {"unresolved_claims": 1}
+
+    monkeypatch.setattr(module, "run_one", lambda *args, **kwargs: None)
+    supervisor = HeavyWorkerSupervisor(
+        FakeQueue(), [Worker("w", lambda *_: None)],
+        authorize_worker=ALLOW, authorize_owner=ALLOW, ready=lambda: True,
+    )
+    assert supervisor.tick()["status"] == "hold"
