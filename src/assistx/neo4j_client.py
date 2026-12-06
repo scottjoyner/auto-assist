@@ -746,7 +746,11 @@ class Neo4jClient:
                 """,
                 {"name": OWNER_CONSTRAINT},
             ).single()
-            if (not constraint or constraint.get("type") != "UNIQUENESS"
+            # Cypher 5 and Cypher 25 expose different names for the same
+            # node property uniqueness constraint. Do not accept relationship
+            # uniqueness or key/existence constraints as substitutes.
+            if (not constraint or constraint.get("type") not in
+                ("UNIQUENESS", "NODE_PROPERTY_UNIQUENESS")
                 or list(constraint.get("labelsOrTypes") or []) != ["Task"]
                 or list(constraint.get("properties") or []) != ["owner_idempotency_key"]):
                 raise ValueError("exact Task owner uniqueness constraint missing: NO_GO")
