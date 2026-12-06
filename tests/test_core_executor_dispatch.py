@@ -150,7 +150,10 @@ def test_fresh_delivery_fence_withholds_core_completion(fault):
 
 def test_projection_loader_cancellation_prevents_token_issue():
     alias="local/inkling-2-mini"
-    projection=projected(alias)
+    p=projected(alias)
+    projection=module.ProjectionInventory.from_document({
+        "generation":p.generation,"revision":"core","expires_at_ms":p.expires_at_ms,
+        "providers":p.providers})
     cancelled=threading.Event()
     def load():
         cancelled.set()

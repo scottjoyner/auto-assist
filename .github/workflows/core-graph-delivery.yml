@@ -1,0 +1,49 @@
+name: Core transactional delivery real graph qualification
+
+on:
+  pull_request:
+    paths:
+      - 'src/assistx/core_graph_delivery.py'
+      - 'src/assistx/mobile_harness_*.py'
+      - 'tests/test_mobile_harness_*.py'
+      - 'tests/test_native_owner_writer_neo4j.py'
+      - 'migrations/20261018_task_owner_unique.cypher'
+      - 'src/assistx/owner_identity.py'
+      - 'src/assistx/fleet_executor.py'
+      - 'src/assistx/neo4j_client.py'
+      - 'tests/test_core_graph_delivery.py'
+      - 'tests/conftest.py'
+      - 'scripts/qualify-core-graph-delivery.sh'
+      - '.github/workflows/core-graph-delivery.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['neo4j:5.26.0', 'neo4j:2026.08.1']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install test dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Acquire disposable Community database
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: docker pull "$IMAGE"
+      - name: Require native answer reconciliation, real transaction and lost acknowledgement tests
+        env:
+          IMAGE: ${{ matrix.image }}
+          ASSISTX_RUN_CORE_GRAPH_QUALIFICATION: '1'
+        run: bash scripts/qualify-core-graph-delivery.sh "$IMAGE"

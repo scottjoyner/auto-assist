@@ -746,7 +746,11 @@ class Neo4jClient:
                 """,
                 {"name": OWNER_CONSTRAINT},
             ).single()
-            if (not constraint or constraint.get("type") != "UNIQUENESS"
+            # Cypher 5 and Cypher 25 expose different names for the same
+            # node property uniqueness constraint. Do not accept relationship
+            # uniqueness or key/existence constraints as substitutes.
+            if (not constraint or constraint.get("type") not in
+                ("UNIQUENESS", "NODE_PROPERTY_UNIQUENESS")
                 or list(constraint.get("labelsOrTypes") or []) != ["Task"]
                 or list(constraint.get("properties") or []) != ["owner_idempotency_key"]):
                 raise ValueError("exact Task owner uniqueness constraint missing: NO_GO")
@@ -1186,6 +1190,8 @@ class Neo4jClient:
                 MATCH (t:Task {id:$task_id})
                 WHERE t.status='READY'
                   AND (t.claim_id IS NULL OR t.claim_id <> $claim_id)
+                  AND (coalesce(t.kind,'') <> 'native_harness_turn' OR
+                       (coalesce(t.execution_attempt,0)=0 AND 'native_harness_turn' IN $capabilities))
                 OPTIONAL MATCH (t)-[:HAS_ALLOCATION]->(ar:AllocationReservation {status:'ACTIVE'})
                 WHERE ar.expires_at_ts > timestamp()
                 WITH t, ar
