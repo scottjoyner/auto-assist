@@ -903,6 +903,167 @@ def register_mobile_agent_routes(
                 detail={"error": "runtime_catalog_unavailable"},
             ) from exc
 
+    @router.get("/api/v1/agent/harness-targets", tags=["kipnerter-mobile"])
+    def mobile_harness_targets(request: Request):
+        # Deliberately separate from legacy Basic authentication and the
+        # artifact-only direct catalog. No dispatch authority is issued here.
+        headers = {"Cache-Control": "private, no-store"}
+
+        def authorize():
+            try:
+                _require_evidence_peer(request)
+                identity = _tailnet_identity(request)
+                allowed = {value.strip().lower() for value in
+                           os.getenv("KIPNERTER_HARNESS_ALLOWED_LOGINS", "").split(",")
+                           if value.strip()}
+                if identity is None or identity[0].strip().lower() not in allowed:
+                    raise HTTPException(status_code=403)
+                return _account_id(identity[0])
+            except HTTPException:
+                raise HTTPException(status_code=403, detail="Harness catalog access denied",
+                                    headers=headers) from None
+
+        if os.getenv("KIPNERTER_MOBILE_HARNESS_CATALOG", "0") != "1":
+            raise HTTPException(status_code=404, detail="Harness catalog unavailable",
+                                headers=headers)
+        account = authorize()
+        try:
+            from .mobile_harness_targets import candidates, public_candidate
+            projection = _current_runtime_projection()
+            if projection.get("schema_version") != "2":
+                raise ValueError("canonical projection required")
+            targets = candidates(projection, handle_secret=_configured_mobile_handle_secret())
+            # Fixed policy labels, never raw provider routing coordinates.
+            labels = {
+                "local/inkling-2-mini": ("Inkling 2 Mini", "X1-370"),
+                "local/qwen4-35b-a3b": ("Qwen4 35B A3B", "X1-370"),
+                "local/xwing-inkling-2-mini": ("Inkling 2 Mini", "X-Wing"),
+                "local/deathstar-lfm3-omni-2b-q8": ("LFM3 Omni 2B", "Deathstar"),
+                "local/macbook-air-lfm3-omni-2b": ("LFM3 Omni 2B", "MacBook Air"),
+            }
+            rows = []
+            for target in targets:
+                name, host = labels[target.endpoint.alias]
+                rows.append({**public_candidate(target), "display_name": name,
+                             "host_label": host})
+            result = {
+                "schema_version": "1",
+                "source": "assistx-core-harness-candidates",
+                "account_id": account,
+                "generated_at_ms": projection["generated_at_ms"],
+                "expires_at_ms": projection["expires_at_ms"],
+                "targets": rows,
+            }
+        except Exception:
+            raise HTTPException(status_code=503, detail="Harness catalog unavailable",
+                                headers=headers) from None
+        if (os.getenv("KIPNERTER_MOBILE_HARNESS_CATALOG", "0") != "1"
+                or authorize() != account):
+            raise HTTPException(status_code=403, detail="Harness catalog access denied",
+                                headers=headers)
+        if result["expires_at_ms"] <= int(time.time() * 1000):
+            raise HTTPException(status_code=503, detail="Harness catalog unavailable",
+                                headers=headers)
+        return JSONResponse(content=result, headers=headers)
+
+    def native_turn_owner(request: Request):
+        from .owner_identity import authenticated_owner, owner_required
+        headers = {"Cache-Control": "private, no-store"}
+        if os.getenv("KIPNERTER_MOBILE_HARNESS_TURNS", "0") != "1" or not owner_required():
+            raise HTTPException(status_code=404, detail="Harness turns unavailable", headers=headers)
+        try:
+            _require_evidence_peer(request)
+            identity = _tailnet_identity(request)
+            allowed = {v.strip().lower() for v in
+                       os.getenv("KIPNERTER_HARNESS_ALLOWED_LOGINS", "").split(",") if v.strip()}
+            if identity is None or identity[0].strip().lower() not in allowed:
+                raise ValueError("harness scope required")
+            return authenticated_owner(request.scope, identity[0])
+        except (HTTPException, ValueError):
+            raise HTTPException(status_code=403, detail="Harness turn access denied", headers=headers) from None
+
+    def native_turn_store():
+        if fleet_evidence_factory is None:
+            raise HTTPException(status_code=503, detail="Harness turn store unavailable",
+                                headers={"Cache-Control": "private, no-store"})
+        return fleet_evidence_factory()
+
+    @router.post("/api/v1/agent/harness-turns", tags=["kipnerter-mobile"])
+    async def mobile_submit_harness_turn(request: Request):
+        from .mobile_harness_turns import TurnConflict, submit_turn, validate_wire
+        headers = {"Cache-Control": "private, no-store"}
+        owner = native_turn_owner(request)
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 65536:
+                raise HTTPException(status_code=413, detail="Native turn too large", headers=headers)
+            raw.extend(chunk)
+        def unique(pairs):
+            out = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError("duplicate field")
+                out[key] = value
+            return out
+        try:
+            wire = validate_wire(json.loads(raw, object_pairs_hook=unique))
+        except (ValueError, UnicodeError, RecursionError):
+            raise HTTPException(status_code=422, detail="Invalid native turn", headers=headers) from None
+        def submit():
+            neo = native_turn_store()
+            try:
+                return submit_turn(neo, owner=owner, wire=wire,
+                    projection_loader=_current_runtime_projection,
+                    secret=_configured_mobile_handle_secret(),
+                    agent_id=os.getenv("FLEET_EXECUTOR_AGENT_ID", "fleet-executor").strip(),
+                    authorize=lambda: native_turn_owner(request))
+            finally:
+                neo.close()
+        try:
+            result = await asyncio.to_thread(submit)
+        except HTTPException:
+            raise
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="Harness turn access denied", headers=headers) from None
+        except TurnConflict:
+            raise HTTPException(status_code=409, detail="Native turn conflict", headers=headers) from None
+        except Exception:
+            # An acknowledgement may have been lost. Observe the same turn ID;
+            # this response must not encourage resubmission under a new ID.
+            raise HTTPException(status_code=503, detail="Native turn unconfirmed; observe existing turn",
+                                headers=headers) from None
+        if native_turn_owner(request) != owner:
+            raise HTTPException(status_code=403, detail="Harness turn access denied", headers=headers)
+        return JSONResponse(content={"schema_version":"1", "account_id":_account_id(owner["owner_subject"]),
+                                     **result}, status_code=202, headers=headers)
+
+    @router.get("/api/v1/agent/harness-turns/{turn_id}", tags=["kipnerter-mobile"])
+    def mobile_observe_harness_turn(turn_id: str, request: Request):
+        from .mobile_harness_turns import observe_turn
+        headers = {"Cache-Control": "private, no-store"}
+        owner = native_turn_owner(request)
+        import re
+        if not re.fullmatch(r"[0-9a-f]{32}", turn_id):
+            raise HTTPException(status_code=404, detail="Native turn unavailable", headers=headers)
+        try:
+            neo = native_turn_store()
+            try:
+                result = observe_turn(neo, owner=owner, turn_id=turn_id,
+                    secret=_configured_mobile_handle_secret(),
+                    agent_id=os.getenv("FLEET_EXECUTOR_AGENT_ID", "fleet-executor").strip())
+            finally:
+                neo.close()
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=503, detail="Native turn observation unavailable", headers=headers) from None
+        if native_turn_owner(request) != owner:
+            raise HTTPException(status_code=403, detail="Harness turn access denied", headers=headers)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Native turn unavailable", headers=headers)
+        return JSONResponse(content={"schema_version":"1", "account_id":_account_id(owner["owner_subject"]),
+                                     **result}, headers=headers)
+
     @router.post("/api/v1/model/chat/completions", tags=["kipnerter-mobile"])
     async def mobile_model_chat(
         body: MobileModelChatIn,

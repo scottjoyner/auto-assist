@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .deps import load_aioredis_module, load_prometheus_client, load_queue_class, load_redis_module, multipart_available
 from .logging_utils import install_logging_middleware, setup_logging
 from .runtime import build_runtime_health, runtime_profile, validate_runtime_configuration
+from .internal_service_auth import internal_service_identity
 from .benchmark_controller import BenchmarkController, publish_benchmark_outcome
 from .controller_runtime import Neo4jControllerStore
 from .loadout_control import LoadoutControlPlane, Neo4jLoadoutStore
@@ -667,7 +668,7 @@ app.add_middleware(
 )
 
 # Include the Phase 2 swarm router with auth dependency
-from .swarm_routes import router as swarm_router, set_auth_dependency
+from .swarm_routes import router as swarm_router, set_auth_dependency, set_service_auth_dependency
 app.include_router(swarm_router)
 
 # Mount static & templates like v1
@@ -802,8 +803,28 @@ def auth(
     return user
 
 
-# Inject the auth dependency into swarm routes
+def internal_service_token_auth(request: Request) -> str:
+    """Authenticate the narrowly scoped router service token without operator credentials."""
+    identity = internal_service_identity(request)
+    if identity is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return identity
+
+
+def auth_or_internal_service(
+    request: Request,
+    credentials: HTTPBasicCredentials | None = Depends(security),
+) -> str:
+    """Operator auth plus least-privilege internal access for runtime projection reads."""
+    user = _auth_user_from_credentials(request, credentials)
+    if user is not None:
+        return user
+    return internal_service_token_auth(request)
+
+
+# Inject operator and narrowly scoped machine auth into their respective routes.
 set_auth_dependency(auth)
+set_service_auth_dependency(internal_service_token_auth)
 
 
 _neo_instance: Optional[Neo4jClient] = None
