@@ -8,6 +8,7 @@ def test_health_only_observes_one_listing(monkeypatch,status,payload,expected):
     monkeypatch.setenv('LLM_BACKEND','openai')
     monkeypatch.setenv('OPENAI_BASE_URL','http://example.invalid/v1')
     monkeypatch.setenv('LLM_HEALTH_TIMEOUT_S','1.5')
+    monkeypatch.setenv('LLM_MODEL','local-model')
     response=Mock(ok=status==200,status_code=status)
     response.json.return_value=payload
     get=Mock(return_value=response)
@@ -49,3 +50,26 @@ def test_default_health_probe_budget_is_one_second(monkeypatch):
     monkeypatch.setattr(runtime.requests, 'get', get)
     runtime._check_llm()
     get.assert_called_once_with('http://host.docker.internal:1234/v1/models', timeout=1.0)
+@pytest.mark.parametrize("configured,ids,status,visible", [
+    ("expected", ["expected"], "ok", True),
+    ("expected", ["other"], "degraded", False),
+    ("expected", ["EXPECTED", "expected-v2"], "degraded", False),
+    ("expected", [" expected "], "degraded", False),
+    ("123", [123], "degraded", False),
+    ("expected", [], "degraded", False),
+    ("", ["other"], "ok", None),
+])
+def test_configured_model_visibility_is_exact(monkeypatch, configured, ids, status, visible):
+    monkeypatch.setenv("LLM_BACKEND", "openai")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://example.invalid/v1")
+    monkeypatch.setenv("LLM_MODEL", configured)
+    response = Mock(ok=True, status_code=200)
+    response.json.return_value = {"data": [{"id": v} for v in ids]}
+    get = Mock(return_value=response)
+    monkeypatch.setattr(runtime.requests, "get", get)
+    result = runtime._check_llm()
+    assert result["status"] == status
+    assert result["configured_model_visible"] is visible
+    assert result["inference_admitted"] is False
+    assert result["completion_verified"] is False
+    assert get.call_count == 1
