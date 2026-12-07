@@ -166,3 +166,9 @@ def test_projection_loader_cancellation_prevents_token_issue():
         dispatch(alias=alias,request="Review",task_id="task1",claim_id="claim1",
                  agent_id="agent1",projection=projection,task_family="engineering",
                  cancel_event=cancelled,neo_factory=forbidden,wall_seconds=10)
+
+
+def test_default_families_cover_all_core_harnesses():
+    from assistx.core_executor_dispatch import DEFAULT_FAMILY
+    assert set(DEFAULT_FAMILY) == set(CORE_HARNESSES)
+    assert DEFAULT_FAMILY["local/qwen4-35b-a3b-strata"] == "reasoning"
