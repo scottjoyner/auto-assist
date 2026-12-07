@@ -24,7 +24,15 @@ def read_local_usage(db: Path, *, host: str, model: str, port: int = 1234):
         c.execute("BEGIN")
         rows = c.execute(
             "SELECT billing_base_url, count(*), sum(api_call_count), sum(input_tokens), "
-            "sum(output_tokens), sum(reasoning_tokens), min(first_seen), max(last_seen) "
+            "sum(output_tokens), sum(reasoning_tokens), min(first_seen), max(last_seen), "
+            "sum(CASE WHEN typeof(api_call_count)!='integer' OR api_call_count<0 "
+            "OR typeof(input_tokens)!='integer' OR input_tokens<0 "
+            "OR typeof(output_tokens)!='integer' OR output_tokens<0 "
+            "OR typeof(reasoning_tokens)!='integer' OR reasoning_tokens<0 "
+            "OR typeof(first_seen) NOT IN ('integer','real') "
+            "OR typeof(last_seen) NOT IN ('integer','real') "
+            "OR first_seen<0 OR last_seen>=9007199254740992 "
+            "OR first_seen>last_seen THEN 1 ELSE 0 END) "
             "FROM session_model_usage WHERE model=? AND billing_provider='lmstudio' "
             "GROUP BY billing_base_url", (model,)).fetchall()
     counters = dict.fromkeys(COUNTERS, 0)
@@ -40,11 +48,13 @@ def read_local_usage(db: Path, *, host: str, model: str, port: int = 1234):
             local = False
         if not local:
             continue
+        if values[7] != 0:
+            raise ValueError("invalid individual Hermes counter or time range")
         for key, value in zip(COUNTERS, values[:5]):
             if type(value) is not int or value < 0:
                 raise ValueError("missing or invalid Hermes counter")
             counters[key] += value
-        if not all(type(x) in (int, float) and 0 <= x < 2**53 for x in values[5:]):
+        if not all(type(x) in (int, float) and 0 <= x < 2**53 for x in values[5:7]):
             raise ValueError("invalid usage time range")
         if values[5] > values[6]:
             raise ValueError("reversed usage time range")
