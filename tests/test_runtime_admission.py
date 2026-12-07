@@ -243,3 +243,14 @@ def test_admission_preserves_valid_queue_limit(limit):
         approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
     )
     assert candidate["runtime"]["capacity"]["queue_limit"] == limit
+
+
+@pytest.mark.parametrize("timeout", [True, False, "0", "2.5", "", None, 10**400])
+def test_admission_rejects_coerced_or_overflowing_queue_timeout(timeout):
+    live = live_proof()
+    live["capacity"]["queue_timeout_seconds"] = timeout
+    with pytest.raises(RuntimeAdmissionContractError, match="queue_timeout_seconds"):
+        build_runtime_admission_candidate(
+            profile(), live, generation=1, expected_current_generation=0,
+            approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
+        )

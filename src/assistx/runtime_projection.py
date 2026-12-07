@@ -327,7 +327,10 @@ def build_runtime_projection(
             queue_limit = row.get("queue_limit")
             if type(queue_limit) is not int or queue_limit < 0:
                 continue
-            queue_timeout = float(row.get("queue_timeout_seconds") or 0)
+            raw_timeout = row.get("queue_timeout_seconds")
+            if type(raw_timeout) not in (int, float):
+                continue
+            queue_timeout = float(raw_timeout)
             if not math.isfinite(queue_timeout):
                 continue
             expiry = _required_expiry(
@@ -335,7 +338,7 @@ def build_runtime_projection(
                 f"capacity observation for {runtime_id}",
                 now,
             )
-        except (TypeError, ValueError, RuntimeProjectionBlocked):
+        except (TypeError, ValueError, OverflowError, RuntimeProjectionBlocked):
             continue
         if slots <= 0 or queue_limit < 0 or queue_timeout < 0:
             continue

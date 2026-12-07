@@ -84,3 +84,100 @@ def test_unknown_backend_fails_before_network():
     with pytest.raises(ValueError):
         m.observe([target(backend='unknown')], lambda *_: pytest.fail('network called'))
 
+
+def strata_reply(url, _):
+    if url.endswith('/v1/models'):
+        return {'data': [{'id': 'exact'}]}
+    if url.endswith('/v1/status'):
+        return {'service': 'strata', 'model': 'exact', 'loaded': True,
+                'started': 12345, 'engine': 'strata-q4-lite-serve-0',
+                'context': {'native': 16384}, 'concurrency': {'serving': 2}}
+    if url.endswith('/metrics'):
+        return {'engine': {'engine': 'strata-q4-lite-serve-0',
+                           'max_context': 16384, 'batch_slots': 2},
+                'live': {'parallel': 2, 'running': 1, 'outside_slots': 0,
+                         'slots': [{'slot': 0, 'state': 'reading'}, {'slot': 1, 'state': 'idle'}]}}
+    pytest.fail('unexpected Strata route')
+
+
+def test_strata_report_is_not_physical_capacity():
+    report = m.observe([target(backend='strata')], strata_reply)
+    r = report['observations'][0]
+    assert r['catalog_exact_match'] and r['configured_capacity_verified']
+    assert r['configured_parallel'] == 2
+    assert r['configured_context_length'] == 16384
+    assert r['reported_running_slots'] == 1
+    assert r['reported_slot_ids'] == [0, 1]
+    assert r['context_scope'] == 'server_reported_model_context_not_per_slot'
+    assert not any(r[k] for k in ('capacity_verified', 'inference_admitted',
+                                 'physical_attestation', 'completion_verified'))
+    assert 'total_context_tokens' not in r and 'idle_slots' not in r
+    assert not report['admission_applied']
+
+
+@pytest.mark.parametrize('fault', ['wrong_model', 'not_loaded', 'boolean_start',
+    'wrong_context', 'wrong_serving', 'wrong_engine', 'wrong_batch',
+    'wrong_metric_context', 'wrong_parallel', 'boolean_running',
+    'excess_running', 'duplicate_slot', 'bad_slot', 'boolean_slot',
+    'missing_metrics', 'restart'])
+def test_strata_inconsistent_telemetry_fails_closed(fault):
+    status_calls = 0
+
+    def get(url, timeout):
+        nonlocal status_calls
+        d = strata_reply(url, timeout)
+        if url.endswith('/v1/status'):
+            status_calls += 1
+            if fault == 'wrong_model': d['model'] = 'other'
+            elif fault == 'not_loaded': d['loaded'] = False
+            elif fault == 'boolean_start': d['started'] = True
+            elif fault == 'wrong_context': d['context']['native'] = 8192
+            elif fault == 'wrong_serving': d['concurrency']['serving'] = 1
+            elif fault == 'restart' and status_calls == 2: d['started'] += 1
+        elif url.endswith('/metrics'):
+            if fault == 'wrong_engine': d['engine']['engine'] = 'different'
+            elif fault == 'wrong_batch': d['engine']['batch_slots'] = 1
+            elif fault == 'wrong_metric_context': d['engine']['max_context'] = 8192
+            elif fault == 'wrong_parallel': d['live']['parallel'] = 1
+            elif fault == 'boolean_running': d['live']['running'] = True
+            elif fault == 'excess_running': d['live']['running'] = 3
+            elif fault == 'duplicate_slot': d['live']['slots'][1]['slot'] = 0
+            elif fault == 'bad_slot': d['live']['slots'][1]['slot'] = 2
+            elif fault == 'boolean_slot': d['live']['slots'][0]['slot'] = False
+            elif fault == 'missing_metrics': d.pop('engine')
+        return d
+
+    r = m.observe([target(backend='strata')], get)['observations'][0]
+    assert not r.get('configured_capacity_verified', False)
+    assert not r['capacity_verified'] and not r['inference_admitted']
+    assert not r['physical_attestation'] and not r['completion_verified']
+
+
+@pytest.mark.parametrize("running,outside,states,valid", [
+    (5, 4, ["reading", "idle"], True),
+    (7, 5, ["reading", "decoding"], True),
+    (3, 3, ["idle", "idle"], True),
+    (0, 0, ["idle", "idle"], True),
+    (3, 1, ["reading", "idle"], False),
+    (1, 0, ["reading", "decoding"], False),
+    (1, 1, [], False),
+    (1, 0, ["reading"], False),
+    (1, -1, ["reading", "idle"], False),
+    (1, True, ["idle", "idle"], False),
+    (1, None, ["reading", "idle"], False),
+])
+def test_strata_distinguishes_requests_outside_slots(running, outside, states, valid):
+    def get(url, timeout):
+        d = strata_reply(url, timeout)
+        if url.endswith("/metrics"):
+            d["live"].update(running=running, outside_slots=outside,
+                             slots=[{"slot": i, "state": state} for i, state in enumerate(states)])
+        return d
+    r = m.observe([target(backend="strata")], get)["observations"][0]
+    assert r.get("configured_capacity_verified", False) is valid
+    assert not r["capacity_verified"] and not r["inference_admitted"]
+    assert not r["physical_attestation"] and not r["completion_verified"]
+    if valid:
+        assert r["reported_running_requests"] == running
+        assert r["reported_outside_slots"] == outside
+        assert r["reported_running_slots"] == sum(s != "idle" for s in states)

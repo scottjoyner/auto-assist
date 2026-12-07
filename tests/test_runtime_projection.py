@@ -304,3 +304,12 @@ def test_projection_preserves_valid_queue_limit(monkeypatch, limit):
         lambda: None, secret=SECRET, now_ms=1_000_000
     )
     assert document["providers"][0]["queue_limit"] == limit
+
+
+@pytest.mark.parametrize("timeout", [True, False, "0", "2.5", "", None, 10**400])
+def test_projection_rejects_coerced_or_overflowing_queue_timeout(monkeypatch, timeout):
+    capacity = approved_capacity()
+    capacity[0]["queue_timeout_seconds"] = timeout
+    install_fixtures(monkeypatch, capacity=capacity)
+    with pytest.raises(runtime_projection.RuntimeProjectionBlocked, match="no fully approved"):
+        runtime_projection.build_runtime_projection(lambda: None, secret=SECRET, now_ms=1_000_000)

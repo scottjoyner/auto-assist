@@ -19,6 +19,7 @@ def _get_redis():
 
 from .queue import get_q
 from . import answers_store
+from .stale_claim_retry import reap_stale_claims
 
 logger = logging.getLogger(__name__)
 
@@ -43,31 +44,7 @@ def maintenance_job() -> Dict[str, Any]:
             # heartbeat beyond the lease window get reset to READY so the
             # fleet can re-acquire them. Prevents dead work from piling up.
             try:
-                reap = s.run(
-                    """
-                    MATCH (t:Task)
-                    WHERE toUpper(coalesce(t.status, '')) IN ['CLAIMED','RUNNING','CLAIMED_PASSIVE']
-                      AND coalesce(t.passive_claim_expires_at_ts,
-                                   t.lease_expires_at_ts,
-                                   coalesce(t.last_heartbeat_ts, t.last_heartbeat_at_ts, t.claimed_at_ts, 0) + $lease*1000, 0) < timestamp()
-                    WITH t LIMIT 2000
-                    SET t.status = 'READY',
-                        t.claimed_by = null,
-                        t.claimed_at_ts = null,
-                        t.lease_expires_at_ts = null,
-                        t.last_heartbeat_ts = null,
-                        t.last_passive_claim_result = 'expired_stale_reaped'
-                    REMOVE t.passive_claim_id,
-                           t.passive_claim_agent_id,
-                           t.passive_claim_lease_id,
-                           t.passive_claim_mode,
-                           t.passive_claimed_at,
-                           t.passive_claimed_at_ts,
-                           t.passive_claim_expires_at_ts
-                    RETURN count(t) AS reaped
-                    """,
-                    {"lease": STALE_CLAIM_REAP_SECONDS},
-                ).single()
+                reap = reap_stale_claims(s)
                 result["stale_claims_reaped"] = int(reap["reaped"] if reap else 0)
             except Exception as e:
                 logger.warning("stale claim reap failed: %s", e)
@@ -148,31 +125,7 @@ def run_stale_claim_reaper_loop() -> None:
                 neo = Neo4jClient()
                 try:
                     with neo._session() as s:
-                        reap = s.run(
-                        """
-                        MATCH (t:Task)
-                        WHERE toUpper(coalesce(t.status, '')) IN ['CLAIMED','RUNNING','CLAIMED_PASSIVE']
-                          AND coalesce(t.passive_claim_expires_at_ts,
-                                       t.lease_expires_at_ts,
-                                       coalesce(t.last_heartbeat_ts, t.last_heartbeat_at_ts, t.claimed_at_ts, 0) + $lease*1000, 0) < timestamp()
-                        WITH t LIMIT 2000
-                        SET t.status = 'READY',
-                            t.claimed_by = null,
-                            t.claimed_at_ts = null,
-                            t.lease_expires_at_ts = null,
-                            t.last_heartbeat_ts = null,
-                            t.last_passive_claim_result = 'expired_stale_reaped'
-                        REMOVE t.passive_claim_id,
-                               t.passive_claim_agent_id,
-                               t.passive_claim_lease_id,
-                               t.passive_claim_mode,
-                               t.passive_claimed_at,
-                               t.passive_claimed_at_ts,
-                               t.passive_claim_expires_at_ts
-                        RETURN count(t) AS reaped
-                        """,
-                        {"lease": STALE_CLAIM_REAP_SECONDS},
-                    ).single()
+                        reap = reap_stale_claims(s)
                     reaped = int(reap["reaped"] if reap else 0)
                     if reaped:
                         logger.info("stale claim reaper reset %d task(s) to READY", reaped)

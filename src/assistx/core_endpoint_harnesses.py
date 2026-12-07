@@ -33,6 +33,11 @@ CORE_HARNESSES = MappingProxyType({
     "local/qwen4-35b-a3b": EndpointHarness(
         "x1-370", "lmstudio-x1-370", "qwen/qwen4-35b-a3b",
         "qwen", 32768, 8192, 1024, 4, 900, "x1-370-shared"),
+    # X-Wing's wrapper advertises a distinct provider ID. Keep its host
+    # resource fence independent of the R9700, shared with X-Wing Inkling.
+    "local/xwing-qwen4-35b-a3b-strata-compact": EndpointHarness(
+        "xwing", "strata-xwing", "strata/qwen4-35b-a3b-compact",
+        "qwen", 65536, 8192, 1024, 4, 900, "xwing"),
     "local/xwing-inkling-2-mini": EndpointHarness(
         "xwing", "lmstudio-xwing", "thinkingmachines/inkling-2-mini",
         "inkling", 32768, 8192, 1536, 4, 600, "xwing"),
@@ -118,7 +123,7 @@ def resolve_projected_endpoint(projection, alias):
 
 _FAMILY_ORDER = MappingProxyType({
     "engineering": ("local/inkling-2-mini","local/xwing-inkling-2-mini"),
-    "reasoning": ("local/qwen4-35b-a3b","local/xwing-inkling-2-mini","local/inkling-2-mini","local/qwen4-35b-a3b-strata","local/qwen4-35b-a3b-strata-compact"),
+    "reasoning": ("local/qwen4-35b-a3b","local/xwing-inkling-2-mini","local/inkling-2-mini","local/qwen4-35b-a3b-strata","local/qwen4-35b-a3b-strata-compact","local/xwing-qwen4-35b-a3b-strata-compact"),
     "specialist": ("local/xwing-inkling-2-mini","local/inkling-2-mini"),
     "classification": ("local/macbook-air-lfm3-omni-2b","local/deathstar-lfm3-omni-2b-q8"),
     "interactive": ("local/deathstar-lfm3-omni-2b-q8","local/macbook-air-lfm3-omni-2b"),

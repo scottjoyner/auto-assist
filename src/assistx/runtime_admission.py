@@ -73,9 +73,11 @@ def _nonnegative_int(value: Any, label: str) -> int:
 
 
 def _nonnegative_float(value: Any, label: str) -> float:
+    if type(value) not in (int, float):
+        raise RuntimeAdmissionContractError(f"{label} must be numeric")
     try:
         result = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise RuntimeAdmissionContractError(f"{label} must be numeric") from exc
     if math.isnan(result) or math.isinf(result):
         raise RuntimeAdmissionContractError(f"{label} must be finite")
