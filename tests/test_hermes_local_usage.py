@@ -57,3 +57,15 @@ def test_no_matching_usage(db):
     r=read_local_usage(db,host="xwing",model="missing")
     assert r["status"]=="no_matching_usage" and r["total_tokens"]==0
     assert compare_snapshots(r,r)["delta"] is None
+
+
+@pytest.mark.parametrize("field,value",[
+    ("input_tokens",-1),("input_tokens",None),("api_call_count",1.5),
+    ("reasoning_tokens",-1),("first_seen",4),("last_seen",None),
+])
+def test_bad_individual_row_not_hidden_by_aggregate(db,field,value):
+    with sqlite3.connect(db) as c:
+        c.execute(f"UPDATE session_model_usage SET {field}=? WHERE billing_base_url='http://localhost:1234/v1'", (value,))
+        c.execute("UPDATE session_model_usage SET billing_base_url='http://127.0.0.1:1234/v1' WHERE billing_base_url='http://localhost:1234/v1'")
+    with pytest.raises(ValueError,match="counter or timestamp"):
+        read(db)
