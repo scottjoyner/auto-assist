@@ -8,17 +8,18 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+from types import MappingProxyType
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 256 * 1024
-TARGETS = {
+TARGETS = MappingProxyType({
     "local/qwen4-35b-a3b-strata-compact": (
         "http://127.0.0.1:18084", "qwen4-35b-a3b-compact"),
     "local/xwing-qwen4-35b-a3b-strata-compact": (
         "http://127.0.0.1:19183", "strata/qwen4-35b-a3b-compact"),
-}
+})
 
 
 class RelayDenied(ValueError):
