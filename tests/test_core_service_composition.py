@@ -186,3 +186,64 @@ def test_real_api_lifespan_routes_bound_startup_and_refuses_failure(rig,http_nat
         asyncio.run(enter(failed))
     assert calls==[{},{"core_dispatch":dispatch},{"core_dispatch":dispatch}]
     assert not http_native.requests and terminal_store.witness.generation==0
+
+
+@pytest.mark.parametrize("rig", [("local/qwen4-35b-a3b-strata-compact",),
+                                  ("local/xwing-qwen4-35b-a3b-strata-compact",)], indirect=True)
+def test_deployment_bootstrap_strata_binding(rig,http_native,terminal_store,monkeypatch):
+    from fastapi import FastAPI
+    from assistx.core_deployment_bootstrap import bootstrap_core_application
+    from assistx.core_startup import seal_core_executor
+    _, kwargs = compose(rig,http_native,terminal_store,monkeypatch)
+    alias = rig.claims["allowed_model_aliases"][0]
+    app = FastAPI()
+    assert bootstrap_core_application(app, required_aliases=[alias], **kwargs) is app
+    assert seal_core_executor(app).preflight(alias,rig.projection)
+    assert not http_native.requests and terminal_store.witness.generation == 0
+
+
+def test_deployment_bootstrap_missing_target_holds(rig,http_native,terminal_store,monkeypatch):
+    from fastapi import FastAPI
+    from assistx.core_deployment_bootstrap import bootstrap_core_application
+    from assistx.core_startup import CoreStartupHold
+    _, kwargs = compose(rig,http_native,terminal_store,monkeypatch)
+    alias = rig.claims["allowed_model_aliases"][0]
+    other = next(a for a in CORE_HARNESSES if a != alias)
+    app = FastAPI()
+    with pytest.raises(CoreStartupHold,match="bootstrap held"):
+        bootstrap_core_application(app, required_aliases=[alias,other], **kwargs)
+    assert not hasattr(app.state,"_assistx_core_startup_binding")
+    assert not http_native.requests and terminal_store.witness.generation == 0
+
+
+def test_deployment_bootstrap_projection_change_holds(rig,http_native,terminal_store,monkeypatch):
+    from fastapi import FastAPI
+    from assistx.core_deployment_bootstrap import bootstrap_core_application
+    from assistx.core_startup import CoreStartupHold
+    _, kwargs = compose(rig,http_native,terminal_store,monkeypatch)
+    alias = rig.claims["allowed_model_aliases"][0]
+    p=rig.projection
+    changed=SimpleNamespace(generation=p.generation+1,expires_at_ms=p.expires_at_ms,
+                            providers=p.providers)
+    calls=[]
+    def loader():
+        calls.append(True)
+        return p if len(calls)<=2 else changed
+    kwargs["projection_loader"]=loader
+    app=FastAPI()
+    with pytest.raises(CoreStartupHold,match="bootstrap held"):
+        bootstrap_core_application(app,required_aliases=[alias],**kwargs)
+    assert len(calls)==3
+    assert not hasattr(app.state,"_assistx_core_startup_binding")
+    assert not http_native.requests and terminal_store.witness.generation==0
+
+
+@pytest.mark.parametrize("aliases", [[], ["unknown"], ["local/inkling-2-mini"]*2, [True]])
+def test_deployment_bootstrap_invalid_targets_before_composition(aliases,monkeypatch):
+    from fastapi import FastAPI
+    from assistx import core_deployment_bootstrap as bootstrap
+    from assistx.core_startup import CoreStartupHold
+    monkeypatch.setattr(bootstrap,"compose_core_dispatch",
+                        lambda **kw:pytest.fail("invalid selection composed"))
+    with pytest.raises(CoreStartupHold,match="invalid required"):
+        bootstrap.bootstrap_core_application(FastAPI(),required_aliases=aliases)
