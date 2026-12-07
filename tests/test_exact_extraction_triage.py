@@ -118,3 +118,11 @@ def test_integer_rejects_mapping_rest():
 
 def test_integer_rejects_wildcard_import():
     assert classify(INTEGER, "MAX_EXPORT_BYTES = 10\nfrom package import *") is None
+
+
+@pytest.mark.parametrize("source", [r'require(x, "\ud800")', r'require(x, "\udfff")'])
+def test_rejects_decoded_surrogate(source):
+    assert classify(CALL, source) is None
+
+def test_preserves_valid_unicode_literal():
+    assert classify(CALL, r'require(x, "\u03bb")').value == "λ"

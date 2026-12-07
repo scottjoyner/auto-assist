@@ -131,6 +131,11 @@ def classify_exact_extraction(question: str, source: str) -> SyntaxCandidate | N
             if lexeme is not None and re.fullmatch(r"[0-9]+(?:_[0-9]+)*", lexeme):
                 value = lexeme
         method = "integer-source-lexeme"
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            return None
     if not isinstance(value, str) or not 0 < len(value) <= 512 or any(ord(c) < 32 for c in value):
         return None
     return SyntaxCandidate(value, hashlib.sha256(sbytes).hexdigest(),
