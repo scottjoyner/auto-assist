@@ -2,7 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import pytest
-from assistx.local_review_observations import load_export, validate_row, import_observations
+from assistx.local_review_observations import load_export, validate_row, import_observations, summarize_observations
 from test_mobile_harness_delivery_neo4j import real_graph
 
 def sha(b):
@@ -40,9 +40,27 @@ def test_manifest_integrity(tmp_path):
     with (tmp_path/"observations.jsonl").open("ab") as f:f.write(b" ")
     with pytest.raises(ValueError,match="integrity"):load_export(tmp_path)
 
+def test_duplicate_provider_receipt_rejected(tmp_path):
+    first = sample()
+    second = {**first, "job_id": "e"*64}
+    second["observation_id"] = sha(("\0".join(("local-review-v1", second["host"],
+        second["job_id"], second["response_sha256"]))).encode())
+    export(tmp_path, first)
+    raw = ("\n".join(json.dumps(r) for r in (first, second))+"\n").encode()
+    (tmp_path/"observations.jsonl").write_bytes(raw)
+    p = tmp_path/"manifest.json"
+    manifest = json.loads(p.read_text())
+    manifest.update(sha256=sha(raw), records=2)
+    p.write_text(json.dumps(manifest))
+    assert first["observation_id"] != second["observation_id"]
+    with pytest.raises(ValueError, match="duplicate observation or provider receipt"):
+        load_export(tmp_path)
+
+
 def test_real_graph_import_replay_and_conflict(real_graph,tmp_path):
     row=sample();export(tmp_path,row)
     with real_graph._session() as s:
+        assert summarize_observations(s)["status"] == "no_imported_evidence"
         with pytest.raises(ValueError,match="constraints missing"):import_observations(s,tmp_path)
         migration=(Path(__file__).resolve().parents[1]/"migrations/20261206_local_review_observation_unique.cypher").read_text()
         for statement in migration.split(";"):
@@ -50,6 +68,11 @@ def test_real_graph_import_replay_and_conflict(real_graph,tmp_path):
         try:
             first=import_observations(s,tmp_path)
             assert first==import_observations(s,tmp_path)==dict(observations=1,total_tokens=15,production_admission=False)
+            summary = summarize_observations(s)
+            assert summary["totals"] == {"responses":1,"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
+            assert summary["historical_only"] is True
+            assert summary["production_admission"] is False
+            assert summary["groups"][0]["queue_state"] == "candidate"
             export(tmp_path,{**row,"duration_seconds":2})
             with pytest.raises(ValueError,match="conflicting immutable"):import_observations(s,tmp_path)
             assert s.run("MATCH (o:LocalReviewObservation) RETURN count(o) AS n, sum(o.total_tokens) AS tokens").single().data()=={"n":1,"tokens":15}
