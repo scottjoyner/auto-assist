@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -76,6 +77,8 @@ def _nonnegative_float(value: Any, label: str) -> float:
         result = float(value)
     except (TypeError, ValueError) as exc:
         raise RuntimeAdmissionContractError(f"{label} must be numeric") from exc
+    if math.isnan(result) or math.isinf(result):
+        raise RuntimeAdmissionContractError(f"{label} must be finite")
     if result < 0:
         raise RuntimeAdmissionContractError(f"{label} must be zero or positive")
     return result

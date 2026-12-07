@@ -199,3 +199,25 @@ def test_rejects_tampered_candidate_and_capacity_aliasing():
             approval_id="approval-1",
             now_ms=1_100_000,
         )
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_admission_rejects_nonfinite_queue_timeout(timeout):
+    live = live_proof()
+    live["capacity"]["queue_timeout_seconds"] = timeout
+    with pytest.raises(RuntimeAdmissionContractError, match="queue_timeout_seconds"):
+        build_runtime_admission_candidate(
+            profile(), live, generation=1, expected_current_generation=0,
+            approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
+        )
+
+
+@pytest.mark.parametrize("timeout", [0, 0.5, 30])
+def test_admission_accepts_finite_queue_timeout(timeout):
+    live = live_proof()
+    live["capacity"]["queue_timeout_seconds"] = timeout
+    candidate = build_runtime_admission_candidate(
+        profile(), live, generation=1, expected_current_generation=0,
+        approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
+    )
+    assert candidate["runtime"]["capacity"]["queue_timeout_seconds"] == timeout
