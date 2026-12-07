@@ -19,6 +19,7 @@ FIELDS = frozenset({
     "queue_state", "duration_seconds", "peak_temperature_mC", "observation_id",
     "production_claim", "production_admission", "engineering_acceptance_verified",
 })
+MAX_EXPORT_BYTES = 16_000_000
 COUNTS = ("prompt_tokens", "completion_tokens", "total_tokens")
 FLAGS = ("production_claim", "production_admission", "engineering_acceptance_verified")
 
@@ -48,7 +49,7 @@ def validate_row(row):
     if any(row[k] is not False for k in FLAGS):
         raise ValueError("local evidence must not assert admission or acceptance")
     for k in ("host", "model", "provider_response_id", "source_file"):
-        if not isinstance(row[k], str) or not row[k].strip() or len(row[k]) > 1024 or "\0" in row[k]:
+        if not isinstance(row[k], str) or not row[k].strip() or len(row[k]) > 1024 or any(ord(c) < 32 for c in row[k]):
             raise ValueError("invalid observation identity")
     for k in ("job_id", "response_sha256", "source_sha256", "observation_id"):
         if not isinstance(row[k], str) or not HEX.fullmatch(row[k]):
@@ -70,6 +71,8 @@ def validate_row(row):
         raise ValueError("invalid queue state")
     if row["finish_reason"] not in ("stop", "length"):
         raise ValueError("invalid finish reason")
+    if row["queue_state"] == "candidate" and row["finish_reason"] != "stop":
+        raise ValueError("incomplete candidate response")
     if row["source_revision"] is not None and (
         not isinstance(row["source_revision"], str) or not re.fullmatch(r"[0-9a-f]{40}", row["source_revision"])
     ):
@@ -90,18 +93,23 @@ def validate_row(row):
 def load_export(directory: Path):
     """Verify the exact handoff manifest and row accounting before any write."""
     directory = Path(directory)
-    manifest = json.loads((directory / "manifest.json").read_text(), object_pairs_hook=_unique)
-    raw = (directory / "observations.jsonl").read_bytes()
-    if len(raw) > 16_000_000 or manifest.get("schema") != EXPORT or manifest.get("sha256") != _sha(raw):
+    with (directory / "manifest.json").open("rb") as f:
+        manifest_raw = f.read(MAX_EXPORT_BYTES + 1)
+    with (directory / "observations.jsonl").open("rb") as f:
+        raw = f.read(MAX_EXPORT_BYTES + 1)
+    if len(manifest_raw) > MAX_EXPORT_BYTES or len(raw) > MAX_EXPORT_BYTES:
+        raise ValueError("export exceeds size limit")
+    manifest = json.loads(manifest_raw, object_pairs_hook=_unique)
+    if not isinstance(manifest, dict) or manifest.get("schema") != EXPORT or manifest.get("sha256") != _sha(raw):
         raise ValueError("export integrity mismatch")
-    if (manifest.get("production_claims") != 0 or
+    if (type(manifest.get("production_claims")) is not int or manifest["production_claims"] != 0 or
             manifest.get("graph_import_performed") is not False or
             manifest.get("content_exported") is not False):
         raise ValueError("invalid export scope")
     rows = [validate_row(json.loads(line, object_pairs_hook=_unique)) for line in raw.splitlines()]
-    if not rows or len(rows) != manifest.get("records"):
+    if not rows or type(manifest.get("records")) is not int or len(rows) != manifest["records"]:
         raise ValueError("export record count mismatch")
-    for key in ("observation_id", "provider_receipt_key"):
+    for key in ("observation_id", "provider_receipt_key", "job_id", "provider_response_id"):
         if len({r[key] for r in rows}) != len(rows):
             raise ValueError("duplicate observation or provider receipt")
     totals = {}
@@ -111,7 +119,12 @@ def load_export(directory: Path):
         total["responses"] += 1
         for count in COUNTS:
             total[count] += row[count]
-    if totals != manifest.get("totals") or dict(Counter(r["queue_state"] for r in rows)) != manifest.get("states"):
+    mt, ms = manifest.get("totals"), manifest.get("states")
+    if (not isinstance(mt, dict) or not isinstance(ms, dict) or
+        any(not isinstance(v, dict) or any(type(n) is not int or n < 0 for n in v.values()) for v in mt.values()) or
+        any(type(n) is not int or n < 0 for n in ms.values())):
+        raise ValueError("invalid manifest tally types")
+    if totals != mt or dict(Counter(r["queue_state"] for r in rows)) != ms:
         raise ValueError("manifest accounting mismatch")
     return rows
 
@@ -136,11 +149,12 @@ def import_observations(session, directory: Path):
             "UNWIND $rows AS row "
             "MERGE (o:LocalReviewObservation {provider_receipt_key:row.provider_receipt_key}) "
             "ON CREATE SET o += row, o.imported_at_ms=timestamp() "
-            "RETURN o.observation_id AS id, o.payload_sha256 AS digest",
+            "RETURN o.observation_id AS id, properties(o) AS props",
             rows=rows))
-        expected = {r["observation_id"]: r["payload_sha256"] for r in rows}
-        actual = {r["id"]: r["digest"] for r in result}
-        if len(result) != len(rows) or actual != expected:
+        expected = {r["observation_id"]: _canonical(r) for r in rows}
+        actual = {r["id"]: _canonical({k: v for k, v in r["props"].items() if k != "imported_at_ms"}) for r in result}
+        if (len(result) != len(rows) or actual != expected or
+            any(type(r["props"].get("imported_at_ms")) is not int or r["props"]["imported_at_ms"] < 0 for r in result)):
             raise ValueError("conflicting immutable observation")
         return {"observations": len(rows), "total_tokens": sum(r["total_tokens"] for r in rows),
                 "production_admission": False}
