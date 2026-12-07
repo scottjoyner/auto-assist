@@ -87,3 +87,19 @@ def test_malformed_state_rejected():
     r["queue_state"] = []
     with pytest.raises(ValueError, match="response state"):
         verify_export(*package([r]))
+
+
+@pytest.mark.parametrize("duration,valid", [(None,True),(0,True),(86400,True),
+    (86400.01,False),(-1,False),(True,False),("1",False),(float("inf"),False),
+    (10**400,False)])
+def test_duration_contract_agrees_with_importer(duration, valid):
+    from assistx.local_review_observations import validate_row
+    r = {**row(), "duration_seconds": duration}
+    if valid:
+        validate_row(r)
+        assert verify_export(*package([r]))["records"] == 1
+    else:
+        with pytest.raises(ValueError):
+            validate_row(r)
+        with pytest.raises(ValueError):
+            verify_export(*package([r]))
