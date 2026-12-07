@@ -273,3 +273,63 @@ def test_supply_clock_exact_boundaries(delta,allowed):
             "projection_expiry":p.expires_at_ms,"freshness_ms":120000,
             "claim_id":"claim","agent_id":"worker"}
     assert m._state_valid(s,params) is allowed
+
+
+@pytest.mark.parametrize("duplicate", ["run", "memory"])
+def test_real_graph_lost_ack_duplicate_relationship_stays_uncertain(seeded_neo4j, duplicate):
+    """Duplicate edges to the SAME node must not be collapsed during readback."""
+    neo = seeded_neo4j
+    p, r, state = case()
+    with neo._session() as session:
+        session.run("""CREATE (p:FleetProjectionState {name:'canonical',generation:$generation,
+            revision:$revision,status:'approved',expires_at_ts:$approval_expiry,
+            owner_approval_receipt_sha256:$owner_receipt})
+            CREATE (w:WorkSupplyState {name:'canonical',projection_generation:$generation,
+            total_slots:1,generated_at_ts:$supply_time})
+            CREATE (:Task {id:'core-delivery-duplicate-edge',status:'RUNNING',claim_id:'claim',
+            claimed_by:'worker',execution_attempt:1,lease_expires_at_ts:$task_expiry})""", state).consume()
+    commits = []
+    reads = []
+
+    class LostAck:
+        def __init__(self, tx): self.tx = tx
+        def __enter__(self): self.tx.__enter__(); return self
+        def __exit__(self, *args): return self.tx.__exit__(*args)
+        def __getattr__(self, key): return getattr(self.tx, key)
+        def commit(self):
+            self.tx.commit()
+            commits.append(True)
+            # Synthetic graph only: simulate an ambiguous relationship after
+            # the successful write, before the acknowledgement is recovered.
+            query = ("MATCH (t:Task {id:'core-delivery-duplicate-edge'})-[:EXECUTED_BY]->(n:AgentRun) "
+                     "CREATE (t)-[:EXECUTED_BY]->(n)" if duplicate == "run" else
+                     "MATCH (t:Task {id:'core-delivery-duplicate-edge'})-[:RELATED_MEMORY]->(n:MemoryItem) "
+                     "CREATE (t)-[:RELATED_MEMORY]->(n)")
+            with neo._session() as session:
+                session.run(query).consume()
+            raise OSError("synthetic ambiguous acknowledgement")
+
+    class Session:
+        def __init__(self, session): self.session = session
+        def __enter__(self): self.session.__enter__(); return self
+        def __exit__(self, *args): return self.session.__exit__(*args)
+        def begin_transaction(self, **kwargs): return LostAck(self.session.begin_transaction(**kwargs))
+        def run(self, query, params):
+            reads.append(query)
+            return self.session.run(query, params)
+
+    wrapper = SimpleNamespace(_session=lambda: Session(neo._session()))
+    with pytest.raises(OSError, match="synthetic ambiguous acknowledgement"):
+        m.complete_core_task(wrapper, task_id="core-delivery-duplicate-edge", agent_id="worker",
+                             claim_id="claim", projection=p, result=r)
+    assert commits == [True] and reads == [m._READBACK]
+    with neo._session() as session:
+        row = session.run("""MATCH (t:Task {id:'core-delivery-duplicate-edge'})
+            CALL { WITH t MATCH (t)-[e:EXECUTED_BY]->(r:AgentRun)
+                   RETURN count(e) AS run_edges,count(DISTINCT r) AS runs }
+            CALL { WITH t MATCH (t)-[e:RELATED_MEMORY]->(n:MemoryItem)
+                   RETURN count(e) AS memory_edges,count(DISTINCT n) AS memories }
+            RETURN t.status AS status,run_edges,runs,memory_edges,memories""").single(strict=True)
+        assert dict(row) == {"status":"DONE", "runs":1, "memories":1,
+                             "run_edges":2 if duplicate == "run" else 1,
+                             "memory_edges":2 if duplicate == "memory" else 1}
