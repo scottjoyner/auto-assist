@@ -146,3 +146,22 @@ def import_observations(session, directory: Path):
                 "production_admission": False}
 
     return session.execute_write(write)
+
+
+def summarize_observations(session):
+    """Historical, operator-only evidence; never infer live capacity or readiness."""
+    records = list(session.run(
+        "MATCH (o:LocalReviewObservation) "
+        "WHERE o.schema=$schema AND o.source='persistent-local-review' "
+        "AND o.production_claim=false AND o.production_admission=false "
+        "AND o.engineering_acceptance_verified=false "
+        "RETURN o.host AS host,o.model AS model,o.queue_state AS queue_state,"
+        "count(o) AS responses,sum(o.prompt_tokens) AS prompt_tokens,"
+        "sum(o.completion_tokens) AS completion_tokens,sum(o.total_tokens) AS total_tokens "
+        "ORDER BY host,model,queue_state", schema=SCHEMA))
+    groups = [dict(record) for record in records]
+    totals = {key: sum(row[key] for row in groups) for key in ("responses", *COUNTS)}
+    return {"schema": "assistx.local-review-summary.v1", "historical_only": True,
+            "production_admission": False, "engineering_acceptance_verified": False,
+            "status": "recorded" if groups else "no_imported_evidence",
+            "groups": groups, "totals": totals}

@@ -2441,6 +2441,18 @@ def api_recovery_evidence_bundle(proposal_id: str, user: str = Depends(auth)):
 
 
 
+@app.get("/api/fleet/local-review-observations")
+def api_local_review_observations(user: str = Depends(auth)):
+    """Operator-only historical local review evidence, not production utilization."""
+    from .local_review_observations import summarize_observations
+    neo = _neo()
+    try:
+        with neo._session() as session:
+            return summarize_observations(session)
+    finally:
+        neo.close()
+
+
 @app.get("/api/fleet/dashboard")
 def api_fleet_dashboard(user: str = Depends(auth)):
     """Unified fleet view: live router reports plus AssistX execution state."""
