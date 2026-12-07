@@ -58,3 +58,11 @@ def test_fail_closed(q, source):
 
 def test_never_evaluates_condition():
     assert classify(CALL, 'require(__import__("nonexistent"), "literal")').value == "literal"
+
+
+@pytest.mark.parametrize("source", [
+    'require(require(x, "inner"), "outer")',
+    'require(check(require(x, "inner")), "outer")',
+])
+def test_single_call_rejects_nested_same_name(source):
+    assert classify(CALL, source) is None

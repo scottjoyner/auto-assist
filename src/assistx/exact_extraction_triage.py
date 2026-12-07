@@ -66,6 +66,12 @@ def classify_exact_extraction(question: str, source: str) -> SyntaxCandidate | N
         if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
             return None
         node = tree.body[0].value
+        matching_calls = [n for n in ast.walk(tree)
+                          if isinstance(n, ast.Call)
+                          and isinstance(n.func, ast.Name)
+                          and n.func.id == call[1]]
+        if len(matching_calls) != 1:
+            return None
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id == call[1] and len(node.args) == 2
                 and not node.keywords and not isinstance(node.args[0], ast.Starred)):
