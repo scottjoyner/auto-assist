@@ -163,15 +163,31 @@ def build_runtime_health() -> Dict[str, Any]:
         "mode": os.getenv("ASSISTX_OVERLAY_MODE", "direct"),
         "reason": "overlay status is reported separately at /api/overlay/status",
     }
-    core_ok = dependencies["redis"]["status"] == "ok" and dependencies["neo4j"]["status"] == "ok"
     llm_ok = dependencies["llm"]["status"] in {"ok", "degraded"}
     overlay_ok = overlay_health["status"] in {"ok", "degraded"} and overlay_health["ok"]
     outbox_ok = outbox.get("ok", True) or not outbox.get("readiness_enforced", True)
-    overall_ok = core_ok and llm_ok and configuration["ok"] and outbox_ok
+    # This observation deliberately excludes LLM availability. It must not
+    # authorize inference, deployment, or task admission.
+    control_plane_checks = {
+        "redis": dependencies["redis"]["status"] == "ok",
+        "neo4j": dependencies["neo4j"]["status"] == "ok",
+        "configuration": bool(configuration["ok"]),
+        "outbox_readiness": bool(outbox_ok),
+    }
+    control_plane_ok = all(control_plane_checks.values())
+    overall_ok = control_plane_ok and llm_ok
     overall_status = "ok" if overall_ok else "degraded"
     return {
         "ok": overall_ok,
         "status": overall_status,
+        "control_plane_observation": {
+            "ok": control_plane_ok,
+            "checks": control_plane_checks,
+            "scope": "dependency_health_only",
+            "production_admission": False,
+            "deployment_authorized": False,
+        },
+        "llm_health_gate_ok": llm_ok,
         "service": "auto-assist",
         "version": __version__,
         "uptime": time.time() - _start_time,
