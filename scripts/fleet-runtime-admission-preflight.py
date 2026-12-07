@@ -164,11 +164,57 @@ def build_report(rows: list[dict], *, timeout: float = 4) -> dict:
     return report
 
 
+def build_model_report(rows: list[dict], *, timeout: float = 4) -> dict:
+    """Version 2: model targets, not unique hosts or attested runtimes.
+
+    Validate the complete identity set before probing. Two models on one
+    host remain distinct observations even when they share a serving API.
+    Duplicate node/model pairs are ambiguous and are rejected.
+    """
+    if not rows:
+        raise ValueError("targets must be non-empty")
+    seen = set()
+    normalized = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("targets must be objects")
+        node, model = row.get("node_id"), row.get("expected_model")
+        for value in (node, model):
+            if (not isinstance(value, str) or not value or value != value.strip()
+                    or len(value) > 160
+                    or any(not 32 <= ord(char) < 127 for char in value)):
+                raise ValueError("invalid node/model target identity")
+        key = (node, model)
+        if key in seen:
+            raise ValueError("duplicate node/model target")
+        seen.add(key)
+        normalized.append(row)
+    results = [probe_target(row, timeout=timeout) for row in normalized]
+    report = {
+        "schema_version": 2,
+        "collected_at_utc": datetime.now(timezone.utc).isoformat(),
+        "mode": "read_only",
+        "observation_unit": "node_model_target",
+        "admission_applied": False,
+        "not_an_approval": True,
+        "targets": results,
+        "distinct_node_count": len({node for node, _ in seen}),
+        "target_count": len(results),
+        "api_visible_count": sum(r["status"] == "api_visible_only" for r in results),
+        "blocked_count": sum(r["status"] == "blocked" for r in results),
+    }
+    encoded = json.dumps(report, sort_keys=True, separators=(",", ":")).encode()
+    report["observation_sha256"] = hashlib.sha256(encoded).hexdigest()
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--targets", required=True, help="local JSON file of vetted private endpoints")
     parser.add_argument("--out", required=True, help="new evidence-only JSON output")
     parser.add_argument("--timeout", type=float, default=4)
+    parser.add_argument("--multi-model", action="store_true",
+                        help="emit schema v2 with distinct node/model targets")
     args = parser.parse_args()
     if not 0.2 <= args.timeout <= 15:
         parser.error("timeout must be 0.2 to 15 seconds")
@@ -181,7 +227,8 @@ def main() -> int:
     data = json.loads(source.read_text())
     if not isinstance(data, list) or not data:
         parser.error("targets must be a non-empty JSON array")
-    report = build_report(data, timeout=args.timeout)
+    builder = build_model_report if args.multi_model else build_report
+    report = builder(data, timeout=args.timeout)
     destination.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     fd = os.open(destination, flags, 0o600)
