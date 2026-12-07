@@ -22,6 +22,9 @@ CORE_HARNESSES = MappingProxyType({
     "local/inkling-2-mini": EndpointHarness(
         "x1-370", "lmstudio-x1-370", "thinkingmachines/inkling-2-mini",
         "inkling", 32768, 8192, 1536, 4, 180, "x1-370-shared"),
+    "local/qwen4-35b-a3b-strata": EndpointHarness(
+        "x1-370", "strata-x1-370-r9700", "qwen4-35b-a3b-balanced",
+        "qwen", 262144, 8192, 1024, 4, 900, "x1-370-shared"),
     "local/qwen4-35b-a3b": EndpointHarness(
         "x1-370", "lmstudio-x1-370", "qwen/qwen4-35b-a3b",
         "qwen", 32768, 8192, 1024, 4, 900, "x1-370-shared"),
@@ -110,7 +113,7 @@ def resolve_projected_endpoint(projection, alias):
 
 _FAMILY_ORDER = MappingProxyType({
     "engineering": ("local/inkling-2-mini","local/xwing-inkling-2-mini"),
-    "reasoning": ("local/qwen4-35b-a3b","local/xwing-inkling-2-mini","local/inkling-2-mini"),
+    "reasoning": ("local/qwen4-35b-a3b","local/xwing-inkling-2-mini","local/inkling-2-mini","local/qwen4-35b-a3b-strata"),
     "specialist": ("local/xwing-inkling-2-mini","local/inkling-2-mini"),
     "classification": ("local/macbook-air-lfm3-omni-2b","local/deathstar-lfm3-omni-2b-q8"),
     "interactive": ("local/deathstar-lfm3-omni-2b-q8","local/macbook-air-lfm3-omni-2b"),
