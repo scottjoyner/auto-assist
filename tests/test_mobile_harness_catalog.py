@@ -117,3 +117,16 @@ def test_no_eligible_targets_is_not_ready(setup):
     r = get(app)
     assert r.status_code == 200
     assert r.json()["targets"] == []
+
+def test_strata_targets_have_distinct_host_labels_and_no_internal_identity(setup):
+    app, p, _ = setup
+    aliases = ("local/qwen4-35b-a3b-strata", "local/qwen4-35b-a3b-strata-compact", "local/xwing-qwen4-35b-a3b-strata-compact")
+    p["providers"] = projection(*aliases)["providers"]
+    result = get(app)
+    assert result.status_code == 200
+    rows = result.json()["targets"]
+    assert len(rows) == 3
+    assert {(r["display_name"], r["host_label"]) for r in rows} == {("Qwen4 35B Strata Balanced", "X1-370"), ("Qwen4 35B Strata Compact", "X1-370"), ("Qwen4 35B Strata Compact", "X-Wing")}
+    assert len({r["target_handle"] for r in rows}) == 3
+    assert all(r["state"] == "candidate" for r in rows)
+    assert "strata/qwen4" not in result.text
