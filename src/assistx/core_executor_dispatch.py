@@ -14,6 +14,7 @@ DEFAULT_FAMILY = {
     "local/inkling-2-mini": "engineering",
     "local/qwen4-35b-a3b": "reasoning",
     "local/qwen4-35b-a3b-strata": "reasoning",
+    "local/qwen4-35b-a3b-strata-compact": "reasoning",
     "local/xwing-inkling-2-mini": "specialist",
     "local/deathstar-lfm3-omni-2b-q8": "interactive",
     "local/macbook-air-lfm3-omni-2b": "classification",
