@@ -151,3 +151,17 @@ def test_strata_inconsistent_telemetry_fails_closed(fault):
     assert not r.get('configured_capacity_verified', False)
     assert not r['capacity_verified'] and not r['inference_admitted']
     assert not r['physical_attestation'] and not r['completion_verified']
+
+
+@pytest.mark.parametrize("running,slots", [(1, []), (2, [{"slot": 0}])])
+def test_strata_running_count_requires_enough_slot_rows(running, slots):
+    def get(url, timeout):
+        d = strata_reply(url, timeout)
+        if url.endswith('/metrics'):
+            d['live']['running'] = running
+            d['live']['slots'] = slots
+        return d
+    r = m.observe([target(backend='strata')], get)['observations'][0]
+    assert not r.get('configured_capacity_verified', False)
+    assert r['reason'] == 'strata_slot_telemetry_invalid'
+    assert not r['capacity_verified'] and not r['inference_admitted']

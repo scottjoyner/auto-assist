@@ -59,7 +59,7 @@ def observe_strata(result, url, model, expected_slots, expected_context, get_jso
     running = live.get('running')
     slots = live.get('slots')
     if (type(running) is not int or not 0 <= running <= expected_slots
-            or not isinstance(slots, list) or len(slots) > expected_slots
+            or not isinstance(slots, list) or not running <= len(slots) <= expected_slots
             or any(not isinstance(s, dict) or type(s.get('slot')) is not int
                    or not 0 <= s['slot'] < expected_slots for s in slots)
             or len({s['slot'] for s in slots}) != len(slots)):
