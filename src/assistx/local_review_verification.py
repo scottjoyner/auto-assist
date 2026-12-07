@@ -96,8 +96,8 @@ def verify_export(raw: bytes, manifest: dict) -> dict:
         _require(reasoning is None or (_integer(reasoning) and reasoning <= row["completion_tokens"]),
                  "invalid reasoning count")
         duration = row["duration_seconds"]
-        _require(type(duration) in (int, float) and math.isfinite(duration) and duration >= 0,
-                 "invalid duration")
+        _require(duration is None or (type(duration) in (int, float) and
+                 0 <= duration <= 86400), "invalid duration")
         temp = row["peak_temperature_mC"]
         _require(temp is None or _integer(temp), "invalid temperature")
         _require(isinstance(row["queue_state"], str) and isinstance(row["finish_reason"], str)

@@ -87,3 +87,20 @@ def test_malformed_state_rejected():
     r["queue_state"] = []
     with pytest.raises(ValueError, match="response state"):
         verify_export(*package([r]))
+
+
+@pytest.mark.parametrize("duration", [None, 0, 1.2, 86400])
+def test_optional_duration_matches_import_contract(duration):
+    r = row()
+    r["duration_seconds"] = duration
+    result = verify_export(*package([r]))
+    assert result["export_integrity_verified"]
+    assert not result["production_admission"]
+
+
+@pytest.mark.parametrize("duration", [True, "1", -0.01, 86400.01, 10**400])
+def test_invalid_duration_matches_import_contract(duration):
+    r = row()
+    r["duration_seconds"] = duration
+    with pytest.raises(ValueError, match="invalid duration"):
+        verify_export(*package([r]))
