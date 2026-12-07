@@ -868,9 +868,11 @@ def _neo_fleet() -> Neo4jClient:
     return _neo_fleet_instance
 
 _paperclip_client: Optional[PaperclipClient] = None
+from .workflow_drain import startup_workflow_mode, queue_class, permits_new_claim
+
 _workflow_control_lock = threading.Lock()
 _workflow_control_state: Dict[str, Any] = {
-    "mode": "resume",  # resume | drain
+    "mode": startup_workflow_mode(),  # resume | drain
     "max_concurrent_workflows": 20,
     "max_batch_backlog": 200,
     "updated_at_ts": 0,
@@ -1012,12 +1014,10 @@ def _is_claim_allowed_for_workflow_control(task: Dict[str, Any]) -> tuple[bool, 
     mode = str(_get_workflow_control().get("mode") or "resume")
     if mode != "drain":
         return True, ""
-    payload = _json_dict(task.get("payload_json"))
-    queue_class = str(payload.get("queue_class") or task.get("queue_class") or "interactive")
-    # During drain mode, only critical queue-class tasks can be newly claimed.
-    if queue_class == "critical":
+    qclass = queue_class(task)
+    if permits_new_claim(mode, task):
         return True, ""
-    return False, f"workflow control is in drain mode; queue_class={queue_class} is paused"
+    return False, f"workflow control is in drain mode; queue_class={qclass} is paused"
 
 
 def _queue_class_for_task(task: Dict[str, Any]) -> str:
@@ -1159,7 +1159,7 @@ def _apply_workflow_admission(tasks: List[Dict[str, Any]], runtime: Dict[str, in
         else:
             prio = str((task.get("payload_json") or {}).get("priority", task.get("priority") or "")).upper()
         is_urgent = prio in ("CRITICAL", "HIGH")
-        if mode == "drain" and qclass != "critical" and not is_urgent:
+        if not permits_new_claim(mode, task):
             continue
         if running >= max_running and qclass != "critical" and not is_urgent:
             continue
