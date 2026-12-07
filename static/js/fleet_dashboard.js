@@ -80,8 +80,66 @@
     });
   }
 
+  // Historical receipts are never merged into the live inference counters.
+  function renderLocalReviewObservations(data, wrapId = 'local-review-observations') {
+    const wrap = document.getElementById(wrapId);
+    if (!wrap) return;
+    const counts = ['responses', 'prompt_tokens', 'completion_tokens', 'total_tokens'];
+    const validCounts = row => row && counts.every(k => Number.isSafeInteger(row[k]) && row[k] >= 0)
+      && row.prompt_tokens + row.completion_tokens === row.total_tokens;
+    const validGroup = row => validCounts(row) && typeof row.host === 'string' && row.host.length > 0
+      && typeof row.model === 'string' && row.model.length > 0
+      && ['candidate', 'rejected', 'resource_hold'].includes(row.queue_state) && row.responses > 0;
+    wrap.textContent = '';
+    const message = text => { wrap.textContent = text; };
+    if (!data || data.schema !== 'assistx.local-review-summary.v1' || data.historical_only !== true
+        || data.production_admission !== false || data.engineering_acceptance_verified !== false
+        || !Array.isArray(data.groups) || !validCounts(data.totals) || !data.groups.every(validGroup)
+        || !counts.every(k => data.groups.reduce((sum, row) => sum + row[k], 0) === data.totals[k])) {
+      message('Historical evidence unavailable or unverified'); return;
+    }
+    if (data.status === 'no_imported_evidence' && !data.groups.length) {
+      message('No imported historical evidence'); return;
+    }
+    if (data.status !== 'recorded' || !data.groups.length) {
+      message('Historical evidence unavailable or unverified'); return;
+    }
+    const summary = document.createElement('p');
+    summary.textContent = `${data.totals.responses.toLocaleString()} observed responses · ${data.totals.total_tokens.toLocaleString()} reported tokens · no production admission`;
+    wrap.appendChild(summary);
+    const table = document.createElement('table'); table.className = 'dashboard-table';
+    const head = table.createTHead().insertRow();
+    for (const label of ['Host', 'Model', 'Review state', 'Responses', 'Prompt', 'Completion', 'Total tokens']) {
+      const cell = document.createElement('th'); cell.textContent = label; head.appendChild(cell);
+    }
+    const body = table.createTBody();
+    for (const group of data.groups) {
+      const row = body.insertRow();
+      for (const value of [group.host, group.model, group.queue_state, ...counts.map(k => group[k].toLocaleString())]) {
+        row.insertCell().textContent = value;
+      }
+    }
+    wrap.appendChild(table);
+  }
+
+  async function loadLocalReviewObservations() {
+    // One refresh at a time: a stale response must not replace a newer snapshot.
+    const epoch = ++observationRefreshEpoch;
+    try {
+      const response = await fetch('/api/fleet/local-review-observations', {cache: 'no-store'});
+      if (!response.ok) throw new Error('historical evidence unavailable');
+      const data = await response.json();
+      if (epoch === observationRefreshEpoch) renderLocalReviewObservations(data);
+    } catch (_) {
+      if (epoch === observationRefreshEpoch) renderLocalReviewObservations(null);
+    }
+  }
+  let observationRefreshEpoch = 0;
+
   window.FleetDashboardUI = {
     renderInferenceState,
     bindInferenceStart,
+    renderLocalReviewObservations,
+    loadLocalReviewObservations,
   };
 })();
