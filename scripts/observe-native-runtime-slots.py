@@ -34,10 +34,13 @@ def observe(targets, get_json=None, timeout=3):
         slots, context = row['parallel_slots'], row['context_per_slot']
         if type(slots) is not int or not 1 <= slots <= 64 or type(context) is not int or not 1 <= context <= 2_000_000:
             raise ValueError('invalid expected capacity')
-        tasks.append((ident, model, url, slots, context))
+        backend = row.get('backend', 'llama_cpp')
+        if backend not in ('llama_cpp', 'lmstudio'):
+            raise ValueError('unsupported observation backend')
+        tasks.append((ident, model, url, slots, context, backend))
 
     def probe(task):
-        ident, model, url, expected_slots, expected_context = task
+        ident, model, url, expected_slots, expected_context, backend = task
         result = {'runtime_id': ident, 'model_id': model, 'catalog_exact_match': False,
                   'capacity_verified': False, 'inference_admitted': False,
                   'physical_attestation': False, 'completion_verified': False}
@@ -47,6 +50,25 @@ def observe(targets, get_json=None, timeout=3):
             result['catalog_exact_match'] = model in ids
             if not result['catalog_exact_match']:
                 result['reason'] = 'catalog_identity_mismatch'; return result
+            if backend == 'lmstudio':
+                # Loaded-instance configuration is not a live slot/physical proof.
+                native = get_json(url + '/api/v1/models', timeout)
+                matches = [m for m in native['models'] if isinstance(m, dict) and m.get('key') == model]
+                if len(matches) != 1:
+                    result['reason'] = 'loaded_model_identity_mismatch'; return result
+                instances = matches[0].get('loaded_instances')
+                if not isinstance(instances, list) or len(instances) != 1 or not isinstance(instances[0], dict) or instances[0].get('id') != model:
+                    result['reason'] = 'loaded_instance_identity_mismatch'; return result
+                config = instances[0].get('config')
+                if not isinstance(config, dict):
+                    result['reason'] = 'loaded_configuration_missing'; return result
+                parallel, context = config.get('parallel'), config.get('context_length')
+                if type(parallel) is not int or type(context) is not int or parallel != expected_slots or context != expected_context:
+                    result['reason'] = 'loaded_configuration_mismatch'; return result
+                result.update(configured_capacity_verified=True, configured_parallel=parallel,
+                              configured_context_length=context,
+                              reason='live_slot_evidence_unavailable')
+                return result
             props = get_json(url + '/props', timeout)
             if props.get('model_alias') != model or type(props.get('total_slots')) is not int or props['total_slots'] != expected_slots:
                 result['reason'] = 'runtime_identity_or_capacity_mismatch'; return result
