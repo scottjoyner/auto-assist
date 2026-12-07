@@ -103,6 +103,26 @@ def classify_exact_extraction(question: str, source: str) -> SyntaxCandidate | N
         assigns = [n for n in tree.body if isinstance(n, ast.Assign)
                    and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
                    and n.targets[0].id == "MAX_EXPORT_BYTES"]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    bound = a.asname if a.asname else a.name.split('.')[0]
+                    if bound == "MAX_EXPORT_BYTES":
+                        return None
+                    if isinstance(node, ast.ImportFrom) and a.name == "*":
+                        return None
+            elif isinstance(node, ast.MatchMapping):
+                if node.rest == "MAX_EXPORT_BYTES":
+                    return None
+            elif isinstance(node, ast.MatchStar) and node.name == "MAX_EXPORT_BYTES":
+                return None
+            elif isinstance(node, ast.MatchAs) and node.name == "MAX_EXPORT_BYTES":
+                return None
+            elif isinstance(node, ast.ExceptHandler) and node.name == "MAX_EXPORT_BYTES":
+                return None
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name == "MAX_EXPORT_BYTES":
+                    return None
         if len(writes) != 1 or len(assigns) != 1:
             return None
         node = assigns[0].value
