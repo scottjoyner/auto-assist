@@ -57,3 +57,14 @@ def test_no_matching_usage(db):
     r=read_local_usage(db,host="xwing",model="missing")
     assert r["status"]=="no_matching_usage" and r["total_tokens"]==0
     assert compare_snapshots(r,r)["delta"] is None
+
+
+@pytest.mark.parametrize("column,value", [("input_tokens", -1), ("input_tokens", None),
+    ("reasoning_tokens", 1.5), ("first_seen", None), ("first_seen", 4)])
+def test_bad_individual_row_cannot_hide_in_aggregate(db,column,value):
+    with sqlite3.connect(db) as c:
+        c.execute("INSERT INTO session_model_usage VALUES(?,?,?,?,?,?,?,?,?)",
+                  (MODEL,"lmstudio","http://127.0.0.1:1234/v1",2,100,20,5,1,2))
+        c.execute(f"UPDATE session_model_usage SET {column}=? WHERE rowid=1",(value,))
+    with pytest.raises(ValueError,match="invalid individual"):
+        read(db)
