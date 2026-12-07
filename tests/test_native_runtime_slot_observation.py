@@ -119,7 +119,7 @@ def test_strata_report_is_not_physical_capacity():
     'wrong_context', 'wrong_serving', 'wrong_engine', 'wrong_batch',
     'wrong_metric_context', 'wrong_parallel', 'boolean_running',
     'excess_running', 'duplicate_slot', 'bad_slot', 'boolean_slot',
-    'missing_metrics', 'restart'])
+    'missing_metrics', 'restart', 'empty_running_slots', 'too_few_running_slots'])
 def test_strata_inconsistent_telemetry_fails_closed(fault):
     status_calls = 0
 
@@ -145,6 +145,10 @@ def test_strata_inconsistent_telemetry_fails_closed(fault):
             elif fault == 'bad_slot': d['live']['slots'][1]['slot'] = 2
             elif fault == 'boolean_slot': d['live']['slots'][0]['slot'] = False
             elif fault == 'missing_metrics': d.pop('engine')
+            elif fault == 'empty_running_slots': d['live']['slots'] = []
+            elif fault == 'too_few_running_slots':
+                d['live']['running'] = 2
+                d['live']['slots'] = [{'slot': 0}]
         return d
 
     r = m.observe([target(backend='strata')], get)['observations'][0]
