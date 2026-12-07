@@ -1,0 +1,59 @@
+import hashlib
+import json
+from pathlib import Path
+import pytest
+from assistx.local_review_observations import load_export, validate_row, import_observations
+from test_mobile_harness_delivery_neo4j import real_graph
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+def sample():
+    r = dict(schema="assistx.local-review-observation.v1",source="persistent-local-review",
+             host="fixture",job_id="a"*64,response_sha256="b"*64,provider_response_id="fixture-1",
+             model="fixture-model",source_file="fixture.py",source_revision=None,source_sha256="c"*64,
+             finish_reason="stop",prompt_tokens=10,completion_tokens=5,total_tokens=15,reasoning_tokens=2,
+             queue_state="candidate",duration_seconds=1,peak_temperature_mC=None,
+             production_claim=False,production_admission=False,engineering_acceptance_verified=False)
+    r["observation_id"] = sha(("\0".join(("local-review-v1",r["host"],r["job_id"],r["response_sha256"]))).encode())
+    return r
+
+def export(path, row):
+    raw=(json.dumps(row)+"\n").encode()
+    (path/"observations.jsonl").write_bytes(raw)
+    (path/"manifest.json").write_text(json.dumps(dict(schema="assistx.local-review-export.v1",
+        sha256=sha(raw),records=1,production_claims=0,graph_import_performed=False,content_exported=False,
+        totals={row["host"]+" / "+row["model"]:dict(responses=1,prompt_tokens=row["prompt_tokens"],
+            completion_tokens=row["completion_tokens"],total_tokens=row["total_tokens"])},
+        states={row["queue_state"]:1})))
+
+@pytest.mark.parametrize("key,value",[("production_claim",True),("production_admission",True),
+    ("engineering_acceptance_verified",True),("total_tokens",16),("reasoning_tokens",6),
+    ("observation_id","d"*64),("prompt_tokens",True),("source_revision","not-a-revision"),
+    ("duration_seconds",float("nan")),("finish_reason","unknown")])
+def test_invalid_observation(key,value):
+    with pytest.raises(ValueError):validate_row({**sample(),key:value})
+
+def test_manifest_integrity(tmp_path):
+    export(tmp_path,sample())
+    assert load_export(tmp_path)[0]["total_tokens"]==15
+    with (tmp_path/"observations.jsonl").open("ab") as f:f.write(b" ")
+    with pytest.raises(ValueError,match="integrity"):load_export(tmp_path)
+
+def test_real_graph_import_replay_and_conflict(real_graph,tmp_path):
+    row=sample();export(tmp_path,row)
+    with real_graph._session() as s:
+        with pytest.raises(ValueError,match="constraints missing"):import_observations(s,tmp_path)
+        migration=(Path(__file__).resolve().parents[1]/"migrations/20261206_local_review_observation_unique.cypher").read_text()
+        for statement in migration.split(";"):
+            if "CREATE CONSTRAINT" in statement:s.run(statement).consume()
+        try:
+            first=import_observations(s,tmp_path)
+            assert first==import_observations(s,tmp_path)==dict(observations=1,total_tokens=15,production_admission=False)
+            export(tmp_path,{**row,"duration_seconds":2})
+            with pytest.raises(ValueError,match="conflicting immutable"):import_observations(s,tmp_path)
+            assert s.run("MATCH (o:LocalReviewObservation) RETURN count(o) AS n, sum(o.total_tokens) AS tokens").single().data()=={"n":1,"tokens":15}
+            assert s.run("MATCH (n) WHERE n:Task OR n:AgentRun OR n:TraceEvent RETURN count(n) AS n").single()["n"]==0
+        finally:
+            s.run("DROP CONSTRAINT local_review_observation_id_unique IF EXISTS").consume()
+            s.run("DROP CONSTRAINT local_review_provider_receipt_unique IF EXISTS").consume()
