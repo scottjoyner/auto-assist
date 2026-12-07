@@ -1,0 +1,68 @@
+name: Local review observation import qualification
+on:
+  pull_request:
+    paths:
+      - 'src/assistx/local_review_observations.py'
+      - 'tests/test_local_review_observations.py'
+      - 'migrations/20261206_local_review_observation_unique.cypher'
+      - '.github/workflows/local-review-observations.yml'
+permissions:
+  contents: read
+jobs:
+  observation-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['neo4j:5.26.0', 'neo4j:2026.08.1']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Require actual isolated graph import and replay
+        env:
+          IMAGE: ${{ matrix.image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ASSISTX_NATIVE_TEST_NEO4J_PASSWORD="$(python3 -c 'import secrets;print(secrets.token_hex(20))')"
+          echo "::add-mask::$ASSISTX_NATIVE_TEST_NEO4J_PASSWORD"
+          export NEO4J_AUTH="neo4j/$ASSISTX_NATIVE_TEST_NEO4J_PASSWORD"
+          docker pull "$IMAGE"
+          id=$(docker run --pull=never --rm -d --memory 1536m --memory-swap 1536m --cpus 2 -p 127.0.0.1::7687 -e NEO4J_AUTH -e NEO4J_server_memory_heap_initial__size=256m -e NEO4J_server_memory_heap_max__size=512m -e NEO4J_server_memory_pagecache_size=128m "$IMAGE")
+          trap 'docker rm -f -v "$id" >/dev/null 2>&1 || true' EXIT
+          unset NEO4J_AUTH
+          export ASSISTX_NATIVE_TEST_NEO4J_URI="bolt://127.0.0.1:$(docker port "$id" 7687/tcp | awk -F: '$1=="127.0.0.1"{print $2}')"
+          export ASSISTX_NATIVE_DISPOSABLE_GRAPH=1
+          export PYTHONPATH=src
+          python3 - <<'PY'
+          import os,time,pytest
+          from neo4j import GraphDatabase
+          for _ in range(45):
+              try:
+                  with GraphDatabase.driver(os.environ['ASSISTX_NATIVE_TEST_NEO4J_URI'],auth=('neo4j',os.environ['ASSISTX_NATIVE_TEST_NEO4J_PASSWORD']),connection_timeout=2,max_transaction_retry_time=0) as d:
+                      with d.session(database='neo4j') as s:
+                          r=s.run("CALL dbms.components() YIELD name,versions,edition WHERE name='Neo4j Kernel' RETURN versions,edition").single(strict=True)
+                          assert r['edition']=='community'
+                          print('Disposable graph',dict(r))
+                          break
+              except Exception:
+                  time.sleep(2)
+          else:
+              raise SystemExit('disposable graph unavailable')
+          class RequireReal:
+              passed=False
+              skipped=False
+              def pytest_runtest_logreport(self,report):
+                  if report.skipped:self.skipped=True
+                  if report.when=='call' and report.passed and report.nodeid.endswith('::test_real_graph_import_replay_and_conflict'):self.passed=True
+              def pytest_sessionfinish(self,session,exitstatus):
+                  if not self.passed or self.skipped:session.exitstatus=pytest.ExitCode.TESTS_FAILED
+          raise SystemExit(pytest.main(['-q','tests/test_local_review_observations.py'],plugins=[RequireReal()]))
+          PY
