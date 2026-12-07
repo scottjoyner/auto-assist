@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
@@ -70,20 +71,73 @@ def read_local_usage(db: Path, *, host: str, model: str, port: int = 1234):
             "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
+def validate_snapshot(row):
+    """Validate detached cumulative evidence; hashes do not prove physical execution."""
+    fields = {"schema", "host", "model", "provider", "endpoint", "counters",
+              "total_tokens", "first_seen", "last_seen", "status", "cumulative",
+              "per_request_verified", "production_admission", "add_to_receipt_totals",
+              "snapshot_id", "observed_at"}
+    if not isinstance(row, dict) or set(row) != fields:
+        raise ValueError("invalid snapshot fields")
+    payload = {k: v for k, v in row.items() if k not in ("snapshot_id", "observed_at")}
+    if row["schema"] != SCHEMA or row["snapshot_id"] != _digest(payload):
+        raise ValueError("snapshot integrity mismatch")
+    if row["cumulative"] is not True or any(row[k] is not False for k in
+            ("per_request_verified", "production_admission", "add_to_receipt_totals")):
+        raise ValueError("invalid snapshot authority")
+    for k in ("host", "model"):
+        if not isinstance(row[k], str) or not 0 < len(row[k]) <= 512 or any(ord(c)<32 for c in row[k]):
+            raise ValueError("invalid snapshot identity")
+    match = re.fullmatch(r"loopback:([1-9][0-9]{0,4})", row["endpoint"]) if isinstance(row["endpoint"], str) else None
+    if row["provider"] != "lmstudio" or not match or int(match[1]) > 65535:
+        raise ValueError("invalid snapshot route")
+    c = row["counters"]
+    if not isinstance(c, dict) or set(c) != set(COUNTERS) or any(type(v) is not int or v < 0 for v in c.values()):
+        raise ValueError("invalid snapshot counters")
+    if type(row["total_tokens"]) is not int or row["total_tokens"] != c["input_tokens"] + c["output_tokens"]:
+        raise ValueError("invalid snapshot total")
+    try:
+        observed = datetime.fromisoformat(row["observed_at"])
+        if observed.tzinfo is None:
+            raise ValueError("timezone required")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid observation time") from exc
+    if row["status"] == "recorded":
+        first, last = row["first_seen"], row["last_seen"]
+        if not all(type(x) in (int, float) and 0 <= x < 2**53 for x in (first, last)) or first > last or c["usage_rows"] == 0:
+            raise ValueError("invalid recorded usage interval")
+    elif row["status"] == "no_matching_usage":
+        if row["first_seen"] is not None or row["last_seen"] is not None or any(c.values()):
+            raise ValueError("invalid empty usage")
+    else:
+        raise ValueError("invalid snapshot status")
+    return observed
+
+
+def summarize_latest_snapshots(snapshots):
+    """One latest observation per identity. Never sum overlapping cumulative samples."""
+    latest = {}
+    for row in snapshots:
+        at = validate_snapshot(row)
+        key = tuple(row[k] for k in ("host", "model", "provider", "endpoint"))
+        prior = latest.get(key)
+        if prior and at == prior[0] and row["snapshot_id"] != prior[1]["snapshot_id"]:
+            raise ValueError("conflicting simultaneous snapshots")
+        if not prior or at > prior[0]:
+            latest[key] = (at, row)
+    return {"schema": "assistx.hermes-local-usage-summary.v1",
+            "series": [latest[k][1] for k in sorted(latest)],
+            "historical_only": True, "production_admission": False,
+            "per_request_verified": False, "add_to_receipt_totals": False}
+
+
 def compare_snapshots(previous, current):
     """No sum of cumulative snapshots. A reset is not negative utilization."""
-    for row in (previous, current):
-        payload = {k: v for k, v in row.items() if k not in ("snapshot_id", "observed_at")}
-        if row.get("schema") != SCHEMA or row.get("snapshot_id") != _digest(payload):
-            raise ValueError("snapshot integrity mismatch")
-        if any(row.get(k) is not False for k in ("per_request_verified", "production_admission", "add_to_receipt_totals")):
-            raise ValueError("invalid snapshot authority")
+    old, new = validate_snapshot(previous), validate_snapshot(current)
     identity = ("host", "model", "provider", "endpoint")
     if any(previous[k] != current[k] for k in identity):
         raise ValueError("different usage series")
-    old = datetime.fromisoformat(previous["observed_at"])
-    new = datetime.fromisoformat(current["observed_at"])
-    if old.tzinfo is None or new.tzinfo is None or new < old:
+    if new < old:
         raise ValueError("invalid snapshot order")
     if previous["status"] != "recorded" or current["status"] != "recorded":
         return {"status": "insufficient_evidence", "delta": None}
