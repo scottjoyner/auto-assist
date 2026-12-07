@@ -240,8 +240,8 @@ def _model_ids(resp: Any) -> list[str]:
         return []
     ids: list[str] = []
     for entry in data:
-        if isinstance(entry, dict) and entry.get("id"):
-            ids.append(str(entry["id"]))
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
+            ids.append(entry["id"])
     return ids
 
 
@@ -263,9 +263,14 @@ def _check_llm() -> Dict[str, Any]:
         if backend == "ollama":
             return {**evidence, "status": "ok", "evidence": "endpoint_visibility_only"}
         models = _model_ids(resp)
+        configured = os.getenv("LLM_MODEL", "").strip()
+        identity = {"configured_model_visible": configured in models if configured else None}
         if models:
-            return {**evidence, "status": "ok", "models": len(models),
+            if configured and configured not in models:
+                return {**evidence, **identity, "status": "degraded", "models": len(models),
+                        "evidence": "model_listing_only", "reason": "configured model absent"}
+            return {**evidence, **identity, "status": "ok", "models": len(models),
                     "evidence": "model_listing_only"}
-        return {**evidence, "status": "degraded", "reason": "empty or invalid model listing"}
+        return {**evidence, **identity, "status": "degraded", "reason": "empty or invalid model listing"}
     except Exception as exc:
         return {**evidence, "status": "down", "reason": type(exc).__name__}
