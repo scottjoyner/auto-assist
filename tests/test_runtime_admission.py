@@ -199,3 +199,47 @@ def test_rejects_tampered_candidate_and_capacity_aliasing():
             approval_id="approval-1",
             now_ms=1_100_000,
         )
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_admission_rejects_nonfinite_queue_timeout(timeout):
+    live = live_proof()
+    live["capacity"]["queue_timeout_seconds"] = timeout
+    with pytest.raises(RuntimeAdmissionContractError, match="queue_timeout_seconds"):
+        build_runtime_admission_candidate(
+            profile(), live, generation=1, expected_current_generation=0,
+            approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
+        )
+
+
+@pytest.mark.parametrize("timeout", [0, 0.5, 30])
+def test_admission_accepts_finite_queue_timeout(timeout):
+    live = live_proof()
+    live["capacity"]["queue_timeout_seconds"] = timeout
+    candidate = build_runtime_admission_candidate(
+        profile(), live, generation=1, expected_current_generation=0,
+        approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
+    )
+    assert candidate["runtime"]["capacity"]["queue_timeout_seconds"] == timeout
+
+
+@pytest.mark.parametrize("limit", [True, False, 1.5, -0.5, "2", None, -1, float("nan"), float("inf")])
+def test_admission_rejects_invalid_queue_limit(limit):
+    live = live_proof()
+    live["capacity"]["queue_limit"] = limit
+    with pytest.raises(RuntimeAdmissionContractError, match="live.capacity.queue_limit"):
+        build_runtime_admission_candidate(
+            profile(), live, generation=1, expected_current_generation=0,
+            approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
+        )
+
+
+@pytest.mark.parametrize("limit", [0, 1, 4])
+def test_admission_preserves_valid_queue_limit(limit):
+    live = live_proof()
+    live["capacity"]["queue_limit"] = limit
+    candidate = build_runtime_admission_candidate(
+        profile(), live, generation=1, expected_current_generation=0,
+        approved_by="operator", approval_id="approval-1", now_ms=1_100_000,
+    )
+    assert candidate["runtime"]["capacity"]["queue_limit"] == limit

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -76,6 +77,8 @@ def _nonnegative_float(value: Any, label: str) -> float:
         result = float(value)
     except (TypeError, ValueError) as exc:
         raise RuntimeAdmissionContractError(f"{label} must be numeric") from exc
+    if math.isnan(result) or math.isinf(result):
+        raise RuntimeAdmissionContractError(f"{label} must be finite")
     if result < 0:
         raise RuntimeAdmissionContractError(f"{label} must be zero or positive")
     return result
@@ -388,10 +391,9 @@ def _verify_live(
         raise RuntimeAdmissionContractError(
             "live parallel slot capacity does not match the profile"
         )
-    queue_limit = _nonnegative_int(
-        capacity.get("queue_limit"),
-        "live.capacity.queue_limit",
-    )
+    queue_limit = capacity.get("queue_limit")
+    if type(queue_limit) is not int or queue_limit < 0:
+        raise RuntimeAdmissionContractError("live.capacity.queue_limit must be a nonnegative integer")
     queue_timeout = _nonnegative_float(
         capacity.get("queue_timeout_seconds"),
         "live.capacity.queue_timeout_seconds",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import time
@@ -320,9 +321,15 @@ def build_runtime_projection(
         ):
             continue
         try:
-            slots = int(row.get("parallel_slots") or 0)
-            queue_limit = int(row.get("queue_limit") or 0)
+            slots = row.get("parallel_slots")
+            if isinstance(slots, bool) or not isinstance(slots, int) or slots <= 0:
+                continue
+            queue_limit = row.get("queue_limit")
+            if type(queue_limit) is not int or queue_limit < 0:
+                continue
             queue_timeout = float(row.get("queue_timeout_seconds") or 0)
+            if not math.isfinite(queue_timeout):
+                continue
             expiry = _required_expiry(
                 row.get("expires_at_ts"),
                 f"capacity observation for {runtime_id}",
