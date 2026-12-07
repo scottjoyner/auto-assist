@@ -937,6 +937,9 @@ def register_mobile_agent_routes(
             labels = {
                 "local/inkling-2-mini": ("Inkling 2 Mini", "X1-370"),
                 "local/qwen4-35b-a3b": ("Qwen4 35B A3B", "X1-370"),
+                "local/qwen4-35b-a3b-strata": ("Qwen4 35B Strata Balanced", "X1-370"),
+                "local/qwen4-35b-a3b-strata-compact": ("Qwen4 35B Strata Compact", "X1-370"),
+                "local/xwing-qwen4-35b-a3b-strata-compact": ("Qwen4 35B Strata Compact", "X-Wing"),
                 "local/xwing-inkling-2-mini": ("Inkling 2 Mini", "X-Wing"),
                 "local/deathstar-lfm3-omni-2b-q8": ("LFM3 Omni 2B", "Deathstar"),
                 "local/macbook-air-lfm3-omni-2b": ("LFM3 Omni 2B", "MacBook Air"),
