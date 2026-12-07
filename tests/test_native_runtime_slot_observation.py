@@ -95,8 +95,8 @@ def strata_reply(url, _):
     if url.endswith('/metrics'):
         return {'engine': {'engine': 'strata-q4-lite-serve-0',
                            'max_context': 16384, 'batch_slots': 2},
-                'live': {'parallel': 2, 'running': 1,
-                         'slots': [{'slot': 0}, {'slot': 1}]}}
+                'live': {'parallel': 2, 'running': 1, 'outside_slots': 0,
+                         'slots': [{'slot': 0, 'state': 'reading'}, {'slot': 1, 'state': 'idle'}]}}
     pytest.fail('unexpected Strata route')
 
 
@@ -151,3 +151,33 @@ def test_strata_inconsistent_telemetry_fails_closed(fault):
     assert not r.get('configured_capacity_verified', False)
     assert not r['capacity_verified'] and not r['inference_admitted']
     assert not r['physical_attestation'] and not r['completion_verified']
+
+
+@pytest.mark.parametrize("running,outside,states,valid", [
+    (5, 4, ["reading", "idle"], True),
+    (7, 5, ["reading", "decoding"], True),
+    (3, 3, ["idle", "idle"], True),
+    (0, 0, ["idle", "idle"], True),
+    (3, 1, ["reading", "idle"], False),
+    (1, 0, ["reading", "decoding"], False),
+    (1, 1, [], False),
+    (1, 0, ["reading"], False),
+    (1, -1, ["reading", "idle"], False),
+    (1, True, ["idle", "idle"], False),
+    (1, None, ["reading", "idle"], False),
+])
+def test_strata_distinguishes_requests_outside_slots(running, outside, states, valid):
+    def get(url, timeout):
+        d = strata_reply(url, timeout)
+        if url.endswith("/metrics"):
+            d["live"].update(running=running, outside_slots=outside,
+                             slots=[{"slot": i, "state": state} for i, state in enumerate(states)])
+        return d
+    r = m.observe([target(backend="strata")], get)["observations"][0]
+    assert r.get("configured_capacity_verified", False) is valid
+    assert not r["capacity_verified"] and not r["inference_admitted"]
+    assert not r["physical_attestation"] and not r["completion_verified"]
+    if valid:
+        assert r["reported_running_requests"] == running
+        assert r["reported_outside_slots"] == outside
+        assert r["reported_running_slots"] == sum(s != "idle" for s in states)
