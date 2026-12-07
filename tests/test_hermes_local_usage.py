@@ -69,3 +69,44 @@ def test_bad_individual_row_not_hidden_by_aggregate(db,field,value):
         c.execute("UPDATE session_model_usage SET billing_base_url='http://127.0.0.1:1234/v1' WHERE billing_base_url='http://localhost:1234/v1'")
     with pytest.raises(ValueError,match="counter or timestamp"):
         read(db)
+
+
+from assistx.hermes_local_usage import validate_snapshot, summarize_latest_snapshots, _digest
+from copy import deepcopy
+
+
+def reseal(r):
+    r["snapshot_id"] = _digest({k: v for k,v in r.items() if k not in ("snapshot_id","observed_at")})
+    return r
+
+
+@pytest.mark.parametrize("key,value", [
+    ("total_tokens",True),("total_tokens",161),("cumulative",False),
+    ("endpoint","loopback:65536"),("provider","custom"),
+    ("status","no_matching_usage"),("observed_at","2026-12-07"),
+])
+def test_invalid_resealed_snapshot(db,key,value):
+    r=read(db);r[key]=value
+    with pytest.raises(ValueError):validate_snapshot(reseal(r))
+
+
+def test_invalid_counter_even_when_resealed(db):
+    r=read(db);r["counters"]["api_calls"]=True
+    with pytest.raises(ValueError):validate_snapshot(reseal(r))
+
+
+def test_latest_series_without_double_count(db):
+    a=read(db)
+    b=deepcopy(a);b["observed_at"]="2099-01-01T00:00:00+00:00"
+    b["counters"]["input_tokens"]+=10;b["total_tokens"]+=10;reseal(b)
+    c=read_local_usage(db,host="other",model=MODEL)
+    result=summarize_latest_snapshots([b,a,a,c])
+    assert len(result["series"])==2
+    assert result["series"][1]["total_tokens"]==170
+    assert result["add_to_receipt_totals"] is False
+    assert "total_tokens" not in result
+
+
+def test_conflicting_same_timestamp(db):
+    a=read(db);b=deepcopy(a);b["counters"]["api_calls"]+=1;reseal(b)
+    with pytest.raises(ValueError,match="conflicting"):summarize_latest_snapshots([a,b])
