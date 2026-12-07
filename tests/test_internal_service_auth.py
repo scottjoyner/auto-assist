@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from starlette.requests import Request
 
 from assistx.internal_service_auth import internal_service_identity
@@ -52,3 +53,12 @@ def test_non_ascii_internal_service_header_fails_closed(monkeypatch):
     request = _request(None)
     request.scope["headers"] = [(b"x-assistx-internal-token", b"\xff")]
     assert internal_service_identity(request) is None
+
+
+@pytest.mark.parametrize("configured", ["", " ", "\t\n", "caf\u00e9"])
+@pytest.mark.parametrize("supplied", [None, "", " ", "synthetic-token", "caf\u00e9"])
+def test_invalid_configured_internal_token_never_authenticates(monkeypatch, configured, supplied):
+    # Retained Qwen review correctly identified the empty configuration guard.
+    # A non-ASCII configured secret must also fail before compare_digest.
+    monkeypatch.setenv("ASSISTX_INTERNAL_SERVICE_TOKEN", configured)
+    assert internal_service_identity(_request(supplied)) is None
