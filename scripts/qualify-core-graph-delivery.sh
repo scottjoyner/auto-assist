@@ -60,6 +60,8 @@ required = {
     "test_graph_core_publication_once_and_rejects_revoked_generation",
     "test_graph_generation_writer_wins_before_delivery_lock",
     "test_real_graph_lost_ack_after_successful_commit",
+    "test_real_graph_lost_ack_duplicate_relationship_stays_uncertain[run]",
+    "test_real_graph_lost_ack_duplicate_relationship_stays_uncertain[memory]",
     "test_real_graph_completed_and_read_only",
     "test_native_owner_writer_concurrent_retries",
     "test_real_graph_import_replay_and_conflict",
