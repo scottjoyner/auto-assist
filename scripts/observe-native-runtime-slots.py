@@ -58,17 +58,29 @@ def observe_strata(result, url, model, expected_slots, expected_context, get_jso
         return result
     running = live.get('running')
     slots = live.get('slots')
-    if (type(running) is not int or not 0 <= running <= expected_slots
+    outside = live.get('outside_slots')
+    if (type(running) is not int or running < 0
+            or type(outside) is not int or not 0 <= outside <= running
             or not isinstance(slots, list) or len(slots) > expected_slots
             or any(not isinstance(s, dict) or type(s.get('slot')) is not int
-                   or not 0 <= s['slot'] < expected_slots for s in slots)
+                   or not 0 <= s['slot'] < expected_slots
+                   or not isinstance(s.get('state'), str) or not s['state'] for s in slots)
             or len({s['slot'] for s in slots}) != len(slots)):
         result['reason'] = 'strata_slot_telemetry_invalid'
+        return result
+    # Strata's running count includes requests outside slots (including
+    # waiting or solo-path work). The server samples requests and slots
+    # separately, so a racing or incoherent observation must be retried.
+    occupied = sum(s['state'] != 'idle' for s in slots)
+    if len(slots) != expected_slots or running != occupied + outside:
+        result['reason'] = 'strata_slot_telemetry_incoherent'
         return result
     result.update(configured_capacity_verified=True,
                   configured_parallel=expected_slots,
                   configured_context_length=expected_context,
-                  reported_running_slots=running,
+                  reported_running_slots=occupied,
+                  reported_running_requests=running,
+                  reported_outside_slots=outside,
                   reported_slot_ids=sorted(s['slot'] for s in slots),
                   reported_engine=before[1],
                   reported_runtime_started=before[0],
