@@ -19,6 +19,64 @@ preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
 
 
+def observe_strata(result, url, model, expected_slots, expected_context, get_json, timeout):
+    """Server-reported configuration/activity, not per-slot context proof."""
+    def status():
+        data = get_json(url + '/v1/status', timeout)
+        context = data.get('context')
+        concurrency = data.get('concurrency')
+        if (data.get('service') != 'strata' or data.get('model') != model
+                or data.get('loaded') is not True
+                or type(data.get('started')) is not int or data['started'] <= 0
+                or not isinstance(data.get('engine'), str) or not data['engine']
+                or not isinstance(context, dict) or not isinstance(concurrency, dict)):
+            raise ValueError('strata runtime identity mismatch')
+        native, slots = context.get('native'), concurrency.get('serving')
+        if (type(native) is not int or native != expected_context
+                or type(slots) is not int or slots != expected_slots):
+            raise ValueError('strata reported configuration mismatch')
+        return (data['started'], data['engine'], native, slots)
+
+    before = status()
+    metrics = get_json(url + '/metrics', timeout)
+    after = status()
+    if before != after:
+        result['reason'] = 'strata_runtime_changed'
+        return result
+    engine, live = metrics.get('engine'), metrics.get('live')
+    if not isinstance(engine, dict) or not isinstance(live, dict):
+        result['reason'] = 'strata_telemetry_missing'
+        return result
+    if (engine.get('engine') != before[1]
+            or type(engine.get('max_context')) is not int
+            or engine['max_context'] != expected_context
+            or type(engine.get('batch_slots')) is not int
+            or engine['batch_slots'] != expected_slots
+            or type(live.get('parallel')) is not int
+            or live['parallel'] != expected_slots):
+        result['reason'] = 'strata_telemetry_configuration_mismatch'
+        return result
+    running = live.get('running')
+    slots = live.get('slots')
+    if (type(running) is not int or not 0 <= running <= expected_slots
+            or not isinstance(slots, list) or len(slots) > expected_slots
+            or any(not isinstance(s, dict) or type(s.get('slot')) is not int
+                   or not 0 <= s['slot'] < expected_slots for s in slots)
+            or len({s['slot'] for s in slots}) != len(slots)):
+        result['reason'] = 'strata_slot_telemetry_invalid'
+        return result
+    result.update(configured_capacity_verified=True,
+                  configured_parallel=expected_slots,
+                  configured_context_length=expected_context,
+                  reported_running_slots=running,
+                  reported_slot_ids=sorted(s['slot'] for s in slots),
+                  reported_engine=before[1],
+                  reported_runtime_started=before[0],
+                  context_scope='server_reported_model_context_not_per_slot',
+                  reason='strata_telemetry_only_no_physical_or_full_context_proof')
+    return result
+
+
 def observe(targets, get_json=None, timeout=3):
     if not isinstance(targets, list) or not 1 <= len(targets) <= 16:
         raise ValueError('expected 1-16 target rows')
@@ -35,7 +93,7 @@ def observe(targets, get_json=None, timeout=3):
         if type(slots) is not int or not 1 <= slots <= 64 or type(context) is not int or not 1 <= context <= 2_000_000:
             raise ValueError('invalid expected capacity')
         backend = row.get('backend', 'llama_cpp')
-        if backend not in ('llama_cpp', 'lmstudio'):
+        if backend not in ('llama_cpp', 'lmstudio', 'strata'):
             raise ValueError('unsupported observation backend')
         tasks.append((ident, model, url, slots, context, backend))
 
@@ -50,6 +108,8 @@ def observe(targets, get_json=None, timeout=3):
             result['catalog_exact_match'] = model in ids
             if not result['catalog_exact_match']:
                 result['reason'] = 'catalog_identity_mismatch'; return result
+            if backend == 'strata':
+                return observe_strata(result, url, model, expected_slots, expected_context, get_json, timeout)
             if backend == 'lmstudio':
                 # Loaded-instance configuration is not a live slot/physical proof.
                 native = get_json(url + '/api/v1/models', timeout)
