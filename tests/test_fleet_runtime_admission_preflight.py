@@ -119,3 +119,62 @@ def test_malformed_model_list_fails_closed(monkeypatch):
     assert report["blocked_count"] == 1
     assert report["nodes"][0]["paths"]["lan"]["reachable"] is False
     assert report["nodes"][0]["operator_approved"] is False
+
+
+def test_multi_model_observations_preserve_independent_status(monkeypatch):
+    calls = []
+
+    def models(url, timeout):
+        calls.append(url)
+        return {"data": [{"id": "qwen4-35b-a3b-compact"}]}
+
+    monkeypatch.setattr(preflight, "get_json", models)
+    compact = {**target(), "expected_model": "qwen4-35b-a3b-compact"}
+    inkling = {**target(), "expected_model": "inkling-2-mini"}
+    report = preflight.build_model_report([compact, inkling])
+    assert report["schema_version"] == 2
+    assert "nodes" not in report
+    assert report["distinct_node_count"] == 1
+    assert report["target_count"] == 2
+    assert report["api_visible_count"] == report["blocked_count"] == 1
+    assert len(calls) == 4
+    assert report["admission_applied"] is False
+    assert report["not_an_approval"] is True
+    assert all(not row["physical_attestation"] and not row["operator_approved"]
+               for row in report["targets"])
+
+
+def test_multi_model_duplicate_identity_rejected_before_any_probe(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("probe must not run on duplicate targets")
+
+    monkeypatch.setattr(preflight, "probe_target", fail)
+    with pytest.raises(ValueError, match="duplicate node/model"):
+        preflight.build_model_report([target(), target()])
+
+
+@pytest.mark.parametrize("identity", [None, 123, " x ", "a\nb", "x" * 161])
+def test_multi_model_rejects_invalid_identity_before_probe(monkeypatch, identity):
+    monkeypatch.setattr(preflight, "probe_target",
+                        lambda *a, **k: pytest.fail("invalid identity probed"))
+    with pytest.raises(ValueError, match="invalid node/model"):
+        preflight.build_model_report([{**target(), "expected_model": identity}])
+
+
+def test_multi_model_checksum_covers_observation(monkeypatch):
+    import hashlib
+    import json
+
+    monkeypatch.setattr(preflight, "get_json", lambda *a: {"data": []})
+    report = preflight.build_model_report([target()])
+    digest = report.pop("observation_sha256")
+    assert digest == hashlib.sha256(
+        json.dumps(report, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def test_legacy_schema_is_unchanged(monkeypatch):
+    monkeypatch.setattr(preflight, "get_json", lambda *a: {"data": []})
+    report = preflight.build_report([target()])
+    assert report["schema_version"] == 1
+    assert "nodes" in report and "targets" not in report
