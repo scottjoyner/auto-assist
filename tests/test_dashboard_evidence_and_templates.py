@@ -81,3 +81,14 @@ def test_control_room_template_uses_restored_base_without_duplicate_document():
     assert page.status_code == 200
     assert 'id="runtime-body"' in page.text
     assert page.text.count("<!doctype html>") == 1
+
+
+def test_fleet_dashboard_uses_evidence_only_health_derivation():
+    import ast
+    import inspect
+    tree = ast.parse(inspect.getsource(api))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "derive_dashboard_health"]
+    assert len(calls) == 1
+    assert len(calls[0].args) == 1 and isinstance(calls[0].args[0], ast.Name)
+    assert calls[0].args[0].id == "nodes"
