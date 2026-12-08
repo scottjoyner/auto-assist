@@ -1,9 +1,11 @@
 import json
+
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
+from test_mobile_harness_turns import OWNER, SECRET, Store, fixture
+
 from assistx import mobile_agent_routes as mobile
-from test_mobile_harness_turns import Store, fixture, OWNER, SECRET
 
 PATH = "/api/v1/agent/harness-turns"
 HEADERS = {"Tailscale-User-Login": OWNER["owner_subject"]}
@@ -69,7 +71,9 @@ def test_owner_and_peer_required(configured):
     assert client(app,peer="192.0.2.1").post(PATH,json=wire,headers=HEADERS).status_code==403
     assert client(app).post(PATH,json=wire).status_code==403
     assert client(app).post(PATH,json=wire,headers={"Tailscale-User-Login":"unlisted@example.invalid"}).status_code==403
-    assert client(app,existing_owner={**OWNER,"owner_subject":"other@example.invalid","authenticated":True}).post(PATH,json=wire,headers=HEADERS).status_code==403
+    conflicting_owner={**OWNER,"owner_subject":"other@example.invalid","authenticated":True}
+    conflict=client(app,existing_owner=conflicting_owner).post(PATH,json=wire,headers=HEADERS)
+    assert conflict.status_code==403
     assert store.writes==0
 
 
