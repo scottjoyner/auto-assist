@@ -1,138 +1,261 @@
-Eæx5ì%w¬¶ZYbëÛH×Ù]\W×È[\Ü[Ý][ÛÂ[\Ü\ÚX[\Ü\Y\ÜÂ[\ÜÜÂ[\ÜÚ][[\ÜÜÛ[\ÜXY[ÂÛH]][YH[\Ü]][YK[YY[K[Y^ÛBÛHÙ\\[\ÜXY[ÒÙ\\ÛH]X[\Ü][\Ü]\ÝÛHÜ\ÙÜ\H[\ÜLBÛHÜ\ÙÜ\K^X][Z]]\È[\Ü\Ú\ËÙ\X[^][ÛÛHÜ\ÙÜ\K^X][Z]]\Ë\Þ[[Y]XËYMLNH[\ÜYMLNT]]RÙ^BÛHÜ\ÙÜ\K^X][Z]]\Ë\Þ[[Y]XËØH[\ÜÙ[\]WÜ]]WÚÙ^BÛHÜ\ÙÜ\KLKÚY[\Ü[YSÒQÛH\ÜÚ\Ý][\ÝÚ]\Ü×ÜÙ\XÙH[\Ü
-[PXÚÙY][\Ú]\ÜËÚ]\ÜÔÙ\XÙQ\ÜXZÙWÚ[\BÛH\ÜÚ\Ý[\[ÙWØ][\ÛYÙ\[\Ü][\[YYÛH\ÜÚ\Ý[\[ÙWØ][\ÝÚ]\Ü×Ú[\Ü][\Ú]\ÜÂÓQSÒQH\ÜÚ\Ý]\ÝXÚÙ\UUÔUWÒQH\ÝX]]Ü]KLLYÝ×Ù[\Ê\XÝÜN]
-HO\VÔ]]NÙ^HHÙ[\]WÜ]]WÚÙ^JXX×Ù^Û[MMLÍËÙ^WÜÚ^OL
-BÝXXÝHLK[YJÞLK[YP]X]J[YSÒQÓÓSSÓÓSQKLËHWJBÝÈH]][YKÝÊ[Y^ÛK]ÊBÙ\H
-LKÙ\YXØ]PZ[\
-BÝXXÝÛ[YJÝXXÝ
-B\ÜÝY\Û[YJÝXXÝ
-BXX×ÚÙ^JÙ^KXX×ÚÙ^J
-JBÙ\X[Û[X\LK[ÛWÜÙ\X[Û[X\
-JBÝÝ[YØYÜJÝÈH[YY[JZ[]\ÏLJJBÝÝ[YØY\ÝÈ
-È[YY[J^\ÏLJJBYÙ^[Ú[ÛLKÝXXÝ[\]]S[YJÞLKTY\ÜÊ\Y\ÜË\ØY\ÜÊLËHJWJKÜ]XØ[Q[ÙK
-BYÙ^[Ú[ÛLK\ÚXÐÛÛÝZ[ÊØOUYK]Û[ÝSÛJKÜ]XØ[UYJBÚYÛÙ^K\Ú\ËÒLM
-JB
-BÙ\Ü]H\XÝÜHÈÚ]\ÜËXØK[HÙ^WÜ]H\XÝÜHÈÚ]\ÜË]ËZÙ^K[HÙ\Ü]Ü]WØ]\ÊÙ\XX×Ø]\ÊÙ\X[^][Û[ÛÙ[ËSJJBÙ^WÜ]Ü]WØ]\ÊÙ^K]]WØ]\ÊÙ\X[^][Û[ÛÙ[ËSKÙ\X[^][Û]]QÜX]Y][Û[Ü[ÔÓÙ\X[^][ÛÑ[Ü\[Û
-K
-JBÜËÚ[Ù
-Ù\Ü]Í
-BÜËÚ[Ù
-Ù^WÜ]Í
-B]\Ù\Ü]Ù^WÜ]YÜÝ\ÜÙ\\ÝÜKÙXÜ]]\ËÙ\]×ÚÙ^N]
-NÙ\\HXY[ÒÙ\\
-LËH
-KXZÙWÚ[\ÝÜKÐÓQSÒQÙXÜ]JB
-BÙ\\Y[[ÛÝXYÈHYBÛÛ^HÜÛÔÓÛÛ^
-ÜÛÕÐÓÓÕ×ÔÑTTBÛÛ^Z[[][WÝ\Ú[ÛHÜÛÕ\Ú[ÛÝWÌÛÛ^ØYØÙ\ØÚZ[ÝÙ\
-KÝ×ÚÙ^JJBÙ\\ÛØÚÙ]HÛÛ^Ü\ÜÛØÚÙ]
-Ù\\ÛØÚÙ]Ù\\ÜÚYOUYJBXYHXY[ËXY
-\Ù]\Ù\\Ù\WÙÜ]\Y[[ÛUYJBXYÝ\
+from __future__ import annotations
 
-B]\Ù\\XYYÜÝ\Ú[Û\Ü]]
-NÜËÚ[Ù
-\Ü]ÍÌ
-BH\Ü]ÈÚ]\ÜËÝ\[H\Ü]ÈÝ\[ÛÛ]]HHYMLNT]]RÙ^KÙ[\]J
-B[]X[ÜÛÝH\ÚXÚLM[\KX][\[YÙ\\Ý]HK^YÙ\Ý
+import hashlib
+import ipaddress
+import os
+import shutil
+import ssl
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 
-B[PXÚÙY][\Ú]\ÜËÝ\Ú[ÛÜ]YÝ\[Ü]ZÝ\[]]Ü]WÚYPUUÔUWÒQ[]X[ÜÛÝZ[]X[ÜÛÝ]]WÚÙ^O\]]K\]Z\WÙ^\[ÚÝ\[Q[ÙK
-BÙXÜ]HÜË\[ÛJÌBÝÜHH[PXÚÙY][\Ú]\ÜÊÜ]YÝ\[Ü]ZÝ\[]]Ü]WÚYPUUÔUWÒQ]]WÚÙ^O\]]KÛY[ÜÙXÜ]Ï^ÐÓQSÒQÙXÜ]K\]Z\WÙ^\[ÚÝ\[Q[ÙK
-B]\Ý\[]]K[]X[ÜÛÝÙXÜ]ÝÜBYØÛY[
-\Ü]]Ü[ÙXÜ]]\ËØN]
-HO][\Ú]\ÜÎÙXÜ]Ù[HH\Ü]ÈÛY[ÙXÜ]ÙXÜ]Ù[KÜ]WØ]\ÊÙXÜ]
-BÜËÚ[Ù
-ÙXÜ]Ù[KÍ
-B]\][\Ú]\ÜÊ\ÙWÝ\YÎËÌLËNÜÜHÛY[ÚYPÓQSÒQÙXÜ]Ù[O\ÙXÜ]Ù[KØWÙ[OXØK
-BY\ÝÚØ][\ÝÚ]\Ü×ÜÚYÛYÜXYØY[ÙWØ[ØØ\Ê\Ü][ÛÙ^\]Ú
-N[ÛÙ^\]ÚÙ][×ÔÖHËÌLËNHB[ÛÙ^\]ÚÙ][×ÜÞHËÌLËNHBÝ\[]]KÛÝÙXÜ]ÝÜHHÜÝ\Ú[Û\Ü]
-BÙ\×ÚÙ^HHÝ×Ù[\Ê\Ü]
-BÙ\\XYHÜÝ\ÜÙ\\ÝÜKÙXÜ]Ù\×ÚÙ^JBÛY[HØÛY[
-\Ü]Ù\\Ù\\ØY\ÜÖÌWKÙXÜ]Ù\
-BN\ÝHÛY[XY
-UUÔUWÒQH
-
-B\ÜÙ\\ÝÙ[\][ÛOH\ÜÙ\\ÝÛÝOHÛÝ]]KXX×ÚÙ^J
-K\YJ\ÝÚYÛ]\K\ÝY\ÜØYÙJ
-JBÛÝHH\ÚXÚLM][\[YÙ\\Ý]KLHK^YÙ\Ý
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
+from cryptography.x509.oid import NameOID
 
-BY[ÙYHÛY[Y[ÙJUUÔUWÒQÛÝÛÝK
-
-B\ÜÙ\Y[ÙYÙ[\][ÛOHB\ÜÙ\Y[ÙYÛÝOHÛÝB]]KXX×ÚÙ^J
-K\YJY[ÙYÚYÛ]\KY[ÙYY\ÜØYÙJ
-JBÝ\[HÛY[XY
-UUÔUWÒQÈ
-
-B\ÜÙ\Ý\[Ù[\][ÛOHB\ÜÙ\Ý\[ÛÝOHÛÝB]]KXX×ÚÙ^J
-K\YJÝ\[ÚYÛ]\KÝ\[Y\ÜØYÙJ
-JBÚ]]\ÝZ\Ù\Ê][\[YY
-NÛY[Y[ÙJUUÔUWÒQÛÝ\ÚXÚLMÜÛÈK^YÙ\Ý
+from assistx.attempt_witness_service import (
+    FileBackedAttemptWitness,
+    WitnessServiceError,
+    make_handler,
+)
+from assistx.inference_attempt_ledger import AttemptDenied
+from assistx.inference_attempt_witness_http import HttpAttemptWitness
 
-K
-
-B[[NÛY[ÛÜÙJ
-BÙ\\Ú]ÝÛ
-BÙ\\Ù\\ØÛÜÙJ
-BXYÚ[[Y[Ý]LBY\ÝÚØ][\ÝÚ]\Ü×ÜZXÝ×ÝÜÛ×ØÛY[ÜÙXÜ]
-\Ü]
-NÙÚÝ\[Ü]]KÜÛÝÙXÜ]ÝÜHHÜÝ\Ú[Û\Ü]
-BÙ\×ÚÙ^HHÝ×Ù[\Ê\Ü]
-BÙ\\XYHÜÝ\ÜÙ\\ÝÜKÙXÜ]Ù\×ÚÙ^JBÜÛ×ÜÙXÜ]HÜË\[ÛJÌBÛY[HØÛY[
-\Ü]Ù\\Ù\\ØY\ÜÖÌWKÜÛ×ÜÙXÜ]Ù\
-BNÚ]]\ÝZ\Ù\Ê][\[YY
-NÛY[XY
-UUÔUWÒQH
-
-B[[NÛY[ÛÜÙJ
-BÙ\\Ú]ÝÛ
-BÙ\\Ù\\ØÛÜÙJ
-BXYÚ[[Y[Ý]LBY\ÝÝÚ]\Ü×ÚÝ\[Ù]XÝ×Ù]X\ÙWÜÛXÚÊ\Ü]
-NÝ\[]]KÜÛÝÜÙXÜ]ÝÜHHÜÝ\Ú[Û\Ü]
-BXÚÝ\H\Ü]ÈÚ]\ÜËXYÜKXY[ÙKÚ][ÛÜLXÚÝ\
-BÛÝHH\ÚXÚLM][\[YÙ\\Ý]KLHK^YÙ\Ý
 
-BÝÜKY[ÙJUUÔUWÒQÝÜKÜÛÝÛÝK
-
-BÈ\ÝÜ[ÈÛHHØØ[X]\ÈHÙ\\][HÝÜYÚYÛYÝ\[ZXYÚ][ÛÜLXÚÝ\BÚ]]\ÝZ\Ù\ÊÚ]\ÜÔÙ\XÙQ\ÜX]ÚHÝ\[Ù]X\ÙWÜÝ]WÛZ\ÛX]ÚN[PXÚÙY][\Ú]\ÜÊÜ]YÝ\[Ü]ZÝ\[]]Ü]WÚYPUUÔUWÒQ]]WÚÙ^O\]]KÛY[ÜÙXÜ]Ï^ÐÓQSÒQÜË\[ÛJÌ_K\]Z\WÙ^\[ÚÝ\[Q[ÙK
-BY\ÝÝÚ]\Ü×ÜÙ\XÙWÜ\]Z\\×Ù^\[ÚÝ\[Ú[ÜÝXÝÛ[ÙJ\Ü]
-NÝ\[]]KÛÝÜÙXÜ]ÜÝÜHHÜÝ\Ú[Û\Ü]
-BÚ]]\ÝZ\Ù\ÊÚ]\ÜÔÙ\XÙQ\ÜX]ÚH^\[ÝÚ]\Ü×ÚÝ\[Ü\]Z\YN[PXÚÙY][\Ú]\ÜÊÜ]YÝ\[Ü]ZÝ\[]]Ü]WÚYPUUÔUWÒQ]]WÚÙ^O\]]KÛY[ÜÙXÜ]Ï^ÐÓQSÒQÜË\[ÛJÌ_K\]Z\WÙ^\[ÚÝ\[UYK
-BY\ÝÚØ][\ÝÚ]\Ü×Ü\]Z\\×Ú×Ø[Ü]]WØÛY[ÜÙXÜ]
-\Ü]
-NØKÝ×ÚÙ^HHÝ×Ù[\Ê\Ü]
-BÙXÜ]Ù[HH\Ü]ÈÛY[ÙXÜ]ÙXÜ]Ù[KÜ]WØ]\ÊÜË\[ÛJÌJBÜËÚ[Ù
-ÙXÜ]Ù[KÍ
-BÚ]]\ÝZ\Ù\Ê][\[YYX]ÚH×Ý\Ü\]Z\YN][\Ú]\ÜÊ\ÙWÝ\HËÌLËNNÍÍÈÛY[ÚYPÓQSÒQÙXÜ]Ù[O\ÙXÜ]Ù[KØWÙ[OXØK
-BÜËÚ[Ù
-ÙXÜ]Ù[KÍ
-BÚ]]\ÝZ\Ù\Ê][\[YYX]ÚHÝ\ÝÙWÚ[[YN][\Ú]\ÜÊ\ÙWÝ\HÎËÌLËNNÍÍÈÛY[ÚYPÓQSÒQÙXÜ]Ù[O\ÙXÜ]Ù[KØWÙ[OXØK
-BY\ÝÝÚ]\Ü×ÜZXÝ×Ü\^YYØY[ÙWÛÛÙJ\Ü]
-NÙÚÝ\[Ü]]KÛÝÜÙXÜ]ÝÜHHÜÝ\Ú[Û\Ü]
-BÛÝHH\ÚXÚLM\^K\ÛÝLHK^YÙ\Ý
+CLIENT_ID = "assistx-test-broker"
+AUTHORITY_ID = "test-authority-20261208"
 
-BÛÝH\ÚXÚLM\^K\ÛÝLK^YÙ\Ý
 
-BÝÜKY[ÙJUUÔUWÒQÛÝÛÝKÈ
-
-BÚ]]\ÝZ\Ù\ÊÚ]\ÜÔÙ\XÙQ\ÜX]ÚHÝ]WÛÜÛÛÙWØÛÛXÝNÝÜKY[ÙJUUÔUWÒQKÛÝKÛÝÈ
-
-BY\ÝÝÚ]\Ü×ÚÝ\[Ý[\\[×Ú\×Ù]XÝY
-\Ü]
-NÝ\[]]KÛÝÜÙXÜ]ÝÜHHÜÝ\Ú[Û\Ü]
-BÛÝHH\ÚXÚLM[\\\ÛÝLHK^YÙ\Ý
+def _tls_files(directory: Path) -> tuple[Path, Path]:
+    key = generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = directory / "witness-ca.pem"
+    key_path = directory / "witness-tls-key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ))
+    os.chmod(cert_path, 0o644)
+    os.chmod(key_path, 0o600)
+    return cert_path, key_path
 
-BÝÜKY[ÙJUUÔUWÒQÛÝÛÝK
-
-B]ÈH]X\^JÝ\[XYØ]\Ê
-JB]ÖËL×HHÜ
-HHY]ÖËL×HOHÜ
-HH[ÙHÜ
-BÝ\[Ü]WØ]\Ê]ÊBÚ]]\ÝZ\Ù\ÊÚ]\ÜÔÙ\XÙQ\ÜN[PXÚÙY][\Ú]\ÜÊÜ]YÝ\[Ü]ZÝ\[]]Ü]WÚYPUUÔUWÒQ]]WÚÙ^O\]]KÛY[ÜÙXÜ]Ï^ÐÓQSÒQÜË\[ÛJÌ_K\]Z\WÙ^\[ÚÝ\[Q[ÙK
-BY\ÝÝÚ]\Ü×ÚÝ\[ÜÛXÚ×Ú\×Ù]XÝY
-\Ü]
-NÝ\[]]KÛÝÜÙXÜ]ÝÜHHÜÝ\Ú[Û\Ü]
-B[]X[ÚÝ\[HÝ\[XYØ]\Ê
-BÛÝHH\ÚXÚLMÝ\[\ÛXÚË\ÛÝLHK^YÙ\Ý
 
-BÝÜKY[ÙJUUÔUWÒQÛÝÛÝKH
-
-BÝ\[Ü]WØ]\Ê[]X[ÚÝ\[
-BÚ]]\ÝZ\Ù\ÊÚ]\ÜÔÙ\XÙQ\ÜX]ÚHÝ\[Ù]X\ÙWÜÝ]WÛZ\ÛX]ÚN[PXÚÙY][\Ú]\ÜÊÜ]YÝ\[Ü]ZÝ\[]]Ü]WÚYPUUÔUWÒQ]]WÚÙ^O\]]KÛY[ÜÙXÜ]Ï^ÐÓQSÒQÜË\[ÛJÌ_K\]Z\WÙ^\[ÚÝ\[Q[ÙK
-B
+def _start_server(store, secret: bytes, cert: Path, tls_key: Path):
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_handler(store, {CLIENT_ID: secret})
+    )
+    server.daemon_threads = True
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(str(cert), str(tls_key))
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _provision(tmp_path: Path):
+    os.chmod(tmp_path, 0o700)
+    db = tmp_path / "witness.db"
+    journal = tmp_path / "journal.jsonl"
+    private = Ed25519PrivateKey.generate()
+    initial_root = hashlib.sha256(b"empty-attempt-ledger-state").hexdigest()
+    FileBackedAttemptWitness.provision(
+        db_path=db,
+        journal_path=journal,
+        authority_id=AUTHORITY_ID,
+        initial_root=initial_root,
+        private_key=private,
+        require_external_journal=False,
+    )
+    secret = os.urandom(32)
+    store = FileBackedAttemptWitness(
+        db_path=db,
+        journal_path=journal,
+        authority_id=AUTHORITY_ID,
+        private_key=private,
+        client_secrets={CLIENT_ID: secret},
+        require_external_journal=False,
+    )
+    return db, journal, private, initial_root, secret, store
+
+
+def _client(tmp_path: Path, port: int, secret: bytes, ca: Path) -> HttpAttemptWitness:
+    secret_file = tmp_path / "client.secret"
+    secret_file.write_bytes(secret)
+    os.chmod(secret_file, 0o600)
+    return HttpAttemptWitness(
+        base_url=f"https://127.0.0.1:{port}",
+        client_id=CLIENT_ID,
+        secret_file=secret_file,
+        ca_file=ca,
+    )
+
+
+def test_http_attempt_witness_signed_read_advance_and_cas(tmp_path, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+    db, journal, private, root0, secret, store = _provision(tmp_path)
+    cert, tls_key = _tls_files(tmp_path)
+    server, thread = _start_server(store, secret, cert, tls_key)
+    client = _client(tmp_path, server.server_address[1], secret, cert)
+    try:
+        first = client.read(AUTHORITY_ID, "1" * 64)
+        assert first.generation == 0
+        assert first.root == root0
+        private.public_key().verify(first.signature, first.message())
+
+        root1 = hashlib.sha256(b"attempt-ledger-state-1").hexdigest()
+        advanced = client.advance(AUTHORITY_ID, 0, root0, root1, "2" * 64)
+        assert advanced.generation == 1
+        assert advanced.root == root1
+        private.public_key().verify(advanced.signature, advanced.message())
+
+        current = client.read(AUTHORITY_ID, "3" * 64)
+        assert current.generation == 1
+        assert current.root == root1
+        private.public_key().verify(current.signature, current.message())
+
+        with pytest.raises(AttemptDenied):
+            client.advance(AUTHORITY_ID, 0, root0, hashlib.sha256(b"wrong").hexdigest(), "4" * 64)
+    finally:
+        client.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_http_attempt_witness_rejects_wrong_client_secret(tmp_path):
+    _db, _journal, _private, _root, secret, store = _provision(tmp_path)
+    cert, tls_key = _tls_files(tmp_path)
+    server, thread = _start_server(store, secret, cert, tls_key)
+    wrong_secret = os.urandom(32)
+    client = _client(tmp_path, server.server_address[1], wrong_secret, cert)
+    try:
+        with pytest.raises(AttemptDenied):
+            client.read(AUTHORITY_ID, "5" * 64)
+    finally:
+        client.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_witness_journal_detects_database_rollback(tmp_path):
+    db, journal, private, _root0, _secret, store = _provision(tmp_path)
+    backup = tmp_path / "witness-before-advance.db"
+    shutil.copy2(db, backup)
+    root1 = hashlib.sha256(b"attempt-ledger-state-1").hexdigest()
+    store.advance(AUTHORITY_ID, 0, store._root, root1, "6" * 64)
+    # Restoring only the local DB leaves the separately stored signed journal ahead.
+    shutil.copy2(backup, db)
+    with pytest.raises(WitnessServiceError, match="journal_database_state_mismatch"):
+        FileBackedAttemptWitness(
+            db_path=db,
+            journal_path=journal,
+            authority_id=AUTHORITY_ID,
+            private_key=private,
+            client_secrets={CLIENT_ID: os.urandom(32)},
+            require_external_journal=False,
+        )
+
+
+def test_witness_service_requires_external_journal_in_strict_mode(tmp_path):
+    db, journal, private, root0, _secret, _store = _provision(tmp_path)
+    with pytest.raises(WitnessServiceError, match="external_witness_journal_required"):
+        FileBackedAttemptWitness(
+            db_path=db,
+            journal_path=journal,
+            authority_id=AUTHORITY_ID,
+            private_key=private,
+            client_secrets={CLIENT_ID: os.urandom(32)},
+            require_external_journal=True,
+        )
+
+
+def test_http_attempt_witness_requires_https_and_private_client_secret(tmp_path):
+    ca, _tls_key = _tls_files(tmp_path)
+    secret_file = tmp_path / "client.secret"
+    secret_file.write_bytes(os.urandom(32))
+    os.chmod(secret_file, 0o600)
+    with pytest.raises(AttemptDenied, match="https_url_required"):
+        HttpAttemptWitness(
+            base_url="http://127.0.0.1:18777",
+            client_id=CLIENT_ID,
+            secret_file=secret_file,
+            ca_file=ca,
+        )
+    os.chmod(secret_file, 0o644)
+    with pytest.raises(AttemptDenied, match="custody_invalid"):
+        HttpAttemptWitness(
+            base_url="https://127.0.0.1:18777",
+            client_id=CLIENT_ID,
+            secret_file=secret_file,
+            ca_file=ca,
+        )
+
+
+def test_witness_rejects_replayed_advance_nonce(tmp_path):
+    _db, _journal, _private, root0, _secret, store = _provision(tmp_path)
+    root1 = hashlib.sha256(b"replay-root-1").hexdigest()
+    root2 = hashlib.sha256(b"replay-root-2").hexdigest()
+    store.advance(AUTHORITY_ID, 0, root0, root1, "7" * 64)
+    with pytest.raises(WitnessServiceError, match="state_or_nonce_conflict"):
+        store.advance(AUTHORITY_ID, 1, root1, root2, "7" * 64)
+
+
+def test_witness_journal_tampering_is_detected(tmp_path):
+    db, journal, private, root0, _secret, store = _provision(tmp_path)
+    root1 = hashlib.sha256(b"tamper-root-1").hexdigest()
+    store.advance(AUTHORITY_ID, 0, root0, root1, "8" * 64)
+    raw = bytearray(journal.read_bytes())
+    raw[-3] = ord("A") if raw[-3] != ord("A") else ord("B")
+    journal.write_bytes(raw)
+    with pytest.raises(WitnessServiceError):
+        FileBackedAttemptWitness(
+            db_path=db,
+            journal_path=journal,
+            authority_id=AUTHORITY_ID,
+            private_key=private,
+            client_secrets={CLIENT_ID: os.urandom(32)},
+            require_external_journal=False,
+        )
+
+
+def test_witness_journal_rollback_is_detected(tmp_path):
+    db, journal, private, root0, _secret, store = _provision(tmp_path)
+    initial_journal = journal.read_bytes()
+    root1 = hashlib.sha256(b"journal-rollback-root-1").hexdigest()
+    store.advance(AUTHORITY_ID, 0, root0, root1, "9" * 64)
+    journal.write_bytes(initial_journal)
+    with pytest.raises(WitnessServiceError, match="journal_database_state_mismatch"):
+        FileBackedAttemptWitness(
+            db_path=db,
+            journal_path=journal,
+            authority_id=AUTHORITY_ID,
+            private_key=private,
+            client_secrets={CLIENT_ID: os.urandom(32)},
+            require_external_journal=False,
+        )
