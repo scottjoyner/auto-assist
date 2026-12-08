@@ -56,6 +56,8 @@ Evidence is preserved at:
 
 `/nas/kipnerter-ios-native-evidence/attempt-witness-physical-20261208/`
 
+The cross-host run exercised the same wire protocol and ledger integration before the final tightening of exact request/response schemas and storage-owner checks. The final source passed 26 focused unit tests plus full-repository Python compilation and secret detection. Repeat the cross-host qualification against the final release candidate before any production deployment.
+
 ## Explicit production limitations
 
 The NAS journal is a separate physical filesystem, but it is not WORM storage, a TPM/HSM monotonic counter, or independently administered custody. Restoring both the witness database and its journal together can still roll back this reference service. Production strict-owner inference must remain disabled until independent administrative custody or a stronger monotonic anchor is established, the authenticated AssistX reserve/consume broker API is integrated, and the selected provider's effect boundary is fenced. The existing Auto-Router strict-owner gate must continue to return 503 until those gates pass.
