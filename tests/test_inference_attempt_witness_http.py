@@ -138,6 +138,11 @@ def test_http_attempt_witness_signed_read_advance_and_cas(tmp_path, monkeypatch)
         assert current.root == root1
         private.public_key().verify(current.signature, current.message())
 
+        checkpoint = client.advance(AUTHORITY_ID, 1, root1, root1, "a" * 64)
+        assert checkpoint.generation == 2
+        assert checkpoint.root == root1
+        private.public_key().verify(checkpoint.signature, checkpoint.message())
+
         with pytest.raises(AttemptDenied):
             client.advance(AUTHORITY_ID, 0, root0, hashlib.sha256(b"wrong").hexdigest(), "4" * 64)
     finally:
