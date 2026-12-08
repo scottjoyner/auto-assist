@@ -406,9 +406,8 @@ class FileBackedAttemptWitness:
         authority_id = _validate_authority_id(authority_id)
         expected_root, next_root = _validate_root(expected_root), _validate_root(next_root)
         nonce = _validate_nonce(nonce)
-        if (type(expected_generation) is not int or not 0 <= expected_generation < 2**63 - 1
-                or next_root == expected_root):
-            raise WitnessServiceError("witness_generation_or_root_invalid", 400)
+        if type(expected_generation) is not int or not 0 <= expected_generation < 2**63 - 1:
+            raise WitnessServiceError("witness_generation_invalid", 400)
         with self._lock:
             self._check_ready()
             if authority_id != self.authority_id:
