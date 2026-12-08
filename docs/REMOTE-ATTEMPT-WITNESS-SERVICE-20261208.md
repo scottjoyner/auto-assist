@@ -1,1 +1,61 @@
-Eæx5ì%w¬¶ZYbëÈ[[ÝH[ÛÝÛXÈÚ]\ÜÈÙ\XÙHÜ\ÜÚ\Ý[\[ÙH][\ÂÈÈØÛÜB\ÈÚ[ÙHÝ\Y\ÈÛÈYXÙ\ÈÜH^\Ý[ÈÚ]\ÜÙY][\YÙ\ÈXÛÝ\XUÚ]\ÜÙY][\YÙ\ÝØÛÛH][\Ú]\ÜØHÞ[ÚÛÝ\ÈÈÛY[[\[Y[[ÈH^\Ý[È][\Ú]\ÜØ[\XÙKH][\ÝÚ]\Ü×ÜÙ\XÙKXHÝ[[ÛHÚ]\ÜÈØÙ\ÜÈÚ]YMLNK\ÚYÛYÝ][Y[ËPPËX]][XØ]YÛY[ËHØØ[ÔS]HYÚ]Ø]\Ý]K[HÚYÛY\ÚXÚZ[Y\[Ý\[ÛH\]Z\Y^\[[\Þ\Ý[K]Ù\ÈÝÜX]H[Ý\][\ÛÝ[\[Ù\ÈÝ[XH[\[ÙH\Ü]ÚHÛY[Ø[H[XÝY[ÈH^\Ý[ÈXÛÝ\XHYÙ\ÈHÚÙ\TH[]]ËTÝ]\\Ü]Ú[YÜ][Û[XZ[Ù\\]HÛÜËÈÈÙXÝ\]HÜ\Y\ÂHHÙ\XÙH\ÈHÙ\\]HØÙ\ÜÈÛH\ÜÚ\ÝTH[]]ËTÝ]\HHÚ]\ÜÈÚYÛ[ÈÙ^H[ÛY[PPÈÙXÜ]\HÝÛ\[ÛH[\ÎÈHÝ]\Ù\ÈÝXÙZ]HHÚ]\ÜÈPPÈÙXÜ]HHÙ\XÙH\]Z\\ÈH]X\ÙH[Ý\[È\ÚYHÛY\[[\Þ\Ý[H]XÙ\È[\ÜÈH^XÚ]\Ý[ÛHKX[ÝË\Ø[YKY[\Þ\Ý[XÜ[Û\È\ÙYHXXÚÚ]\ÜÈY[ÙH\Ù\ÈÔS]HQÒSSSQQPUXHÛÛ\\KX[XY[ÙHÚXÚË[PPËX]][XØ]Y\]Y\ÝÛÙK[×ÐTSÝ\[Ü]KÞ[Ø[H\XH]X\ÙHÛÛ[Z]HÝ\[XÛÜÈÜHHÙ[\][Û[Ü\Y\ÚÚZ[[XXÚXÛÜ\ÈYMLNK\ÚYÛYÝ\\\YY\È]\HXÛÜ[\]Z\\ÈHÝ\[XYÈ\]X[HØØ[Ú]\ÜÈ]X\ÙHÝ]KHH]X\ÙK[ÛHÛXÚÈÜÝ\[[ÛHÛXÚÈ\È]XÝY[XÙ\ÈHÙ\XÙH[Z[XÛÜÙYÝ\\ÛHHÛY[\]Z\\ÈËH[YÐH[K[ÝÛ\[ÛHPPÈÙXÜ][K\ØX\È[XY[ÞHÛÛYÝ\][Û\ØX\ÈY\XÝË[Ý[ÈH[Y[Ý]ÈÈÝ\Ú[Û[È[Ü\][ÛHÜ\]Ü\ÝÜX]\ÈH]]HØØ[]X\ÙH\XÝÜH[HÙ\\]HÝ\[\XÝÜHÛ[Ý\[\Þ\Ý[KH[]X[ÛÝ]\ÝHH^XÝÝ]WÜÛÝÙH[\H][\YÙ\Z[ÈÚ]\ÜÙYÝ\Ú[Û[È\ÈÜX]K[ÛH[Y\Ù\ÈÈÝ\Ü]HZ]\[KÚ]Û[H\ÜÚ\Ý][\ÝÚ]\Ü×ÜÙ\XÙHÝ\Ú[ÛKYÝ\ÛXØ\ÜÚ\Ý]Ú]\ÜËÜÝ]KKZÝ\[Û[Ú[\[[]Ú]\ÜËØ][\ËÛÛKX]]Ü]KZY\ÜÚ\ÝZ[\[ÙKX][\Ë]HKZ[]X[\ÛÝXÚ\XÝ\[YÙ\\Ý]K\ÛÝK\ÚYÛ[ËZÙ^HÙ]ËØ\ÜÚ\Ý]Ú]\ÜËÙYMLNK\]]K[BHÙ\XÙH[[ÈÙ\\][HÚ]ÈÙ\YXØ]KÚÙ^H[HÛY[\ÙXÜ][KHY][[Y\ÜÈ\ÈÛÜXÚÎÈ^ÜÙH]ÛHÝYÚ[]][XØ]Y]]H]ÛÜÈÜ\ÝYÈÞKÚ]Û[H\ÜÚ\Ý][\ÝÚ]\Ü×ÜÙ\XÙHÙ\HKYÝ\ÛXØ\ÜÚ\Ý]Ú]\ÜËÜÝ]KKZÝ\[Û[Ú[\[[]Ú]\ÜËØ][\ËÛÛKX]]Ü]KZY\ÜÚ\ÝZ[\[ÙKX][\Ë]HK\ÚYÛ[ËZÙ^HÙ]ËØ\ÜÚ\Ý]Ú]\ÜËÙYMLNK\]]K[HKXÛY[ZY\ÜÚ\ÝX][\XÚÙ\KXÛY[\ÙXÜ]Ù]ËØ\ÜÚ\Ý]Ú]\ÜËØ\ÜÚ\ÝXÛY[ÙXÜ]KXÙ\YXØ]HÙ]ËØ\ÜÚ\Ý]Ú]\ÜËÝËÜK]ËZÙ^HÙ]ËØ\ÜÚ\Ý]Ú]\ÜËÝËÙ^BÛH\ÜÚ\ÝÚÙ\ÜÝÛÛÝXÝ][\Ú]\ÜØÚ]HÚ]\ÜÈÈTÛY[Q]]HÛY[\ÙXÜ][K[[YÐH[K\ÜÈH]\YØXÝ[H[YYMLNHXXÈÙ^H[ÈXÛÝ\XUÚ]\ÜÙY][\YÙ\ÈÈ\ÚXØ[]X[YXØ][ÛHÞ[]XÈ\ÚXØ[\Ý\ÙYKLÍÌÜHX[XÛÝ\XH][\YÙ\UÚ[ÈÜHÚ]\ÜÈØÙ\ÜË[HTÈÒQÈ[Ý[ÜHÚYÛYÝ\[ÛHY\[[\Þ\Ý[H]XÙK]Ý\Ú[ÛYHÜ[\Ù\Y[ÛÛÝ[YYH\Ü]ÚZXÝY\XØ]HÛÛÝ[\[Û]XÝYÛXÚÈÙHHYÙ\]X\ÙK^ÜY[\YYYHÙ[\][ÛLÈXÛÝ\HØ\Ý[HÚ]Ý]XÝ]][Û[Y\ÙYÚ]\ÜË\Ù\XÙHÝ\\Y\HUÚ[È]X\ÙHØ\È\ÝÜYZ[HTÈÝ\[[Ý\Ý\[XÛÜÈ\ÜÙYÙ[HYMLNKÚ\ÚXÚZ[\YXØ][Û]Y[ÙH\È\Ù\Y]Û\ËÚÚ\\\Z[ÜË[]]KY]Y[ÙKØ][\]Ú]\ÜË\\ÚXØ[LLØÈÈ^XÚ]ÙXÝ[Û[Z]][ÛÂHTÈÝ\[\ÈHÙ\\]H\ÚXØ[[\Þ\Ý[K]]\ÈÝÓÔHÝÜYÙKHKÒÓH[ÛÝÛXÈÛÝ[\Ü[\[[HYZ[\Ý\YÝ\ÝÙK\ÝÜ[ÈÝHÚ]\ÜÈ]X\ÙH[]ÈÝ\[ÙÙ]\Ø[Ý[ÛXÚÈ\ÈY\[ÙHÙ\XÙKÙXÝ[ÛÝXÝ[ÝÛ\[\[ÙH]\Ý[XZ[\ØXY[[[\[[YZ[\Ý]]HÝ\ÝÙHÜHÝÛÙ\[ÛÝÛXÈ[ÚÜ\È\ÝX\ÚYH]][XØ]Y\ÜÚ\Ý\Ù\KØÛÛÝ[YHÚÙ\TH\È[YÜ]Y[HÙ[XÝYÝY\ÜÈYXÝÝ[\H\È[ÙYH^\Ý[È]]ËTÝ]\ÝXÝ[ÝÛ\Ø]H]\ÝÛÛ[YHÈ]\LÈ[[ÜÙHØ]\È\ÜË
+# Remote monotonic witness service for AssistX inference attempts
+
+## Scope
+
+This change supplies two pieces for the existing `WitnessedAttemptLedger` / `RecoverableWitnessedAttemptLedger` protocol:
+
+- `HttpAttemptWitness`: a synchronous HTTPS client implementing the existing `AttemptWitness` interface.
+- `attempt_witness_service.py`: a standalone witness process with Ed25519-signed statements, HMAC-authenticated clients, a local SQLite high-water state, and a signed hash-chained append journal on a required external filesystem.
+
+It does not create another attempt counter and does not enable inference dispatch. The client can be injected into the existing recoverable ledger; the broker API and Auto-Router dispatch integration remain separate work.
+
+## Security properties
+
+- The service is a separate process from AssistX API and Auto-Router.
+- The witness signing key and client HMAC secret are owner-only files; the router does not receive the witness HMAC secret.
+- The service requires the database and journal to reside on different filesystem devices unless the explicit test-only `--allow-same-filesystem` option is used.
+- Each witness advance uses SQLite `BEGIN IMMEDIATE`, a compare-and-advance check, an HMAC-authenticated request nonce, an `O_APPEND` journal write, `fsync`, and a durable database commit.
+- Journal records form a generation-ordered hash chain and each record is Ed25519-signed. Startup verifies every record and requires the journal head to equal the local witness database state.
+- A database-only rollback or journal-only rollback is detected and places the service in fail-closed startup hold.
+- The HTTP client requires HTTPS, a pinned CA bundle, an owner-only HMAC secret file, disables ambient proxy configuration, disables redirects, and bounds the timeout.
+
+## Provisioning and operation
+
+The operator first creates a private local database directory and a separate journal directory on another filesystem. The initial root must be the exact `state_root` of the empty attempt ledger being witnessed. Provisioning is create-only and refuses to overwrite either file.
+
+```sh
+python -m assistx.attempt_witness_service provision \
+  --db /var/lib/assistx-witness/state.db \
+  --journal /mnt/independent-witness/attempts.jsonl \
+  --authority-id assistx-inference-attempts-v1 \
+  --initial-root <64-character-ledger-state-root> \
+  --signing-key /etc/assistx-witness/ed25519-private.pem
+```
+
+The service then runs separately with TLS certificate/key and a client-secret file. The default bind address is loopback; expose it only through an authenticated private network or trusted TLS proxy.
+
+```sh
+python -m assistx.attempt_witness_service serve \
+  --db /var/lib/assistx-witness/state.db \
+  --journal /mnt/independent-witness/attempts.jsonl \
+  --authority-id assistx-inference-attempts-v1 \
+  --signing-key /etc/assistx-witness/ed25519-private.pem \
+  --client-id assistx-attempt-broker \
+  --client-secret /etc/assistx-witness/assistx-client.secret \
+  --certificate /etc/assistx-witness/tls.crt \
+  --tls-key /etc/assistx-witness/tls.key
+```
+
+On the AssistX broker host, construct `HttpAttemptWitness` with the witness HTTPS URL, client ID, private client-secret file, and pinned CA bundle. Pass the returned object and the pinned Ed25519 public key into `RecoverableWitnessedAttemptLedger`.
+
+## Physical qualification
+
+A synthetic physical test used X1-370 for the real recoverable attempt ledger, X-Wing for the witness process, and the NAS CIFS mount for the signed journal on a different filesystem device. It provisioned a grant, reserved and consumed a dispatch, rejected duplicate consumption, detected rollback of the X1 ledger database, exported and verified a generation-3 recovery capsule without activation, and refused witness-service startup after the X-Wing database was restored behind the NAS journal. All four journal records passed offline Ed25519/hash-chain verification.
+
+Evidence is preserved at:
+
+`/nas/kipnerter-ios-native-evidence/attempt-witness-physical-20261208/`
+
+## Explicit production limitations
+
+The NAS journal is a separate physical filesystem, but it is not WORM storage, a TPM/HSM monotonic counter, or independently administered custody. Restoring both the witness database and its journal together can still roll back this reference service. Production strict-owner inference must remain disabled until independent administrative custody or a stronger monotonic anchor is established, the authenticated AssistX reserve/consume broker API is integrated, and the selected provider's effect boundary is fenced. The existing Auto-Router strict-owner gate must continue to return 503 until those gates pass.
