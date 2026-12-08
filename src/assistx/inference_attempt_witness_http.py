@@ -1,101 +1,192 @@
-Eæx5ì%w¬¶ZYbëÈÛY[Ü[[\[[HÜÝY[ÛÝÛXÈ[\[ÙKX][\Ú]\ÜËHPPÈÛY[ÙXÜ][ÛÜÈÛHÈH\ÜÚ\Ý]]Ü]HÚÙ\]]ËTÝ]\ÛÜÙ\È]\XÙZ]H]H]\YYMLNHÝ][Y[\È\YYYBÚ]\ÜÙY][\YÙ\\Ú[ÈHÙ\\][H[YXXÈÙ^KÛH×Ù]\W×È[\Ü[Ý][ÛÂ[\Ü\ÙM[\Ü\ÚX[\ÜXXÂ[\ÜÛÛ[\ÜÜÂ[\ÜB[\ÜÝ][\ÜÜÛ[\Ü[YBÛH]X[\Ü]ÛH\X\ÙH[\Ü\Ü]ÛH\[È[\Ü[B[\ÜÛH[\[ÙWØ][\ÛYÙ\[\Ü][\[YYÛH[\[ÙWØ][\ÝÚ]\ÜÈ[\Ü][\Ú]\ÜËÚ]\ÜÔÝ][Y[YÜÝXÝÛØXÝ
-Z\Î\ÝÝ\VÜÝ[WWJHOXÝÜÝ[WN\Ý[XÝÜÝ[WHHßBÜÙ^K[YH[Z\ÎYÙ^H[\Ý[Z\ÙH[YQ\Ü\XØ]HÓÓY[B\Ý[ÚÙ^WHH[YB]\\Ý[YÜXYÜ]]WÙ[J]]
-Z[[][N[X^[][N[
-HO]\ÎN[ÈH]Ý]
+"""HTTPS client for an independently hosted monotonic inference-attempt witness.
 
-BY
-ÝÝ]×ÒTÔQÊ[ËÝÛ[ÙJHÜ[ËÝÝZYOHÜËÙ]]ZY
+The HMAC client secret belongs only to the AssistX authority broker. Auto-Router
+workers never receive it. The returned Ed25519 statement is verified by
+WitnessedAttemptLedger using a separately pinned public key.
+"""
+from __future__ import annotations
 
-BÜ[ËÝÛ[ÙH	ÌÍÈÜ[ËÝÛ[ÈOHBÜÝZ[[][HH[ËÝÜÚ^HHX^[][JNZ\ÙH][\[YY
-Ú]\Ü×ØÛY[ÜÙXÜ]ØÝ\ÝÙWÚ[[YB]ÈH]XYØ]\Ê
-BY[]ÊHOH[ËÝÜÚ^HÜÝZ[[][HH[]ÊHHX^[][NZ\ÙH][\[YY
-Ú]\Ü×ØÛY[ÜÙXÜ]ÜÚ^WÚ[[YB]\]Â^Ù\][\[YYZ\ÙB^Ù\ÔÑ\Ü\È^ÎZ\ÙH][\[YY
-Ú]\Ü×ØÛY[ÜÙXÜ]Ý[]Z[XHHÛH^ÂYÝ[Y]WØØWÙ[J]]
-HOÝN[ÈH]Ý]
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import ssl
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from typing import Any
 
-BY
-ÝÝ]×ÒTÔQÊ[ËÝÛ[ÙJHÜ[ËÝÛ[ÙH	ÌÜ[ËÝÜÚ^HHÜ[ËÝÜÚ^HL
-L
-NZ\ÙH][\[YY
-Ú]\Ü×ØØWÙ[WÚ[[YB]\Ý]
-B^Ù\][\[YYZ\ÙB^Ù\ÔÑ\Ü\È^ÎZ\ÙH][\[YY
-Ú]\Ü×ØØWÙ[WÝ[]Z[XHHÛH^ÂÛ\ÜÈ][\Ú]\ÜÊ][\Ú]\ÜÊNÞ[ÚÛÝ\Ë[YPÐHÈ[ÜÜÜH][\Ú]\ÜÈÝØÛÛY×Ú[]×ÊÙ[
-\ÙWÝ\ÝÛY[ÚYÝÙXÜ]Ù[N]ØWÙ[N][Y[Ý]ÜÙXÛÛÎØ]H
-HOÛN\ÙYH\Ü]
-Ý\ÙWÝ\
-KÝ\
+import httpx
 
-KÝ\
-ÈJBY
-\ÙYØÚ[YHOHÈÜÝ\ÙYÜÝ[YHÜ\ÙY\Ù\[YBÜ\ÙY\ÜÝÛÜÜ\ÙY]Y\HÜ\ÙYYÛY[
-NZ\ÙH][\[YY
-Ú]\Ü×Ú×Ý\Ü\]Z\YBY
-\JÛY[ÚY
-H\ÈÝÝÜÝK[X]Ú
-ÐKVK^NWËW^ÌKHÛY[ÚY
-JNZ\ÙH][\[YY
-Ú]\Ü×ØÛY[ÚYÚ[[YBY
-\J[Y[Ý]ÜÙXÛÛÊHÝ[
-[Ø]
-BÜÝHØ]
-[Y[Ý]ÜÙXÛÛÊHHK
-NZ\ÙH][\[YY
-Ú]\Ü×Ý[Y[Ý]Ú[[YBÙ[\ÙWÝ\HÝ\ÙWÝ\
-KÝ\
+from .inference_attempt_ledger import AttemptDenied
+from .inference_attempt_witness import AttemptWitness, WitnessStatement
 
-KÝ\
-ÈBÙ[ÛY[ÚYHÛY[ÚYÙ[ÙXÜ]HÜXYÜ]]WÙ[J]
-ÙXÜ]Ù[JKZ[[][OLÌX^[][OMMBØHHÝ[Y]WØØWÙ[J]
-ØWÙ[JJBN×ØÛÛ^HÜÛÜX]WÙY][ØÛÛ^
-ØY[OXØJBÙ[ØÛY[HÛY[
-\YO]×ØÛÛ^[Y[Ý]YØ]
-[Y[Ý]ÜÙXÛÛÊK\ÝÙ[Q[ÙKÛÝ×ÜY\XÝÏQ[ÙK
-B^Ù\^Ù\[Û\È^ÎZ\ÙH][\[YY
-Ú]\Ü×Ú×ØÛY[Ý[]Z[XHHÛH^ÂÝ]XÛY]ÙYÛÛÙJ[YNÝHOÝY\J[YJH\ÈÝÝÜK[X]Ú
-ÌNXKY^ÍH[YJH\ÈÛNZ\ÙH][\[YY
-Ú]\Ü×ÛÛÙWÚ[[YB]\[YBÝ]XÛY]ÙYØ]]Ü]J[YNÝHOÝY
-\J[YJH\ÈÝÝÜÝHH[[YJHHMÜ[JË\ÜÜXÙJ
-HÜÈ[[YJJNZ\ÙH][\[YY
-Ú]\Ü×Ø]]Ü]WÚYÚ[[YB]\[YBYÜÜÝ
-Ù[]Ý^[ØYXÝÜÝ[WJHOÚ]\ÜÔÝ][Y[ÛÙHHÙ[ÛÛÙJ^[ØYÙ]
-ÛÙHJB]]Ü]WÚYHÙ[Ø]]Ü]J^[ØYÙ]
-]]Ü]WÚYJBNÙHHÛÛ[\Ê^[ØY[Ý\WØ\ØÚZOQ[ÙKÛÜÚÙ^\ÏUYKÙ\\]ÜÏJK[Ý×Û[Q[ÙK
-K[ÛÙJ]NB[Y\Ý[\HÝ[
-[YK[YJ
-JJBÙWÙYÙ\ÝH\ÚXÚLMÙJK^YÙ\Ý
 
-BY\ÜØYÙHHÚ[
-\ÜÚ\ÝX][\]Ú]\ÜËZ]HÔÕ]Ù[ÛY[ÚY[Y\Ý[\ÛÙKÙWÙYÙ\Ý
-JK[ÛÙJ]NBÚYÛ]\HHXXË]ÊÙ[ÙXÜ]Y\ÜØYÙK\ÚXÚLMK^YÙ\Ý
+def _strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
 
-B\ÜÛÙHHÙ[ØÛY[ÜÝ
-Ù[\ÙWÝ\
-È]ÛÛ[XÙKXY\Ï^ÂÛÛ[U\H\XØ][ÛÚÛÛUÚ]\ÜËPÛY[Ù[ÛY[ÚYUÚ]\ÜËU[Y\Ý[\[Y\Ý[\UÚ]\ÜËSÛÙHÛÙKUÚ]\ÜËP]]ÚYÛ]\KK
-B^Ù\][\[YYZ\ÙB^Ù\^Ù\[Û\È^ÎZ\ÙH][\[YY
-Ú]\Ü×ÜÙ\XÙWÝ[]Z[XHHÛH^ÂY\ÜÛÙKÝ]\×ØÛÙHOHZ\ÙH][\[YY
-Ú]\Ü×ÜÙ\XÙWÜZXÝYÜ\]Y\ÝBN[YHHÛÛØYÊ\ÜÛÙKÛÛ[ØXÝÜZ\×ÚÛÚÏWÜÝXÝÛØXÝ
-BYÝ\Ú[Ý[ÙJ[YKXÝ
-HÜÙ]
-[YJHOHÂ]]Ü]WÚYÙ[\][ÛÛÝÛÙHÚYÛ]\HNZ\ÙH[YQ\Ü\ÜÛÙHØÚ[XHZ\ÛX]ÚBY[YKÙ]
-]]Ü]WÚYHOH]]Ü]WÚYÜ[YKÙ]
-ÛÙHHOHÛÙNZ\ÙH[YQ\ÜÚ]\ÜÈ\ÜÛÙH[[ÈZ\ÛX]ÚBÙ[\][ÛH[YKÙ]
-Ù[\][ÛBÛÝH[YKÙ]
-ÛÝBY\JÙ[\][ÛH\ÈÝ[ÜÝHÙ[\][ÛÈHNZ\ÙH[YQ\Ü[[YÙ[\][ÛBY\JÛÝ
-H\ÈÝÝÜK[X]Ú
-ÌNXKY^ÍHÛÝ
-H\ÈÛNZ\ÙH[YQ\Ü[[YÛÝB]×ÜÚYÛ]\HH\ÙMXÛÙJ[YKÙ]
-ÚYÛ]\HK[Y]OUYJBY[]×ÜÚYÛ]\JHOHZ\ÙH[YQ\Ü[[YÚYÛ]\HB]\Ú]\ÜÔÝ][Y[
-]]Ü]WÚYÙ[\][ÛÛÝÛÙK]×ÜÚYÛ]\JB^Ù\^Ù\[Û\È^ÎZ\ÙH][\[YY
-Ú]\Ü×Ü\ÜÛÙWÚ[[YHÛH^ÂYXY
-Ù[]]Ü]WÚYÝÛÙNÝHOÚ]\ÜÔÝ][Y[]\Ù[ÜÜÝ
-ÝKØ][\]Ú]\ÜËÜXYÂ]]Ü]WÚYÙ[Ø]]Ü]J]]Ü]WÚY
-KÛÙHÙ[ÛÛÙJÛÙJKJBYY[ÙJÙ[]]Ü]WÚYÝ^XÝYÙÙ[\][Û[^XÝYÜÛÝÝ^ÜÛÝÝÛÙNÝ
-HOÚ]\ÜÔÝ][Y[Y
-\J^XÝYÙÙ[\][ÛH\ÈÝ[ÜÝH^XÝYÙÙ[\][ÛÈHBÜ[J\J[YJH\ÈÝÝÜK[X]Ú
-ÌNXKY^ÍH[YJH\ÈÛBÜ[YH[
-^XÝYÜÛÝ^ÜÛÝ
-JJNZ\ÙH][\[YY
-Ú]\Ü×ØY[ÙWÜ\]Y\ÝÚ[[YB]\Ù[ÜÜÝ
-ÝKØ][\]Ú]\ÜËØY[ÙHÂ]]Ü]WÚYÙ[Ø]]Ü]J]]Ü]WÚY
-K^XÝYÙÙ[\][Û^XÝYÙÙ[\][Û^XÝYÜÛÝ^XÝYÜÛÝ^ÜÛÝ^ÜÛÝÛÙHÙ[ÛÛÙJÛÙJKJBYÛÜÙJÙ[HOÛNÙ[ØÛY[ÛÜÙJ
-B
+
+def _read_private_file(path: Path, *, minimum: int, maximum: int) -> bytes:
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1
+                or not minimum <= info.st_size <= maximum):
+            raise AttemptDenied("witness_client_secret_custody_invalid")
+        raw = path.read_bytes()
+        if len(raw) != info.st_size or not minimum <= len(raw) <= maximum:
+            raise AttemptDenied("witness_client_secret_size_invalid")
+        return raw
+    except AttemptDenied:
+        raise
+    except OSError as exc:
+        raise AttemptDenied("witness_client_secret_unavailable") from exc
+
+
+def _validate_ca_file(path: Path) -> str:
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                or info.st_size <= 0 or info.st_size > 1024 * 1024):
+            raise AttemptDenied("witness_ca_file_invalid")
+        return str(path)
+    except AttemptDenied:
+        raise
+    except OSError as exc:
+        raise AttemptDenied("witness_ca_file_unavailable") from exc
+
+
+class HttpAttemptWitness(AttemptWitness):
+    """Synchronous, pinned-CA HTTPS transport for the AttemptWitness protocol."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        client_id: str,
+        secret_file: Path,
+        ca_file: Path,
+        timeout_seconds: float = 2.0,
+    ) -> None:
+        parsed = urlsplit(str(base_url).strip().rstrip("/"))
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment):
+            raise AttemptDenied("witness_https_url_required")
+        if (type(client_id) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", client_id)):
+            raise AttemptDenied("witness_client_id_invalid")
+        if (type(timeout_seconds) not in (int, float)
+                or not 0.2 <= float(timeout_seconds) <= 5.0):
+            raise AttemptDenied("witness_timeout_invalid")
+        self.base_url = str(base_url).strip().rstrip("/")
+        self.client_id = client_id
+        self.secret = _read_private_file(Path(secret_file), minimum=32, maximum=4096)
+        ca = _validate_ca_file(Path(ca_file))
+        try:
+            tls_context = ssl.create_default_context(cafile=ca)
+            self._client = httpx.Client(
+                verify=tls_context,
+                timeout=float(timeout_seconds),
+                trust_env=False,
+                follow_redirects=False,
+            )
+        except Exception as exc:
+            raise AttemptDenied("witness_https_client_unavailable") from exc
+
+    @staticmethod
+    def _nonce(value: str) -> str:
+        if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise AttemptDenied("witness_nonce_invalid")
+        return value
+
+    @staticmethod
+    def _authority(value: str) -> str:
+        if (type(value) is not str or not 1 <= len(value) <= 160
+                or any(c.isspace() for c in value)):
+            raise AttemptDenied("witness_authority_id_invalid")
+        return value
+
+    def _post(self, path: str, payload: dict[str, Any]) -> WitnessStatement:
+        nonce = self._nonce(payload.get("nonce"))
+        authority_id = self._authority(payload.get("authority_id"))
+        try:
+            body = json.dumps(
+                payload, ensure_ascii=False, sort_keys=True,
+                separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8")
+            timestamp = str(int(time.time()))
+            body_digest = hashlib.sha256(body).hexdigest()
+            message = "\n".join((
+                "assistx-attempt-witness-http-v1", "POST", path,
+                self.client_id, timestamp, nonce, body_digest,
+            )).encode("utf-8")
+            signature = hmac.new(self.secret, message, hashlib.sha256).hexdigest()
+            response = self._client.post(
+                self.base_url + path,
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Witness-Client": self.client_id,
+                    "X-Witness-Timestamp": timestamp,
+                    "X-Witness-Nonce": nonce,
+                    "X-Witness-Auth": signature,
+                },
+            )
+        except AttemptDenied:
+            raise
+        except Exception as exc:
+            raise AttemptDenied("witness_service_unavailable") from exc
+        if response.status_code != 200:
+            raise AttemptDenied("witness_service_rejected_request")
+        try:
+            value = json.loads(response.content, object_pairs_hook=_strict_object)
+            if not isinstance(value, dict) or set(value) != {
+                "authority_id", "generation", "root", "nonce", "signature",
+            }:
+                raise ValueError("response schema mismatch")
+            if value.get("authority_id") != authority_id or value.get("nonce") != nonce:
+                raise ValueError("witness response binding mismatch")
+            generation = value.get("generation")
+            root = value.get("root")
+            if type(generation) is not int or not 0 <= generation < 2**63 - 1:
+                raise ValueError("invalid generation")
+            if type(root) is not str or re.fullmatch(r"[0-9a-f]{64}", root) is None:
+                raise ValueError("invalid root")
+            raw_signature = base64.b64decode(value.get("signature", ""), validate=True)
+            if len(raw_signature) != 64:
+                raise ValueError("invalid signature")
+            return WitnessStatement(authority_id, generation, root, nonce, raw_signature)
+        except Exception as exc:
+            raise AttemptDenied("witness_response_invalid") from exc
+
+    def read(self, authority_id: str, nonce: str) -> WitnessStatement:
+        return self._post("/v1/attempt-witness/read", {
+            "authority_id": self._authority(authority_id),
+            "nonce": self._nonce(nonce),
+        })
+
+    def advance(
+        self, authority_id: str, expected_generation: int,
+        expected_root: str, next_root: str, nonce: str,
+    ) -> WitnessStatement:
+        if (type(expected_generation) is not int or not 0 <= expected_generation < 2**63 - 1
+                or any(type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                       for value in (expected_root, next_root))):
+            raise AttemptDenied("witness_advance_request_invalid")
+        return self._post("/v1/attempt-witness/advance", {
+            "authority_id": self._authority(authority_id),
+            "expected_generation": expected_generation,
+            "expected_root": expected_root,
+            "next_root": next_root,
+            "nonce": self._nonce(nonce),
+        })
+
+    def close(self) -> None:
+        self._client.close()
