@@ -4,7 +4,7 @@ This module consumes an existing signed task credential, never mints one.
 The broker must provide independently authorized exact-model invocation;
 a live claim or a fresh projection alone is not a physical slot grant.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import time
@@ -12,6 +12,8 @@ from typing import Callable
 
 from .model_specific_agent_loop import Binding, PROFILES, Result, run_loop
 from .model_specific_chat_adapter import ChatAdapter
+from .core_endpoint_harnesses import (ProjectedEndpoint, match_core_harness,
+                                     resolve_projected_endpoint, plan_core_endpoint)
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class ClaimedModel:
     router_alias: str
     provider_model: str
     max_input_tokens: int
+    projected_endpoint: ProjectedEndpoint | None = None
 
 
 def _positive(value):
@@ -58,6 +61,18 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
             or not _positive(model.max_input_tokens)
             or type(wall_seconds) is not int or not 1 <= wall_seconds <= 900):
         raise ValueError("invalid claimed loop binding")
+    endpoint = match_core_harness(model.router_alias, model.provider_model, model.binding.profile)
+    resolved = None
+    if endpoint is not None:
+        resolved = resolve_projected_endpoint(projection, model.router_alias)
+        if model.binding.model_handle != resolved.model_instance_id:
+            raise ValueError("core model instance mismatch")
+        if model.projected_endpoint is not None and model.projected_endpoint != resolved:
+            raise ValueError("core physical binding mismatch")
+        # Pass the exact independently projected runtime, instance and artifact
+        # to the authorized broker; do not make it infer these from an alias.
+        model = replace(model, projected_endpoint=resolved)
+        wall_seconds = min(wall_seconds, endpoint.wall_seconds)
     if not isinstance(token, str) or not token:
         raise ValueError("signed task credential required")
     verifier = codec or ExecutorTokenCodec.verifier_from_env()
@@ -74,6 +89,8 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
     def authority(operation):
         try:
             if clock() >= deadline:
+                return None
+            if resolved is not None and resolve_projected_endpoint(projection, model.router_alias) != resolved:
                 return None
             claims = verifier.decode(token, audience="assistx-executor")
             # Existing issuer signs both audiences. Never exchange or mint a
@@ -126,10 +143,15 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
     if initial is None:
         return Result("denied","",0)
     profile = PROFILES[model.binding.profile]
-    if initial["max_output_tokens"] < profile.output_tokens:
+    if endpoint is None and initial["max_output_tokens"] < profile.output_tokens:
         return Result("denied","",0)
     max_rounds = min(profile.rounds, initial["max_attempts"])
     budget = min(model.max_input_tokens,initial["max_input_tokens"])
+    output_budget = profile.output_tokens
+    if endpoint is not None:
+        output_budget = min(output_budget, endpoint.output_ceiling, initial["max_output_tokens"], resolved.context_window-1)
+        max_rounds = min(max_rounds, endpoint.rounds)
+        budget = min(budget, endpoint.input_ceiling, resolved.context_window-output_budget)
     if journal_factory is None:
         from .model_specific_graph_journal import reserve_graph_journal
         journal_factory = lambda run_identity: reserve_graph_journal(neo_factory, run_identity)
@@ -172,4 +194,47 @@ def run_claimed_model_loop(*, token: str, model: ClaimedModel, request: str,
         return count
     adapter = ChatAdapter(model.binding,model.provider_model,transport,budget,live_count)
     return run_loop(model.binding,request,run_id,authorize=authorize,invoke=adapter,
-                    read_tool=read_tool,emit=journal,max_rounds=max_rounds)
+                    read_tool=read_tool,emit=journal,max_rounds=max_rounds,
+                    max_output_tokens=output_budget)
+
+
+def run_core_claimed_task(*, token: str, task_family: str, request: str,
+                          task_id: str, claim_id: str, agent_id: str,
+                          projection, neo_factory: Callable, broker: Callable,
+                          evidence_reader: Callable, count_tokens: Callable,
+                          requested_alias=None, busy_groups=(), dispatch_counts=None,
+                          journal_factory=None, codec=None, clock=time.monotonic,
+                          wall_seconds=300) -> Result:
+    """Scheduler-facing entry point. One existing claim, one exact core model.
+
+    Only the signed claim determines permitted aliases. Busy groups and dispatch
+    counts are selection hints, not grants. The broker must independently fence
+    resource ownership and spend before forwarding each model invocation.
+    """
+    from .executor_security import ExecutorTokenCodec
+    try:
+        verifier = codec or ExecutorTokenCodec.verifier_from_env()
+        claims = verifier.decode(token, audience="assistx-executor")
+        if (any(claims.get(key) != value for key,value in
+                (("task_id",task_id),("claim_id",claim_id),("agent_id",agent_id),
+                 ("projection_generation",projection.generation)))
+                or "inference" not in _strings(claims.get("scopes"))):
+            return Result("denied","",0)
+        endpoint = plan_core_endpoint(
+            projection, task_family=task_family,
+            allowed_aliases=_strings(claims.get("allowed_model_aliases")),
+            requested_alias=requested_alias, busy_groups=busy_groups,
+            dispatch_counts=dispatch_counts)
+    except Exception:
+        return Result("denied","",0)
+    if endpoint is None:
+        return Result("denied","",0)
+    model = ClaimedModel(Binding(endpoint.model_instance_id, endpoint.policy.profile),
+                         endpoint.alias, endpoint.policy.provider_model,
+                         endpoint.policy.input_ceiling, endpoint)
+    return run_claimed_model_loop(
+        token=token, model=model, request=request, task_id=task_id,
+        claim_id=claim_id, agent_id=agent_id, projection=projection,
+        neo_factory=neo_factory, broker=broker, evidence_reader=evidence_reader,
+        count_tokens=count_tokens, journal_factory=journal_factory,
+        codec=verifier, clock=clock, wall_seconds=wall_seconds)
