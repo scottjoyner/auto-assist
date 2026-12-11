@@ -65,6 +65,7 @@ services:
       - WS_AUTH_TOKEN=${WS_AUTH_TOKEN:-}
       - ASSISTX_EXECUTOR_BOOTSTRAP_TOKEN=${ASSISTX_EXECUTOR_BOOTSTRAP_TOKEN:?set a dedicated executor bootstrap token}
       - ASSISTX_INTERNAL_SERVICE_TOKEN=${AUTO_ROUTER_INTERNAL_SERVICE_TOKEN}
+      - MAGNITUDE_ASSISTX_PUBLISHER_TOKEN=${MAGNITUDE_ASSISTX_PUBLISHER_TOKEN:-}
       - ASSISTX_EXECUTOR_SIGNING_KEY_FILE=/run/secrets/assistx_runtime_projection_private_key.pem
       - ASSISTX_EXECUTOR_VERIFY_KEY_FILE=/run/secrets/assistx_runtime_projection_public_key.pem
       - ASSISTX_EXECUTOR_KEY_ID=assistx-executor-v1
