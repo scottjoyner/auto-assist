@@ -119,6 +119,12 @@ def test_invalid_identity_duplicate_json_and_oversized_body_rejected(publisher_c
     assert duplicate.status_code == 422
     oversized = client.post(PATH.format(receipt["receipt_id"]), headers=headers, content=b" " * 32769)
     assert oversized.status_code == 413
+    chunked = client.post(
+        PATH.format(receipt["receipt_id"]),
+        headers={"X-Magnitude-Publisher-Token": TOKEN, "Content-Type": "application/json"},
+        content=iter([b" " * 16_000, b" " * 17_000]),
+    )
+    assert chunked.status_code == 413
     assert neo.closed == 0
 
 

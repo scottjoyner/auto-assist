@@ -2473,9 +2473,12 @@ async def api_ingest_magnitude_execution_observation(
                 raise HTTPException(status_code=413, detail="receipt body too large")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="invalid content length") from exc
-    raw = await request.body()
-    if len(raw) > 32_768:
-        raise HTTPException(status_code=413, detail="receipt body too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 32_768:
+            raise HTTPException(status_code=413, detail="receipt body too large")
+        body.extend(chunk)
+    raw = bytes(body)
 
     def unique_fields(pairs):
         result = {}
