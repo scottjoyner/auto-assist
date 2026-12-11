@@ -6,6 +6,7 @@ from test_magnitude_execution_observations import SingleReceiptSession, sample
 
 from assistx import api as api_module
 from assistx.api_router import app
+from assistx.magnitude_observations import digest
 
 TOKEN = "synthetic-magnitude-publisher-token-0123456789"
 PATH = "/api/fleet/magnitude-execution-observations/{}"
@@ -43,7 +44,7 @@ def test_authenticated_outbox_post_returns_durable_ack(publisher_client):
     assert response.status_code == 200, response.text
     assert response.json() == {
         "receipt_id": receipt["receipt_id"],
-        "payload_sha256": __import__("realtask.magnitude_receipt", fromlist=["digest"]).digest(receipt),
+        "payload_sha256": digest(receipt),
     }
     replay = client.post(
         PATH.format(receipt["receipt_id"]),

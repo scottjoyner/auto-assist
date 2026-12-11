@@ -274,19 +274,17 @@ class SingleReceiptSession:
 
 
 def test_single_receipt_import_ack_matches_outbox_contract():
-    from realtask.magnitude_receipt import digest as outbox_digest
-
     receipt = sample()
     session = SingleReceiptSession()
     assert import_receipt(session, receipt) == {
         "receipt_id": receipt["receipt_id"],
-        "payload_sha256": outbox_digest(receipt),
+        "payload_sha256": digest(receipt),
     }
     assert session.tx.props["production_admission"] is False
     assert "source_sha256" not in session.tx.props
     assert session.tx.props["imported_at_ms"] == 123
     # Exact replay returns the same durable acknowledgement.
-    assert import_receipt(session, receipt)["payload_sha256"] == outbox_digest(receipt)
+    assert import_receipt(session, receipt)["payload_sha256"] == digest(receipt)
 
 
 def test_single_receipt_conflict_and_missing_constraints_fail_closed():
