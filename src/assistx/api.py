@@ -30,6 +30,7 @@ from .deps import load_aioredis_module, load_prometheus_client, load_queue_class
 from .logging_utils import install_logging_middleware, setup_logging
 from .runtime import build_runtime_health, runtime_profile, validate_runtime_configuration
 from .internal_service_auth import internal_service_identity
+from .magnitude_publisher_auth import magnitude_publisher_identity
 from .benchmark_controller import BenchmarkController, publish_benchmark_outcome
 from .controller_runtime import Neo4jControllerStore
 from .loadout_control import LoadoutControlPlane, Neo4jLoadoutStore
@@ -2445,6 +2446,88 @@ def api_recovery_evidence_bundle(proposal_id: str, user: str = Depends(auth)):
 def api_local_review_observations(user: str = Depends(auth)):
     """Operator-only historical local review evidence, not production utilization."""
     from .local_review_observations import summarize_observations
+    neo = _neo()
+    try:
+        with neo._session() as session:
+            return summarize_observations(session)
+    finally:
+        neo.close()
+
+
+
+@app.post("/api/fleet/magnitude-execution-observations/{receipt_id}")
+async def api_ingest_magnitude_execution_observation(
+    receipt_id: str,
+    request: Request,
+    publisher: str = Depends(magnitude_publisher_identity),
+):
+    """Accept one validated outbox receipt; ack only after a durable graph commit."""
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="application/json required")
+    lengths = request.headers.getlist("content-length")
+    if len(lengths) > 1:
+        raise HTTPException(status_code=400, detail="ambiguous content length")
+    if lengths:
+        try:
+            if int(lengths[0]) < 0 or int(lengths[0]) > 32_768:
+                raise HTTPException(status_code=413, detail="receipt body too large")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid content length") from exc
+    raw = await request.body()
+    if len(raw) > 32_768:
+        raise HTTPException(status_code=413, detail="receipt body too large")
+
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+
+    try:
+        payload = json.loads(
+            raw,
+            object_pairs_hook=unique_fields,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="invalid receipt JSON") from exc
+    if type(payload) is not dict:
+        raise HTTPException(status_code=422, detail="one receipt object required")
+
+    from .magnitude_observations import import_receipt
+
+    if payload.get("receipt_id") != receipt_id:
+        raise HTTPException(status_code=409, detail="receipt path identity does not match payload")
+    try:
+        neo = _neo()
+        try:
+            with neo._session() as session:
+                acknowledgement = import_receipt(session, payload)
+            logging.getLogger(__name__).info(
+                "magnitude_observation_ingested publisher=%s receipt_id=%s",
+                publisher,
+                receipt_id,
+            )
+            return acknowledgement
+        finally:
+            neo.close()
+    except ValueError as exc:
+        message = str(exc)
+        if "uniqueness constraints missing" in message:
+            raise HTTPException(status_code=503, detail="observation schema is not ready") from exc
+        if "conflicting immutable" in message:
+            raise HTTPException(status_code=409, detail="receipt conflicts with an existing observation") from exc
+        raise HTTPException(status_code=422, detail="receipt validation failed") from exc
+    except ServiceUnavailable as exc:
+        raise HTTPException(status_code=503, detail="observation graph unavailable") from exc
+
+
+@app.get("/api/fleet/magnitude-execution-observations")
+def api_magnitude_execution_observations(user: str = Depends(auth)):
+    """Operator-only historical Magnitude receipts, never live capacity or admission."""
+    from .magnitude_observations import summarize_observations
     neo = _neo()
     try:
         with neo._session() as session:
