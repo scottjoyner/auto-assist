@@ -46,6 +46,8 @@ python3 -m realtask.publish_assistx --ledger /var/lib/magnitude/receipts.sqlite 
 Run continuously under systemd:
 
 ```bash
+install -d -m 0750 /etc/magnitude
+install -d -o magnitude -g magnitude -m 0750 /var/lib/magnitude
 install -m 0600 /opt/magnitude/deploy/systemd/assistx-publisher.env.example /etc/magnitude/assistx-publisher.env
 # Edit the installed file with the real URL and dedicated secret.
 install -m 0644 /opt/magnitude/deploy/systemd/magnitude-assistx-publisher.service /etc/systemd/system/
