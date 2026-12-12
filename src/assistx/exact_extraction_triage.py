@@ -66,6 +66,12 @@ def classify_exact_extraction(question: str, source: str) -> SyntaxCandidate | N
         if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
             return None
         node = tree.body[0].value
+        matching_calls = [n for n in ast.walk(tree)
+                          if isinstance(n, ast.Call)
+                          and isinstance(n.func, ast.Name)
+                          and n.func.id == call[1]]
+        if len(matching_calls) != 1:
+            return None
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id == call[1] and len(node.args) == 2
                 and not node.keywords and not isinstance(node.args[0], ast.Starred)):
@@ -97,6 +103,26 @@ def classify_exact_extraction(question: str, source: str) -> SyntaxCandidate | N
         assigns = [n for n in tree.body if isinstance(n, ast.Assign)
                    and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
                    and n.targets[0].id == "MAX_EXPORT_BYTES"]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    bound = a.asname if a.asname else a.name.split('.')[0]
+                    if bound == "MAX_EXPORT_BYTES":
+                        return None
+                    if isinstance(node, ast.ImportFrom) and a.name == "*":
+                        return None
+            elif isinstance(node, ast.MatchMapping):
+                if node.rest == "MAX_EXPORT_BYTES":
+                    return None
+            elif isinstance(node, ast.MatchStar) and node.name == "MAX_EXPORT_BYTES":
+                return None
+            elif isinstance(node, ast.MatchAs) and node.name == "MAX_EXPORT_BYTES":
+                return None
+            elif isinstance(node, ast.ExceptHandler) and node.name == "MAX_EXPORT_BYTES":
+                return None
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name == "MAX_EXPORT_BYTES":
+                    return None
         if len(writes) != 1 or len(assigns) != 1:
             return None
         node = assigns[0].value
@@ -105,6 +131,11 @@ def classify_exact_extraction(question: str, source: str) -> SyntaxCandidate | N
             if lexeme is not None and re.fullmatch(r"[0-9]+(?:_[0-9]+)*", lexeme):
                 value = lexeme
         method = "integer-source-lexeme"
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            return None
     if not isinstance(value, str) or not 0 < len(value) <= 512 or any(ord(c) < 32 for c in value):
         return None
     return SyntaxCandidate(value, hashlib.sha256(sbytes).hexdigest(),
