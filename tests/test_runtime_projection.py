@@ -242,3 +242,74 @@ def test_projection_requires_shared_hmac_secret(monkeypatch):
             secret="",
             now_ms=1_000_000,
         )
+
+
+@pytest.mark.parametrize("bad_slots", [True, False, 1.5, "1", None, 0, -1])
+def test_projection_rejects_noninteger_capacity_slots(monkeypatch, bad_slots):
+    capacity = approved_capacity()
+    capacity[0]["parallel_slots"] = bad_slots
+    install_fixtures(monkeypatch, capacity=capacity)
+    with pytest.raises(runtime_projection.RuntimeProjectionBlocked, match="no fully approved"):
+        runtime_projection.build_runtime_projection(lambda: None, secret=SECRET, now_ms=1_000_000)
+
+
+@pytest.mark.parametrize("slots", [1, 2, 8])
+def test_projection_accepts_positive_integer_capacity(monkeypatch, slots):
+    capacity = approved_capacity()
+    capacity[0]["parallel_slots"] = slots
+    install_fixtures(monkeypatch, capacity=capacity)
+    document = runtime_projection.build_runtime_projection(
+        lambda: None, secret=SECRET, now_ms=1_000_000
+    )
+    assert document["providers"][0]["parallel_slots"] == slots
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_projection_rejects_nonfinite_queue_timeout(monkeypatch, timeout):
+    capacity = approved_capacity()
+    capacity[0]["queue_timeout_seconds"] = timeout
+    install_fixtures(monkeypatch, capacity=capacity)
+    with pytest.raises(runtime_projection.RuntimeProjectionBlocked, match="no fully approved"):
+        runtime_projection.build_runtime_projection(
+            lambda: None, secret=SECRET, now_ms=1_000_000
+        )
+
+
+@pytest.mark.parametrize("timeout", [0, 0.5, 30])
+def test_projection_accepts_finite_queue_timeout(monkeypatch, timeout):
+    capacity = approved_capacity()
+    capacity[0]["queue_timeout_seconds"] = timeout
+    install_fixtures(monkeypatch, capacity=capacity)
+    document = runtime_projection.build_runtime_projection(
+        lambda: None, secret=SECRET, now_ms=1_000_000
+    )
+    assert document["providers"][0]["queue_timeout_seconds"] == timeout
+
+
+@pytest.mark.parametrize("limit", [True, False, 1.5, -0.5, "2", None, -1, float("nan"), float("inf")])
+def test_projection_rejects_invalid_queue_limit(monkeypatch, limit):
+    capacity = approved_capacity()
+    capacity[0]["queue_limit"] = limit
+    install_fixtures(monkeypatch, capacity=capacity)
+    with pytest.raises(runtime_projection.RuntimeProjectionBlocked, match="no fully approved"):
+        runtime_projection.build_runtime_projection(lambda: None, secret=SECRET, now_ms=1_000_000)
+
+
+@pytest.mark.parametrize("limit", [0, 1, 4])
+def test_projection_preserves_valid_queue_limit(monkeypatch, limit):
+    capacity = approved_capacity()
+    capacity[0]["queue_limit"] = limit
+    install_fixtures(monkeypatch, capacity=capacity)
+    document = runtime_projection.build_runtime_projection(
+        lambda: None, secret=SECRET, now_ms=1_000_000
+    )
+    assert document["providers"][0]["queue_limit"] == limit
+
+
+@pytest.mark.parametrize("timeout", [True, False, "0", "2.5", "", None, 10**400])
+def test_projection_rejects_coerced_or_overflowing_queue_timeout(monkeypatch, timeout):
+    capacity = approved_capacity()
+    capacity[0]["queue_timeout_seconds"] = timeout
+    install_fixtures(monkeypatch, capacity=capacity)
+    with pytest.raises(runtime_projection.RuntimeProjectionBlocked, match="no fully approved"):
+        runtime_projection.build_runtime_projection(lambda: None, secret=SECRET, now_ms=1_000_000)
