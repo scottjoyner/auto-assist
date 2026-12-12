@@ -303,11 +303,11 @@ python -m pytest tests/test_migration_api.py tests/test_hermes_memory_provider.p
 
 | Phase | Document | Status | Purpose |
 |-------|----------|--------|---------|
-| 0 | [PHASE_0_INVENTORY.md](docs/PHASE_0_INVENTORY.md) | ✅ Complete | Service inventory, credentials, sample payloads |
-| 1 | [IMPLEMENTATION_GUIDE.md](docs/IMPLEMENTATION_GUIDE.md) | ✅ Complete | Phase 1 testing instructions |
-| 2 | [PHASE_2_HERMES_MEMORY_INTEGRATION.md](docs/PHASE_2_HERMES_MEMORY_INTEGRATION.md) | ✅ Complete | Hermes provider architecture and integration |
-| 3 | [PHASE_3_PAPERCLIP_INTEGRATION.md](docs/PHASE_3_PAPERCLIP_INTEGRATION.md) | ✅ Complete | Paperclip client and dispatch integration |
-| All | [IMPLEMENTATION_GUIDE.md](docs/IMPLEMENTATION_GUIDE.md) | ✅ Complete | Quick start, API reference, troubleshooting |
+| 0 | [PHASE_0_INVENTORY.md](PHASE_0_INVENTORY.md) | ✅ Complete | Service inventory, credentials, sample payloads |
+| 1 | [IMPLEMENTATION_GUIDE.md](IMPLEMENTATION_GUIDE.md) | ✅ Complete | Phase 1 testing instructions |
+| 2 | [PHASE_2_HERMES_MEMORY_INTEGRATION.md](PHASE_2_HERMES_MEMORY_INTEGRATION.md) | ✅ Complete | Hermes provider architecture and integration |
+| 3 | [PHASE_3_PAPERCLIP_INTEGRATION.md](PHASE_3_PAPERCLIP_INTEGRATION.md) | ✅ Complete | Paperclip client and dispatch integration |
+| All | [IMPLEMENTATION_GUIDE.md](IMPLEMENTATION_GUIDE.md) | ✅ Complete | Quick start, API reference, troubleshooting |
 | Original | [MIGRATION.md](MIGRATION.md) | ✅ Reference | Original detailed migration plan |
 
 ---
@@ -443,4 +443,4 @@ The next step is validation testing with actual Hermes agents and Paperclip inst
 
 ---
 
-**For detailed implementation instructions, see [docs/IMPLEMENTATION_GUIDE.md](docs/IMPLEMENTATION_GUIDE.md)**
+**For detailed implementation instructions, see [docs/IMPLEMENTATION_GUIDE.md](IMPLEMENTATION_GUIDE.md)**

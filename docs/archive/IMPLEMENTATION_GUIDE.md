@@ -61,7 +61,7 @@ Paperclip remains an optional assignment transport.
 ## Implementation Phases
 
 ### Phase 0: Inventory and Contract Freeze ✅
-**Deliverable**: [docs/PHASE_0_INVENTORY.md](docs/PHASE_0_INVENTORY.md)
+**Deliverable**: [docs/PHASE_0_INVENTORY.md](PHASE_0_INVENTORY.md)
 
 Captures baseline infrastructure, services, credentials, and sample payloads.
 
@@ -96,7 +96,7 @@ Captures baseline infrastructure, services, credentials, and sample payloads.
 ---
 
 ### Phase 2: Hermes Memory Integration 📋
-**Deliverable**: [docs/PHASE_2_HERMES_MEMORY_INTEGRATION.md](docs/PHASE_2_HERMES_MEMORY_INTEGRATION.md)
+**Deliverable**: [docs/PHASE_2_HERMES_MEMORY_INTEGRATION.md](PHASE_2_HERMES_MEMORY_INTEGRATION.md)
 
 Hermes external memory provider for graph-backed context and memory writes.
 
@@ -116,7 +116,7 @@ Hermes external memory provider for graph-backed context and memory writes.
 ---
 
 ### Phase 3: Paperclip Dispatch Integration ✅
-**Deliverable**: [docs/PHASE_3_PAPERCLIP_INTEGRATION.md](docs/PHASE_3_PAPERCLIP_INTEGRATION.md)
+**Deliverable**: [docs/PHASE_3_PAPERCLIP_INTEGRATION.md](PHASE_3_PAPERCLIP_INTEGRATION.md)
 
 Optional task dispatch through Paperclip to Hermes agents. Neo4j `Task` nodes
 remain the source of truth and the primary executable trigger.
@@ -696,9 +696,9 @@ Key metrics to track:
 
 ## Documentation Index
 
-- [PHASE_0_INVENTORY.md](docs/PHASE_0_INVENTORY.md) - Baseline inventory and contracts
-- [PHASE_2_HERMES_MEMORY_INTEGRATION.md](docs/PHASE_2_HERMES_MEMORY_INTEGRATION.md) - Hermes memory provider guide
-- [PHASE_3_PAPERCLIP_INTEGRATION.md](docs/PHASE_3_PAPERCLIP_INTEGRATION.md) - Paperclip dispatch integration
+- [PHASE_0_INVENTORY.md](PHASE_0_INVENTORY.md) - Baseline inventory and contracts
+- [PHASE_2_HERMES_MEMORY_INTEGRATION.md](PHASE_2_HERMES_MEMORY_INTEGRATION.md) - Hermes memory provider guide
+- [PHASE_3_PAPERCLIP_INTEGRATION.md](PHASE_3_PAPERCLIP_INTEGRATION.md) - Paperclip dispatch integration
 - [MIGRATION.md](MIGRATION.md) - Original detailed migration plan
 
 ---
