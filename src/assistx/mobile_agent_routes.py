@@ -981,6 +981,21 @@ def register_mobile_agent_routes(
                        os.getenv("KIPNERTER_HARNESS_ALLOWED_LOGINS", "").split(",") if v.strip()}
             if identity is None or identity[0].strip().lower() not in allowed:
                 raise ValueError("harness scope required")
+            # Establish the ASGI principal only after the evidence-peer check,
+            # canonical Tailscale login validation and explicit harness allowlist.
+            # Never copy an owner from request JSON or an arbitrary client header.
+            state = request.scope.setdefault("state", {})
+            if not isinstance(state, dict):
+                raise ValueError("verified gateway owner state unavailable")
+            verified = {
+                "owner_issuer": "tailscale",
+                "owner_subject": identity[0],
+                "authenticated": True,
+            }
+            existing = state.get("verified_owner")
+            if existing is not None and existing != verified:
+                raise ValueError("verified gateway owner conflicts with Tailnet identity")
+            state["verified_owner"] = verified
             return authenticated_owner(request.scope, identity[0])
         except (HTTPException, ValueError):
             raise HTTPException(status_code=403, detail="Harness turn access denied", headers=headers) from None
