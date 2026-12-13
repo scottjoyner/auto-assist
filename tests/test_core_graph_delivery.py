@@ -333,3 +333,14 @@ def test_real_graph_lost_ack_duplicate_relationship_stays_uncertain(seeded_neo4j
         assert dict(row) == {"status":"DONE", "runs":1, "memories":1,
                              "run_edges":2 if duplicate == "run" else 1,
                              "memory_edges":2 if duplicate == "memory" else 1}
+
+
+@pytest.mark.parametrize("offset,allowed",[(5000,True),(5001,False)])
+def test_future_supply_clock_skew_boundary(offset,allowed):
+    p,r,s=case()
+    s["supply_time"]=s["now_ms"]+offset
+    tx=Tx(s)
+    assert (complete(tx,p,r) is not None)==allowed
+    assert tx.commits==int(allowed)
+    assert tx.rollbacks==int(not allowed)
+    assert (m._COMMIT in [q for q,_ in tx.calls])==allowed

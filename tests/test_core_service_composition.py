@@ -247,3 +247,13 @@ def test_deployment_bootstrap_invalid_targets_before_composition(aliases,monkeyp
                         lambda **kw:pytest.fail("invalid selection composed"))
     with pytest.raises(CoreStartupHold,match="invalid required"):
         bootstrap.bootstrap_core_application(FastAPI(),required_aliases=aliases)
+
+
+def test_missing_tokenizer_never_calls_serving_counter(rig,http_native,terminal_store,monkeypatch):
+    _,kwargs=compose(rig,http_native,terminal_store,monkeypatch)
+    kwargs["count_tokens"]=lambda *_:pytest.fail("unbound tokenizer invoked")
+    dispatch=mod.compose_core_dispatch(**kwargs)
+    a=rig.claims["allowed_model_aliases"][0]
+    with pytest.raises(CoreBrokerHold,match="ambiguous serving tokenizer"):
+        dispatch.count_tokens(Binding("missing-handle",CORE_HARNESSES[a].profile),[])
+    assert not http_native.requests
