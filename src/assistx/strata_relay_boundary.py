@@ -18,7 +18,7 @@ TARGETS = MappingProxyType({
     "local/qwen4-35b-a3b-strata-compact": (
         "http://127.0.0.1:18084", "qwen4-35b-a3b-compact"),
     "local/xwing-qwen4-35b-a3b-strata-compact": (
-        "http://127.0.0.1:19183", "strata/qwen4-35b-a3b-compact"),
+        "http://127.0.0.1:19184", "strata/qwen4-35b-a3b-compact"),
 })
 
 

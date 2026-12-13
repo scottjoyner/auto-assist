@@ -110,3 +110,13 @@ def test_wrong_catalog_and_response_denied():
         relay.handle(authorization=AUTH, method="GET", path="/v1/models")
     with pytest.raises(RelayDenied, match="response identity"):
         relay.handle(authorization=AUTH, method="POST", path="/v1/chat/completions", body=wire())
+
+
+def test_fixed_upstreams_pin_persistent_transport():
+    assert TARGETS["local/qwen4-35b-a3b-strata-compact"] == (
+        "http://127.0.0.1:18084", "qwen4-35b-a3b-compact")
+    assert TARGETS["local/xwing-qwen4-35b-a3b-strata-compact"] == (
+        "http://127.0.0.1:19184", "strata/qwen4-35b-a3b-compact")
+    relay, calls = fixture(XW)
+    relay.handle(authorization=AUTH, method="GET", path="/v1/models")
+    assert calls == [("http://127.0.0.1:19184", "GET", "/v1/models", None)]
