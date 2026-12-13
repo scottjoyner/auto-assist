@@ -1,9 +1,11 @@
 import json
+
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
+from test_mobile_harness_turns import OWNER, SECRET, Store, fixture
+
 from assistx import mobile_agent_routes as mobile
-from test_mobile_harness_turns import Store, fixture, OWNER, SECRET
 
 PATH = "/api/v1/agent/harness-turns"
 HEADERS = {"Tailscale-User-Login": OWNER["owner_subject"]}
@@ -26,12 +28,12 @@ def configured(monkeypatch, tmp_path):
     p, wire = fixture()
     monkeypatch.setattr(mobile, "_current_runtime_projection", lambda: p)
     store = HTTPStore()
-    def app(verified=True):
+    def app(existing_owner=None):
         a=FastAPI()
-        if verified:
+        if existing_owner is not None:
             @a.middleware("http")
-            async def inject(request, call_next):
-                request.scope.setdefault("state", {})["verified_owner"]={**OWNER, "authenticated":True}
+            async def inject_existing(request, call_next):
+                request.scope.setdefault("state", {})["verified_owner"] = existing_owner
                 return await call_next(request)
         router=APIRouter()
         mobile.register_mobile_agent_routes(router, lambda *_:"legacy", fleet_evidence_factory=lambda:store)
@@ -49,8 +51,8 @@ def _peer_client(app, peer):
     return TestClient(with_peer)
 
 
-def client(app, verified=True, peer="127.0.0.1"):
-    return _peer_client(app(verified), peer)
+def client(app, existing_owner=None, peer="127.0.0.1"):
+    return _peer_client(app(existing_owner), peer)
 
 def test_submit_observe_idempotent(configured):
     app, wire, store=configured
@@ -66,10 +68,23 @@ def test_submit_observe_idempotent(configured):
 
 def test_owner_and_peer_required(configured):
     app, wire, store=configured
-    assert client(app,False).post(PATH,json=wire,headers=HEADERS).status_code==403
     assert client(app,peer="192.0.2.1").post(PATH,json=wire,headers=HEADERS).status_code==403
     assert client(app).post(PATH,json=wire).status_code==403
+    assert client(app).post(PATH,json=wire,headers={"Tailscale-User-Login":"unlisted@example.invalid"}).status_code==403
+    conflicting_owner={**OWNER,"owner_subject":"other@example.invalid","authenticated":True}
+    conflict=client(app,existing_owner=conflicting_owner).post(PATH,json=wire,headers=HEADERS)
+    assert conflict.status_code==403
     assert store.writes==0
+
+
+def test_validated_tailnet_identity_establishes_owner_principal(configured):
+    app, wire, store=configured
+    response=client(app).post(PATH,json=wire,headers=HEADERS)
+    assert response.status_code==202, response.text
+    task=next(iter(store.rows.values()))
+    assert task["owner_issuer"]=="tailscale"
+    assert task["owner_subject"]==OWNER["owner_subject"]
+    assert store.writes==1
 
 def test_disabled(configured,monkeypatch):
     app,wire,store=configured
