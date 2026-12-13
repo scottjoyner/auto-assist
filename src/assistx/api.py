@@ -2539,6 +2539,21 @@ def api_magnitude_execution_observations(user: str = Depends(auth)):
         neo.close()
 
 
+@app.get("/api/fleet/strata-journal-observations")
+def api_strata_journal_observations(
+    journal_id: Optional[str] = Query(default=None, max_length=128),
+    user: str = Depends(auth),
+):
+    """Historical Strata receipt evidence; never production utilization or admission."""
+    from .strata_journal_ingestion import summarize
+    neo = _neo()
+    try:
+        with neo._session() as session:
+            return summarize(session, journal_id=journal_id)
+    finally:
+        neo.close()
+
+
 @app.get("/api/fleet/dashboard")
 def api_fleet_dashboard(user: str = Depends(auth)):
     """Unified fleet view: live router reports plus AssistX execution state."""
