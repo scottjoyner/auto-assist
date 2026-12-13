@@ -58,3 +58,71 @@ def test_fail_closed(q, source):
 
 def test_never_evaluates_condition():
     assert classify(CALL, 'require(__import__("nonexistent"), "literal")').value == "literal"
+
+
+@pytest.mark.parametrize("source", [
+    'require(require(x, "inner"), "outer")',
+    'require(check(require(x, "inner")), "outer")',
+])
+def test_single_call_rejects_nested_same_name(source):
+    assert classify(CALL, source) is None
+
+
+@pytest.mark.parametrize("source", [
+    'MAX_EXPORT_BYTES = 10\nimport os as MAX_EXPORT_BYTES',
+    'MAX_EXPORT_BYTES = 10\nfrom os import path as MAX_EXPORT_BYTES',
+    'MAX_EXPORT_BYTES = 10\nimport MAX_EXPORT_BYTES.submodule',
+    'MAX_EXPORT_BYTES = 10\nfrom os import MAX_EXPORT_BYTES',
+    'MAX_EXPORT_BYTES = 10\ndef MAX_EXPORT_BYTES(): pass',
+    'MAX_EXPORT_BYTES = 10\nasync def MAX_EXPORT_BYTES(): pass',
+    'MAX_EXPORT_BYTES = 10\nclass MAX_EXPORT_BYTES: pass',
+])
+def test_integer_rejects_competing_bindings(source):
+    assert classify(INTEGER, source) is None
+
+
+@pytest.mark.parametrize("source", [
+    'MAX_EXPORT_BYTES = 10\nimport os.path',
+    'MAX_EXPORT_BYTES = 10\nimport os as unrelated',
+    'MAX_EXPORT_BYTES = 10\nfrom os import MAX_EXPORT_BYTES as unrelated',
+    'MAX_EXPORT_BYTES = 10\ndef unrelated(): pass',
+])
+def test_integer_preserves_unrelated_bindings(source):
+    assert classify(INTEGER, source).value == "10"
+
+
+def test_integer_rejects_exception_binding():
+    source = "MAX_EXPORT_BYTES = 10\ntry:\n    pass\nexcept Exception as MAX_EXPORT_BYTES:\n    pass"
+    assert classify(INTEGER, source) is None
+
+
+def test_integer_preserves_unrelated_exception_binding():
+    source = "MAX_EXPORT_BYTES = 10\ntry:\n    pass\nexcept Exception as unrelated:\n    pass"
+    assert classify(INTEGER, source).value == "10"
+
+
+@pytest.mark.parametrize("source", [
+    "MAX_EXPORT_BYTES = 10\nmatch item:\n    case MAX_EXPORT_BYTES:\n        pass",
+    "MAX_EXPORT_BYTES = 10\nmatch item:\n    case [*MAX_EXPORT_BYTES]:\n        pass",
+])
+def test_integer_rejects_match_capture(source):
+    assert classify(INTEGER, source) is None
+
+
+def test_integer_preserves_unrelated_match_capture():
+    assert classify(INTEGER, "MAX_EXPORT_BYTES = 10\nmatch item:\n    case unrelated:\n        pass").value == "10"
+
+
+def test_integer_rejects_mapping_rest():
+    assert classify(INTEGER, "MAX_EXPORT_BYTES = 10\nmatch item:\n    case {**MAX_EXPORT_BYTES}:\n        pass") is None
+
+def test_integer_rejects_wildcard_import():
+    assert classify(INTEGER, "MAX_EXPORT_BYTES = 10\nfrom package import *") is None
+
+
+@pytest.mark.parametrize("source", [r'require(x, "\ud800")', r'require(x, "\udfff")'])
+def test_rejects_decoded_surrogate(source):
+    assert classify(CALL, source) is None
+
+def test_preserves_valid_unicode_literal():
+    assert classify(CALL, r'require(x, "\u03bb")').value == "λ"
