@@ -32,7 +32,7 @@ def metrics(scores, ids, queries):
     return {'top1':sum(r['rank']==1 for r in ranks),'top3':sum(r['rank']<=3 for r in ranks),'mrr':sum(1/r['rank'] for r in ranks)/len(ranks),'literal_top1':sum(r['rank']==1 and r['query'].endswith('_literal') for r in ranks),'paraphrase_top1':sum(r['rank']==1 and r['query'].endswith('_para') for r in ranks),'ranks':ranks}
 
 
-def run(path):
+def run(path, *, return_vectors=False):
     verify_files(path)
     import torch
     import torch.nn.functional as F
@@ -75,6 +75,8 @@ def run(path):
         result = metrics(scores.tolist(),ids,lex.QUERIES)
         rank_ms = (time.monotonic()-start)*1000
     verify_files(path)
+    if return_vectors:
+        return vectors.tolist(), ids, lex.QUERIES
     return {'schema':'fleet.trained_encoder_benchmark.v1','model':'all-MiniLM-L6-v2','model_sha256':PIN['model.safetensors'],'runtime':torch.__version__,'execution':'custom_reference_cpu_forward','reference_library_parity_verified':False,'dimension':384,'documents':len(ids),'queries':len(lex.QUERIES),'embedding_bytes_per_document':384*4,'load_and_tokenize_ms':round(load_ms,3),'embedding_ms':round(embed_ms,3),'rank_ms':round(rank_ms,3),'metrics':result,'source':'authored_synthetic_labels','production_admission':False,'promotion_authorized':False}
 
 
