@@ -40,7 +40,7 @@ def evaluate(vectors, ids, queries, binary):
             rank = sorted(subset,key=lambda i:(-scores[i],i))
             if result[j*5+i].split('\t')!=['rerank',str(min(k,len(docs))),*map(str,rank)]:
                 raise ValueError('native_int4_mismatch')
-            cases[str(k)].append({'query':queries[j][0],'candidate_hit':expected in subset,'reranked_top1':rank[0]==expected,'reranked_top3':expected in rank[:3]})
+            cases[str(k)].append({'query':queries[j][0],'candidate_hit':expected in subset,'reranked_top1':rank[0]==expected,'reranked_top3':expected in rank[:3],'ranked_document_ids':[ids[i] for i in rank]})
     return {'schema':'fleet.packed_retrieval.v1','source':'authored_synthetic_labels','model_sha256':quant.encoder.PIN['model.safetensors'],'queries':len(qs),'documents':len(docs),'native_python_order_parity':True,'query_candidate_precision':'binary','query_rerank_precision':'fp32','bytes_per_document':244,'reference_library_parity_verified':False,'promotion_authorized':False,'admission':'HOLD','results':{k:{'candidate_hits':sum(x['candidate_hit'] for x in rows),'reranked_top1':sum(x['reranked_top1'] for x in rows),'reranked_top3':sum(x['reranked_top3'] for x in rows),'cases':rows} for k,rows in cases.items()}}
 
 
