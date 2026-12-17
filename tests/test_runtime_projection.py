@@ -261,12 +261,18 @@ def test_strata_projection_remains_fail_closed(monkeypatch, defect):
     runtime = complete_runtime()
     runtime.update(runtime_kind='strata', runtime_version='fixture-build-1')
     kwargs = {}
-    if defect == 'missing_version': runtime['runtime_version'] = 'unknown'
-    elif defect == 'expired_model': runtime['loaded_models'][0]['expires_at_ts'] = 999_999
-    elif defect == 'missing_capacity': kwargs['capacity'] = []
-    elif defect == 'missing_access': kwargs['paths'] = []
-    elif defect == 'unadmitted_model': runtime['loaded_models'][0]['admitted'] = False
-    elif defect == 'unknown_kind': runtime['runtime_kind'] = 'strata-unknown'
+    if defect == 'missing_version':
+        runtime['runtime_version'] = 'unknown'
+    elif defect == 'expired_model':
+        runtime['loaded_models'][0]['expires_at_ts'] = 999_999
+    elif defect == 'missing_capacity':
+        kwargs['capacity'] = []
+    elif defect == 'missing_access':
+        kwargs['paths'] = []
+    elif defect == 'unadmitted_model':
+        runtime['loaded_models'][0]['admitted'] = False
+    elif defect == 'unknown_kind':
+        runtime['runtime_kind'] = 'strata-unknown'
     install_fixtures(monkeypatch, runtime=runtime, **kwargs)
     with pytest.raises(runtime_projection.RuntimeProjectionBlocked):
         runtime_projection.build_runtime_projection(lambda: None, secret=SECRET, now_ms=1_000_000)
