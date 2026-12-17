@@ -61,7 +61,9 @@ def _provider_type(runtime_kind: Any) -> str | None:
         return "vllm"
     if "sglang" in value:
         return "sglang"
-    if value in {"openai_compatible", "openai-compatible"}:
+    # Strata exposes the OpenAI-compatible wire protocol; preserve its
+    # distinct runtime_kind in the signed provider identity below.
+    if value in {"openai_compatible", "openai-compatible", "strata"}:
         return "openai_compatible"
     return None
 

@@ -50,6 +50,7 @@ _ALLOWED_RUNTIME_KINDS = {
     "llamacpp",
     "vllm",
     "sglang",
+    "strata",
     "openai_compatible",
 }
 

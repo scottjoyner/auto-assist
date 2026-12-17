@@ -148,3 +148,13 @@ def test_manifest_requires_lan_first_and_tailscale_fallback() -> None:
     message = str(exc.value)
     assert "both LAN and Tailscale" in message
     assert "prefer LAN" in message
+
+
+def test_strata_manifest_validation_does_not_waive_runtime_version():
+    payload = valid_manifest()
+    runtime = payload['runtimes'][0]
+    runtime.update(runtime_kind='strata', runtime_version='fixture-build-1')
+    assert module.validate_manifest(payload).payload == payload
+    runtime['runtime_version'] = 'unknown'
+    with pytest.raises(ValueError, match='runtime_version'):
+        module.validate_manifest(payload)
