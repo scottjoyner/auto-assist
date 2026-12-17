@@ -32,7 +32,15 @@ def metrics(scores, ids, queries):
     return {'top1':sum(r['rank']==1 for r in ranks),'top3':sum(r['rank']<=3 for r in ranks),'mrr':sum(1/r['rank'] for r in ranks)/len(ranks),'literal_top1':sum(r['rank']==1 and r['query'].endswith('_literal') for r in ranks),'paraphrase_top1':sum(r['rank']==1 and r['query'].endswith('_para') for r in ranks),'ranks':ranks}
 
 
-def run(path, *, return_vectors=False):
+def run(path, *, return_vectors=False, documents=None, queries=None):
+    documents = lex.DOCS if documents is None else documents
+    queries = lex.QUERIES if queries is None else queries
+    if not 1 <= len(documents) <= 128 or not 1 <= len(queries) <= 128:
+        raise ValueError("fixture_bound")
+    if any(q[2] not in documents for q in queries):
+        raise ValueError("unknown_label")
+    if any(not isinstance(t, str) or not 1 <= len(t.encode()) <= 8192 for t in [*documents.values(), *(q[1] for q in queries)]):
+        raise ValueError("text_bound")
     verify_files(path)
     import torch
     import torch.nn.functional as F
@@ -45,8 +53,8 @@ def run(path, *, return_vectors=False):
     tokenizer = Tokenizer.from_file(str(path/'tokenizer.json'))
     tokenizer.enable_truncation(max_length=128)
     tokenizer.enable_padding(pad_id=0,pad_token='[PAD]')
-    ids = list(lex.DOCS)
-    texts = list(lex.DOCS.values())+[q[1] for q in lex.QUERIES]
+    ids = list(documents)
+    texts = list(documents.values())+[q[1] for q in queries]
     enc = tokenizer.encode_batch(texts)
     tokens = torch.tensor([x.ids for x in enc])
     mask = torch.tensor([x.attention_mask for x in enc])
@@ -72,12 +80,12 @@ def run(path, *, return_vectors=False):
         embed_ms = (time.monotonic()-start)*1000
         start = time.monotonic()
         scores = vectors[len(ids):] @ vectors[:len(ids)].T
-        result = metrics(scores.tolist(),ids,lex.QUERIES)
+        result = metrics(scores.tolist(),ids,queries)
         rank_ms = (time.monotonic()-start)*1000
     verify_files(path)
     if return_vectors:
-        return vectors.tolist(), ids, lex.QUERIES
-    return {'schema':'fleet.trained_encoder_benchmark.v1','model':'all-MiniLM-L6-v2','model_sha256':PIN['model.safetensors'],'runtime':torch.__version__,'execution':'custom_reference_cpu_forward','reference_library_parity_verified':False,'dimension':384,'documents':len(ids),'queries':len(lex.QUERIES),'embedding_bytes_per_document':384*4,'load_and_tokenize_ms':round(load_ms,3),'embedding_ms':round(embed_ms,3),'rank_ms':round(rank_ms,3),'metrics':result,'source':'authored_synthetic_labels','production_admission':False,'promotion_authorized':False}
+        return vectors.tolist(), ids, queries
+    return {'schema':'fleet.trained_encoder_benchmark.v1','model':'all-MiniLM-L6-v2','model_sha256':PIN['model.safetensors'],'runtime':torch.__version__,'execution':'custom_reference_cpu_forward','reference_library_parity_verified':False,'dimension':384,'documents':len(ids),'queries':len(queries),'embedding_bytes_per_document':384*4,'load_and_tokenize_ms':round(load_ms,3),'embedding_ms':round(embed_ms,3),'rank_ms':round(rank_ms,3),'metrics':result,'source':'authored_synthetic_labels','production_admission':False,'promotion_authorized':False}
 
 
 if __name__=='__main__':
