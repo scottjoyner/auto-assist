@@ -189,3 +189,22 @@ def test_requires_exact_generation_step_and_dual_private_paths() -> None:
             process_id="4242",
             now=datetime(2026, 8, 5, tzinfo=timezone.utc),
         )
+
+
+def test_strata_candidate_preserves_runtime_identity_without_admission():
+    profile = valid_profile()
+    profile['desired']['runtime']['kind'] = 'strata'
+    profile['desired']['runtime']['engine_version'] = 'fixture-build-1'
+    candidate = build(profile)
+    assert candidate['source_profile']['non_admitting_source'] is True
+    assert candidate['runtimes'][0]['runtime_kind'] == 'strata'
+    assert candidate['runtimes'][0]['runtime_version'] == 'fixture-build-1'
+    assert approval_module.validate_manifest(candidate).payload == candidate
+
+
+@pytest.mark.parametrize('kind', ['strata-unknown', 'unknown'])
+def test_strata_candidate_does_not_expand_unknown_runtime_kinds(kind):
+    profile = valid_profile()
+    profile['desired']['runtime']['kind'] = kind
+    with pytest.raises(module.ProfileCandidateError, match='unsupported runtime kind'):
+        build(profile)

@@ -242,3 +242,31 @@ def test_projection_requires_shared_hmac_secret(monkeypatch):
             secret="",
             now_ms=1_000_000,
         )
+
+
+def test_strata_projection_uses_openai_transport_without_losing_runtime_identity(monkeypatch):
+    runtime = complete_runtime()
+    runtime.update(runtime_kind='strata', runtime_version='fixture-build-1')
+    install_fixtures(monkeypatch, runtime=runtime)
+    doc = runtime_projection.build_runtime_projection(lambda: None, secret=SECRET, now_ms=1_000_000)
+    provider = doc['providers'][0]
+    assert provider['type'] == 'openai_compatible'
+    assert provider['runtime_kind'] == 'strata'
+    assert provider['runtime_version'] == 'fixture-build-1'
+    assert doc['expires_at_ms'] == 1_060_000
+
+
+@pytest.mark.parametrize('defect', ['missing_version', 'expired_model', 'missing_capacity', 'missing_access', 'unadmitted_model', 'unknown_kind'])
+def test_strata_projection_remains_fail_closed(monkeypatch, defect):
+    runtime = complete_runtime()
+    runtime.update(runtime_kind='strata', runtime_version='fixture-build-1')
+    kwargs = {}
+    if defect == 'missing_version': runtime['runtime_version'] = 'unknown'
+    elif defect == 'expired_model': runtime['loaded_models'][0]['expires_at_ts'] = 999_999
+    elif defect == 'missing_capacity': kwargs['capacity'] = []
+    elif defect == 'missing_access': kwargs['paths'] = []
+    elif defect == 'unadmitted_model': runtime['loaded_models'][0]['admitted'] = False
+    elif defect == 'unknown_kind': runtime['runtime_kind'] = 'strata-unknown'
+    install_fixtures(monkeypatch, runtime=runtime, **kwargs)
+    with pytest.raises(runtime_projection.RuntimeProjectionBlocked):
+        runtime_projection.build_runtime_projection(lambda: None, secret=SECRET, now_ms=1_000_000)

@@ -30,6 +30,7 @@ _RUNTIME_KIND_ALIASES = {
     "llamacpp": "llama_cpp",
     "vllm": "vllm",
     "sglang": "sglang",
+    "strata": "strata",
     "openai_compatible": "openai_compatible",
     "openai-compatible": "openai_compatible",
 }

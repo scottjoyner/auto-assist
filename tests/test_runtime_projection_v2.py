@@ -148,3 +148,15 @@ def test_private_key_file_requires_strict_permissions(tmp_path, monkeypatch):
 
     path.chmod(0o600)
     assert isinstance(runtime_projection_v2.load_private_key(), Ed25519PrivateKey)
+
+
+def test_strata_signed_projection_preserves_identity_and_signature(monkeypatch):
+    _install_fixtures(monkeypatch)
+    rows = legacy._runtime_rows(None, 1_000_000)
+    rows[0].update(runtime_kind='strata', runtime_version='fixture-build-1')
+    monkeypatch.setattr(legacy, '_runtime_rows', lambda *_: rows)
+    key = Ed25519PrivateKey.generate()
+    doc = runtime_projection_v2.build_runtime_projection(lambda: None, private_key=key, now_ms=1_000_000)
+    assert doc['providers'][0]['type'] == 'openai_compatible'
+    assert doc['providers'][0]['runtime_kind'] == 'strata'
+    key.public_key().verify(_decode(doc['signature']), runtime_projection_v2.signing_message(doc))
