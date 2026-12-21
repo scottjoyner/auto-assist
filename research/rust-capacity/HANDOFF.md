@@ -106,3 +106,34 @@ The hardening source at commit `62dcd79420661f3f29d0d8720170ab2427200ee8` was re
 - Evidence: `research/rust-capacity/evidence/r006a.json`, commit `3e78594c3a06c97fcd8da5a36e8ecd2ceeb63851`.
 
 This verifies the R006A hardening source. It does not authorize live AssistX admission or production deployment. Preserve the existing R006/R007 allocation-research work described above; do not restart or overwrite it. The next priority is to reconcile the advanced allocation work with the SensorGraft/Magnitude checkpoint and pin its actual upstream source revision before extending the bridge.
+
+
+## R006/R007 independent rerun and NAS custody (2026-12-21)
+
+Both existing allocation workspaces were re-opened on X-Wing and requalified without changing their source:
+
+**R006 allocation planner**
+- 5/5 native unit tests.
+- rustfmt check PASS; Clippy with warnings denied PASS.
+- 265/265 exact deterministic fixture parity.
+- 5/5 malformed/oversized controls rejected; zero advisory violations.
+- Source SHA-256: `bbe6ac3d45b724cd7146d828873c8fb9755173370df3be98d39c5d2d94c794b7`.
+- Release binary SHA-256: `aa143ebd9be988ab0c2cdb609c8fd4877279ab6e12124fb23ead35c429a54f48`.
+- Fixture SHA-256: `b2d24be1869783bce5df81fb34eed2e11ffcf8ef1df38449e8a309ce3771ddff`.
+
+**R007 typed allocation boundary**
+- 7/7 native unit tests.
+- rustfmt check PASS; Clippy with warnings denied PASS.
+- 265/265 exact deterministic fixture parity.
+- 14/14 malformed/typed-boundary controls rejected; zero advisory violations.
+- Source SHA-256: `a2215618ab8bad00612b29e791a70bdc80b4451a9159574bc11d1cd8d3f9963a`.
+- Release binary SHA-256: `8f3380c99c46b779a52fd3aba826573dc9384db8617509a46940631b41a1878d`.
+- Fixture SHA-256: `b2d24be1869783bce5df81fb34eed2e11ffcf8ef1df38449e8a309ce3771ddff`.
+
+Exact source, pinned Python oracle modules, fixture corpus, replay/benchmark harnesses, Cargo manifests/locks and release binaries were copied to the NAS session archive under `allocation-r006/` and `allocation-r007/`. Re-run receipts are in `research/rust-capacity/evidence/r006-rerun.json` and `r007-rerun.json`.
+
+This is synthetic offline qualification. The planner remains advisory-only and is not wired to AssistX, SensorGraft or live admission. No production integration/deployment occurred.
+
+## Current SensorGraph resume coordinates
+
+The SensorGraft session graph is at generation 3, namespace SessionContinuity, journal revision 26. The next action is to pin/recover the authoritative Magnitude source repository and exact active IncrementalSession/ReceiptJournal identity. The old Magnitude worktree's .git indirection targets a missing common Git directory. Do not guess the source commit or claim computational restoration.
