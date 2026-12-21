@@ -1,6 +1,6 @@
 # R002/R003: AssistX capacity migration candidate
 
-Status: SOURCE_STAGED / NOT COMPILED / NOT QUALIFIED.
+Status: R004 QUALIFIED on 264 pinned synthetic cases; NOT DEPLOYED.
 
 This standalone research executable reads one forecast input JSON object per line
 and returns one result per line. It has no network, scheduler, process-control,
@@ -13,14 +13,13 @@ Git blob 46d2cd1aae2bf5cfdf23a0584280a8c27e3eb5d2 at commit
 From the repository root in an isolated, resource-admitted build environment:
 
     python3 scripts/record_capacity_rust_baseline.py --output /tmp/capacity-r001.jsonl
-    cargo build --release --manifest-path research/rust-capacity/Cargo.toml
+    cargo build --offline --locked --release --manifest-path research/rust-capacity/Cargo.toml
     python3 research/rust-capacity/replay.py research/rust-capacity/target/release/assistx-capacity-research /tmp/capacity-r001.jsonl
 
 The recorded fixture digest is
 7b46071f144491154b90da2bbd05729afa59dc6c364fdfeef29a59fa9ceaf8ef.
 All 264 cases must match, the two native output streams must be byte-identical,
-and all four malformed-input controls must reject. Commit the resolved Cargo.lock
-and repeat with --locked before qualification. No benchmark claims yet.
+and all four malformed-input controls must reject. The committed Cargo.lock pins the dependencies used during qualification.
 
 ## Scope and limitations
 
@@ -42,6 +41,12 @@ R001 fixture independently regenerated in the isolated environment on
 Fleet observation: available RAM 44,717,372 KiB; swap free 36 KiB;
 I/O full avg300 1.27. Rust toolchains were located under
 /home/scott/.rustup/toolchains, but not on the inspected shell PATH.
-No fleet compilation was attempted; the isolated container lacked Rust tooling
-and could not resolve the upstream package host. No service changes or deployment.
+The initial x1-370 compilation hold remained in force. On X-Wing, an isolated
+secondary-disk workspace used Rust 1.96.0, one offline build job and cached
+serde_json 1.0.149. The release build completed in 4.67 s; locked replay passed
+264/264 with four negative controls and no advisory violations. Six paired timed
+trials yielded median 18.778 ms Python vs 3.2835 ms Rust (5.72x) for synthetic
+264-case JSONL process execution, including startup and IPC. These results do
+not measure production service latency or establish safe admission authority.
+See evidence/r004.json for measurements. No service changes or deployment.
 rust-anything itself has not yet been installed or executed.
