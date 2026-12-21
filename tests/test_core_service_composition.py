@@ -247,3 +247,43 @@ def test_deployment_bootstrap_invalid_targets_before_composition(aliases,monkeyp
                         lambda **kw:pytest.fail("invalid selection composed"))
     with pytest.raises(CoreStartupHold,match="invalid required"):
         bootstrap.bootstrap_core_application(FastAPI(),required_aliases=aliases)
+
+
+
+def test_recovery_composition_reuses_pinned_owner_and_shared_ledger(rig,http_native,terminal_store,monkeypatch):
+    import json,time
+    from assistx.core_native_transport import canonical,_SLOT_RECONCILIATION_DOMAIN
+    from assistx.inference_attempt_ledger import AttemptDenied
+    from test_core_graph_delivery import Tx,neo_for,case
+    t=terminal_store;rig.invoke();a,_,n,_=t.records[0]
+    p=rig.projection;p.revision='fixture-revision';p.total_slots=1
+    _,_,state=case();state.update(claim_id=a.claim_id,agent_id=a.agent_id,
+        owner_issuer=rig.claims['owner_issuer'],owner_subject=rig.claims['owner_subject'],
+        task_expiry=rig.claims['exp']*1000+1000,retry_hold=False)
+    _,kwargs=compose(rig,http_native,t,monkeypatch)
+    opened=[];closed=[];transactions=[];attested=[]
+    def graph():
+        tx=Tx(state);transactions.append(tx);neo=neo_for(tx);neo.close=lambda:closed.append(True);opened.append(True);return neo
+    def no_issue(*_):pytest.fail('recovery must not issue a claim')
+    dispatch=mod.compose_core_dispatch(**{**kwargs,'neo_factory':graph,'existing_claim_token':no_issue})
+    def release(pin,body,deadline):
+        assert pin==http_native.pins[a.alias] and time.monotonic()<deadline
+        attested.append(body);return body,http_native.owner.sign(_SLOT_RECONCILIATION_DOMAIN+canonical(body))
+    def answer(a,n,c):return c['answer']=='qualified synthetic result'
+    with pytest.raises(CoreBrokerHold):mod.compose_core_recovery(dispatch,validate_answer=None,attest_release=release)
+    with pytest.raises(CoreBrokerHold):mod.compose_core_recovery(dispatch,validate_answer=answer,attest_release=None)
+    recover=mod.compose_core_recovery(dispatch,validate_answer=answer,attest_release=release)
+    token=rig.signer.encode(rig.claims);before=t.authority.path.read_bytes();slots=rig.path.read_bytes();generation=t.witness.generation
+    args=dict(attempt=a,terminal=n,token=token)
+    assert recover(**args)['status']=='DONE'
+    assert len(http_native.requests)==1 and len(attested)==1 and len(transactions)==1
+    assert transactions[0].commits==1 and json.loads(transactions[0].calls[-1][1]['result_json'])['recovered_response'] is True
+    assert t.authority.path.read_bytes()==before and rig.path.read_bytes()==slots and t.witness.generation==generation
+    denied=mod.compose_core_recovery(dispatch,validate_answer=answer,attest_release=lambda *_:({},b'0'*64))
+    with pytest.raises(AttemptDenied):denied(**args)
+    assert transactions[-1].calls==[] and transactions[-1].commits==0
+    old=http_native.transport.pins.pop(a.alias)
+    try:
+        with pytest.raises(AttemptDenied):recover(**args)
+    finally:http_native.transport.pins[a.alias]=old
+    assert len(opened)==len(closed)==2 and len(http_native.requests)==1

@@ -29,7 +29,11 @@ _STAGES = {
 
 _RESERVE = """
 MATCH (task:Task {id:$task_id})
-WHERE task.claim_id=$claim_id AND task.claimed_by=$agent_id
+SET task._stale_reap_write_lock = true
+REMOVE task._stale_reap_write_lock
+WITH task
+WHERE coalesce(task.stale_claim_retry_hold,false)=false
+  AND task.claim_id=$claim_id AND task.claimed_by=$agent_id
   AND task.lease_expires_at_ts > timestamp()
   AND toUpper(task.status) IN ['CLAIMED','RUNNING','PAUSING']
 MATCH (p:FleetProjectionState {name:'canonical'})
@@ -42,6 +46,7 @@ ON CREATE SET g.agent_loop_nonce=$nonce, g.agent_loop_claim=$claim_id,
               g.created_at=datetime(), g.created_at_ts=timestamp()
 WITH g,task WHERE g.agent_loop_nonce=$nonce
 MERGE (g)-[:FOR_TASK]->(task)
+SET task.agent_loop_reserved = true
 RETURN g.correlation_id AS id
 """
 

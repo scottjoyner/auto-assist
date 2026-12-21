@@ -89,3 +89,57 @@ def compose_core_dispatch(*, authority, terminal_store, transport, resources,
     return CoreExecutorDispatch(issue,broker,evidence_reader,count,journal_factory,
                                 authority.verifier,preflight,require_physical_completion=True,
                                 projection_loader=projection_loader)
+
+
+
+def compose_core_recovery(dispatch, *, validate_answer, attest_release):
+    """Opt-in trusted recovery using the *existing* reviewed physical broker.
+
+    The application must independently provision semantic validation and an
+    owner service that signs release/quiescence observations under the same
+    physical owner key as native transport. No HTTP endpoint, token issuance,
+    fallback, inference, grant provisioning or slot mutation is supplied.
+    """
+    from .core_startup import _validate
+    from .core_graph_delivery import complete_recovered_core_task
+    from .core_native_transport import CoreSlotReconciliationVerifier
+    from .core_physical_broker import CoreAttempt
+    from .inference_attempt_ledger import AttemptDenied
+    _validate(dispatch)
+    if not callable(validate_answer) or not callable(attest_release):
+        raise CoreBrokerHold("independent recovery services required")
+    broker=dispatch.broker;transport=broker.upstream;store=broker.persist_terminal.__self__
+    owner_key=transport.owner_key
+    resources=dict(broker.resources);pins=dict(transport.pins)
+
+    def recover(*,attempt,terminal,token):
+        _validate(dispatch)
+        if (dispatch.broker is not broker or broker.upstream is not transport
+                or broker.persist_terminal.__self__ is not store or transport.owner_key is not owner_key
+                or not isinstance(attempt,CoreAttempt)):
+            raise AttemptDenied("recovery composition changed")
+        projection=dispatch.projection_loader()
+        endpoint=resolve_projected_endpoint(projection,attempt.alias)
+        pin=pins.get(attempt.alias);resource=resources.get(endpoint.policy.resource_group)
+        if (pin is None or resource is None or transport.pins.get(attempt.alias)!=pin
+                or broker.resources.get(endpoint.policy.resource_group)!=resource
+                or resource.ledger.runtime_id!=endpoint.runtime_id
+                or (pin.runtime_id,pin.model_instance_id,pin.artifact_fingerprint)!=(
+                    endpoint.runtime_id,endpoint.model_instance_id,endpoint.artifact_fingerprint)
+                or attempt.resource_group!=endpoint.policy.resource_group):
+            raise AttemptDenied("recovery physical pin unavailable")
+        verifier=CoreSlotReconciliationVerifier(ledger=resource.ledger,
+                    marker_directory=resource.marker_directory,terminal_store=store,
+                    owner_key=owner_key,attest=lambda body,deadline:attest_release(pin,body,deadline))
+        def validate_current(a,n,c):
+            fresh=dispatch.projection_loader()
+            if (fresh.generation!=projection.generation or fresh.revision!=projection.revision
+                    or resolve_projected_endpoint(fresh,a.alias)!=endpoint):return False
+            return validate_answer(a,n,c) is True
+        neo=broker.neo_factory()
+        try:
+            return complete_recovered_core_task(neo,store=store,attempt=attempt,terminal=terminal,
+                     token=token,projection=projection,validate_answer=validate_current,
+                     verify_slot_reconciled=verifier)
+        finally:neo.close()
+    return recover

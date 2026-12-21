@@ -135,6 +135,85 @@ class CoreWitnessedTerminalStore:
             witness_body={"authority_id":statement.authority_id,"nonce":statement.nonce,
                           "generation":statement.generation,"root":statement.root})
 
+    def recover_response(self,attempt,terminal):
+        """Recover exact terminal bytes from the current authenticated state.
+
+        Trusted reconciliation only: caller supplies the original independent
+        attempt and terminal observation. A missing record or unavailable
+        witness is HOLD, never proof of non-submission. This readback neither
+        authorizes dispatch/publication nor releases a physical slot. It does
+        not advance the witness, activate a capsule, or issue a receipt.
+        """
+        try:
+            request,_,_,_=self._binding(attempt,terminal)
+            with self._anchored_read() as (conn,_):
+                row=conn.execute("SELECT metadata_json FROM core_terminals WHERE request_key=?",
+                                 (request,)).fetchone()
+                if row is None or type(row[0]) is not str or len(row[0])>16384:
+                    raise AttemptDenied("terminal_recovery_unestablished")
+                saved=json.loads(row[0])
+                stamp=saved["persisted_at_ms"]
+                if type(stamp) is not int or not 0<stamp<=int(time.time()*1000)+2500:
+                    raise AttemptDenied("terminal_recovery_timestamp_invalid")
+                metadata=self._metadata(attempt,terminal,stamp)
+                if canonical(metadata).decode()!=row[0]:
+                    raise AttemptDenied("terminal_recovery_binding_mismatch")
+                return self._readback(conn,metadata)
+        except AttemptDenied:
+            raise
+        except Exception as exc:
+            raise AttemptDenied("terminal_recovery_unestablished") from exc
+
+    def recover_answer_candidate(self,attempt,terminal,*,projection,task_id,claim_id,agent_id):
+        """Validate a recovered final answer, never authorize Task publication.
+
+        Only a first-round direct answer is supported: a later round needs
+        independent validation of the preceding tool/decision history. The
+        caller must separately establish task ownership, live claim and
+        publication authority. No inference, tools, slot release or graph writes.
+        """
+        from .core_endpoint_harnesses import resolve_projected_endpoint
+        from .core_physical_broker import unique_fields
+        from .model_specific_chat_adapter import decode_decision
+        try:
+            if (not isinstance(attempt,CoreAttempt)
+                    or not all(type(v) is str and 1<=len(v)<=256 for v in (task_id,claim_id,agent_id))
+                    or (attempt.task_id,attempt.claim_id,attempt.agent_id)!=(task_id,claim_id,agent_id)
+                    or type(attempt.round) is not int or attempt.round!=1
+                    or type(attempt.projection_generation) is not int
+                    or attempt.projection_generation!=projection.generation
+                    or not isinstance(getattr(projection,"revision",None),str)
+                    or not 1<=len(projection.revision)<=256):
+                raise AttemptDenied("recovery_claim_or_round_mismatch")
+            endpoint=resolve_projected_endpoint(projection,attempt.alias)
+            if ((attempt.runtime_id,attempt.model_instance_id,attempt.artifact_fingerprint,
+                 attempt.provider_model,attempt.resource_group)!=(endpoint.runtime_id,endpoint.model_instance_id,
+                 endpoint.artifact_fingerprint,endpoint.policy.provider_model,endpoint.policy.resource_group)
+                    or terminal.finish_reason!="stop"):
+                raise AttemptDenied("recovery_endpoint_or_terminal_mismatch")
+            correlation="agentloop:"+hashlib.sha256(json.dumps(
+                [task_id,claim_id,agent_id,attempt.projection_generation],separators=(",",":")).encode()).hexdigest()
+            if attempt.correlation_id!=correlation:
+                raise AttemptDenied("recovery_correlation_mismatch")
+            raw=self.recover_response(attempt,terminal)
+            def nonfinite(_):
+                raise ValueError("nonfinite response")
+            payload=json.loads(raw,object_pairs_hook=unique_fields,parse_constant=nonfinite)
+            decision=decode_decision(payload,endpoint.policy.provider_model)
+            if decision.tool or decision.query or not decision.text.strip() or len(decision.text)>65536:
+                raise AttemptDenied("recovery_requires_final_direct_answer")
+            return {"status":"RECOVERED_ANSWER_CANDIDATE","task_id":task_id,"claim_id":claim_id,
+                    "agent_id":agent_id,"projection_generation":attempt.projection_generation,
+                    "observed_projection_revision":projection.revision,"correlation_id":correlation,
+                    "request_sha256":attempt.request_sha256,"physical_execution_id":terminal.execution_id,
+                    "response_sha256":terminal.response_sha256,"answer":decision.text,
+                    "answer_sha256":hashlib.sha256(decision.text.encode()).hexdigest(),
+                    "publication_authorized":False,"slot_release_authorized":False}
+        except AttemptDenied:
+            raise
+        except Exception as exc:
+            raise AttemptDenied("recovery_answer_unestablished") from exc
+
     def verify(self,attempt,receipt,terminal):
         try:
             if not isinstance(receipt,MobileTerminalPersistenceReceipt) or receipt.durable is not True:

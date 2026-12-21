@@ -52,7 +52,7 @@ def http_native(rig):
     transport=CoreNativeTransport(pins=pins,owner_key=owner.public_key(),attest=attest,
                                  credential=lambda _: "synthetic-test-token")
     rig.broker.upstream=transport
-    try:yield SimpleNamespace(state=state,requests=requests,phases=phases,transport=transport,pins=pins)
+    try:yield SimpleNamespace(state=state,requests=requests,phases=phases,transport=transport,pins=pins,owner=owner)
     finally:server.shutdown();server.server_close();worker.join()
 
 @pytest.mark.parametrize("rig",[(a,) for a in CORE_HARNESSES],indirect=True)

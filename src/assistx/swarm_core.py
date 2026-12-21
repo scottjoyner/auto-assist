@@ -961,13 +961,22 @@ def release_expired_task_leases(neo: Neo4jClient, now_ms: Optional[int] = None) 
             """
             MATCH (t:Task)
             WHERE t.status IN ['CLAIMED','RUNNING'] AND coalesce(t.lease_expires_at_ts, 0) < $now
-            SET t.status='READY',
+            SET t._stale_reap_write_lock = true
+            REMOVE t._stale_reap_write_lock
+            WITH t
+            WHERE t.status IN ['CLAIMED','RUNNING'] AND coalesce(t.lease_expires_at_ts, 0) < $now
+            WITH t, (coalesce(t.agent_loop_reserved,false) OR EXISTS {
+                MATCH (g:TraceGroup)-[:FOR_TASK]->(t) WHERE g.agent_loop_nonce IS NOT NULL
+            }) AS uncertain
+            SET t.status=CASE WHEN uncertain THEN 'REVIEW' ELSE 'READY' END,
                 t.claimed_by=null,
                 t.agent_session_id=null,
                 t.claim_id=null,
-                t.lease_released_reason='expired',
+                t.lease_released_reason=CASE WHEN uncertain THEN 'agent_loop_reconciliation_required' ELSE 'expired' END,
                 t.updated_at=datetime(),
                 t.updated_at_ts=timestamp()
+            FOREACH (_ IN CASE WHEN uncertain THEN [1] ELSE [] END |
+                SET t.stale_claim_retry_hold=true)
             RETURN count(t) AS released
             """,
             {"now": now},

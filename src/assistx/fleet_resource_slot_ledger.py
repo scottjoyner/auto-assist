@@ -105,7 +105,7 @@ class FencedSlotLedger:
         except (OSError, sqlite3.DatabaseError) as exc:
             raise SlotLeaseDenied("resource_ledger_unavailable") from exc
 
-    def _grant_and_slots(self, conn: sqlite3.Connection, now_ms: int) -> tuple[int, list[tuple]]:
+    def _grant_and_slots(self, conn: sqlite3.Connection, now_ms: int, *, advance_clock: bool = True) -> tuple[int, list[tuple]]:
         # Reject missing schema and unknown/mutated grant or slot layout.
         grant = conn.execute(
             "SELECT runtime_id,generation,capacity,owner_receipt_sha256,expires_at_ms,status,clock_highwater_ms "
@@ -131,10 +131,11 @@ class FencedSlotLedger:
             raise SlotLeaseDenied("resource_clock_rollback_or_corruption")
         # Persist maximum observed wall clock under BEGIN IMMEDIATE. A clock
         # rollback cannot silently resurrect a previously expired lease.
-        conn.execute(
-            "UPDATE resource_grant SET clock_highwater_ms=? WHERE id=1 AND clock_highwater_ms<?",
-            (now_ms, now_ms),
-        )
+        if advance_clock:
+            conn.execute(
+                "UPDATE resource_grant SET clock_highwater_ms=? WHERE id=1 AND clock_highwater_ms<?",
+                (now_ms, now_ms),
+            )
         slots = conn.execute(
             "SELECT slot,fence_epoch,token_sha256,task_id,claim_id,lease_expires_at_ms FROM resource_slot ORDER BY slot"
         ).fetchall()
@@ -160,6 +161,27 @@ class FencedSlotLedger:
             _, slots = self._grant_and_slots(conn, now)
             return tuple(row[0] for row in slots if row[2] is None and row[1] < MAX_EPOCH)
         return self._transact(apply)
+
+    def observe_released_epoch(self, slot: int, epoch: int) -> bool:
+        """Read-only exact-epoch empty-slot observation, NOT release authority.
+
+        A newer epoch, expired grant, rollback or unknown custody is denied.
+        No highwater advance; callers must independently establish quiescence
+        and lock/marker custody. An empty row alone proves no historical release.
+        """
+        if type(slot) is not int or not 0<=slot<self.capacity or type(epoch) is not int or not 1<=epoch<=MAX_EPOCH:
+            return False
+        conn=None
+        try:
+            conn=self._connection()
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            _,slots=self._grant_and_slots(conn,self._now(None),advance_clock=False)
+            return slots[slot]==(slot,epoch,None,None,None,0)
+        except Exception:
+            return False
+        finally:
+            if conn is not None:conn.close()
 
     @staticmethod
     def _now(now_ms: int | None) -> int:

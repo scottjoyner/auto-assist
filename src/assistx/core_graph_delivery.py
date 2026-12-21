@@ -50,6 +50,8 @@ RETURN p.generation AS generation, p.revision AS revision, p.status AS approval,
        w.generated_at_ts AS supply_time, t.status AS task_status,
        t.claim_id AS claim_id, t.claimed_by AS agent_id,
        t.execution_attempt AS execution_attempt, t.lease_expires_at_ts AS task_expiry,
+       t.owner_issuer AS owner_issuer, t.owner_subject AS owner_subject,
+       coalesce(t.stale_claim_retry_hold,false) AS retry_hold,
        datetime.realtime().epochMillis AS now_ms
 """
 _COMMIT = """
@@ -65,6 +67,10 @@ WHERE p.name='canonical' AND w.name='canonical' AND t.id=$task_id
   AND t.claim_id=$claim_id AND t.claimed_by=$agent_id
   AND t.execution_attempt > 0 AND t.lease_expires_at_ts > now
   AND t.status IN ['CLAIMED','RUNNING']
+  AND coalesce(t.stale_claim_retry_hold,false)=false
+  AND (NOT $recovery OR (t.owner_issuer=$recovery_owner_issuer
+       AND t.owner_subject=$recovery_owner_subject AND $recovery_expiry > now
+       AND $recovery_expiry <= t.lease_expires_at_ts))
   AND NOT EXISTS { MATCH (t)-[:EXECUTED_BY]->(r:AgentRun {completion_id:$completion_id}) }
 SET t.status='DONE', t.completed_by=$agent_id, t.result_summary=$summary,
     t.result_json=$result_json, t.completed_at=datetime(), t.completed_at_ts=now,
@@ -96,6 +102,7 @@ UNWIND memories AS m
 WITH t,r,m
 WHERE t.status='DONE' AND t.claim_id=$claim_id AND t.completed_by=$agent_id
   AND t.result_json=$result_json AND t.result_summary=$summary
+  AND (NOT $recovery OR (t.owner_issuer=$recovery_owner_issuer AND t.owner_subject=$recovery_owner_subject))
   AND r.id=$run_id AND r.task_id=$task_id AND r.agent=$agent_id
   AND r.claim_id=$claim_id AND r.status='DONE'
   AND r.result_json=$result_json AND r.summary=$summary
@@ -130,6 +137,13 @@ def _state_valid(s,params):
     now=s.get("now_ms")
     if not _positive(now):
         return False
+    if s.get("retry_hold",False) is not False:
+        return False
+    if params.get("recovery") and (s.get("owner_issuer")!=params["recovery_owner_issuer"]
+            or s.get("owner_subject")!=params["recovery_owner_subject"]
+            or not _positive(s.get("task_expiry"))
+            or not now<params["recovery_expiry"]<=s["task_expiry"]):
+        return False
     return (all(_positive(s.get(k)) for k in ("generation","supply_generation","supply_slots","approval_expiry","supply_time","execution_attempt","task_expiry"))
             and s["generation"]==s["supply_generation"]==params["generation"]
             and s["revision"]==params["revision"] and s["approval"]=="approved"
@@ -141,6 +155,12 @@ def _state_valid(s,params):
             and s["task_status"] in ("CLAIMED","RUNNING"))
 
 def complete_core_task(neo, *, task_id, agent_id, claim_id, projection, result):
+    if isinstance(result,dict) and ("recovered_response" in result or "recovery_evidence" in result):
+        raise ValueError("recovered response requires independent recovery entrypoint")
+    return _complete_core_task(neo,task_id=task_id,agent_id=agent_id,claim_id=claim_id,projection=projection,result=result)
+
+
+def _complete_core_task(neo, *, task_id, agent_id, claim_id, projection, result, recovery=None):
     """Commit once; confirm a lost acknowledgement only by exact readback."""
     from .core_endpoint_harnesses import resolve_projected_endpoint
     if not all(isinstance(x,str) and 1<=len(x)<=256 for x in (task_id,agent_id,claim_id)):
@@ -167,6 +187,10 @@ def complete_core_task(neo, *, task_id, agent_id, claim_id, projection, result):
                 summary=content[:1000],result_json=json.dumps(bound,allow_nan=False),
                 memory_json=json.dumps({"result":bound,"status":"DONE"},allow_nan=False),
                 completion_id=f"safe-fleet/complete/{task_id}/{claim_id}",run_id=uuid.uuid4().hex,memory_id=uuid.uuid4().hex)
+    params.update(recovery=recovery is not None,
+                  recovery_owner_issuer=recovery["owner_issuer"] if recovery else "",
+                  recovery_owner_subject=recovery["owner_subject"] if recovery else "",
+                  recovery_expiry=recovery["expiry"] if recovery else 0)
     commit_attempted=False
     try:
         with neo._session() as session:
@@ -202,3 +226,54 @@ def complete_core_task(neo, *, task_id, agent_id, claim_id, projection, result):
             if confirmed is not None:
                 return confirmed
         raise
+
+
+def complete_recovered_core_task(neo, *, store, attempt, terminal, token, projection,
+                                 validate_answer, verify_slot_reconciled):
+    """Trusted opt-in composition; never reopen an expired or held Task.
+
+    Both callbacks must be independently owned, read-only verifiers returning
+    literal True for the exact attempt/terminal/candidate. No default verifier,
+    credential issuer, slot release, or new inference is provided. The existing
+    graph transaction rechecks owner, lease, projection and supply under locks.
+    """
+    from .core_witnessed_terminal import CoreWitnessedTerminalStore
+    from .core_physical_broker import CoreAttempt,digest
+    from .core_endpoint_harnesses import resolve_projected_endpoint
+    from .owner_identity import canonical_identity
+    from .inference_attempt_ledger import AttemptDenied
+    if (type(store) is not CoreWitnessedTerminalStore or not isinstance(attempt,CoreAttempt)
+            or not callable(validate_answer) or not callable(verify_slot_reconciled)):
+        raise AttemptDenied("independent recovery authority required")
+    claims=store.authority.verifier.decode(token,audience="assistx-executor")
+    owner=canonical_identity(claims)
+    if (any(claims.get(k)!=getattr(attempt,k) for k in ("task_id","claim_id","agent_id","projection_generation"))
+            or not isinstance(claims.get("scopes"),list) or "complete" not in claims["scopes"]
+            or not isinstance(claims.get("allowed_model_aliases"),list) or attempt.alias not in claims["allowed_model_aliases"]
+            or type(claims.get("exp")) is not int
+            or attempt.stable_request_id!="core-round:"+digest("core-round-v1",[owner,attempt.task_id,attempt.round])
+            or attempt.attempt_id!=digest("core-attempt-v1",[owner,attempt.task_id,attempt.claim_id,
+                          attempt.projection_generation,attempt.correlation_id,attempt.round])):
+        raise AttemptDenied("recovery publication scope mismatch")
+    candidate=store.recover_answer_candidate(attempt,terminal,projection=projection,task_id=attempt.task_id,
+                   claim_id=attempt.claim_id,agent_id=attempt.agent_id)
+    # Give each verifier a detached copy. Neither can substitute the result
+    # being committed by mutating the candidate dictionary.
+    if validate_answer(attempt,terminal,dict(candidate)) is not True:
+        raise AttemptDenied("independent answer validation required")
+    if verify_slot_reconciled(attempt,terminal,dict(candidate)) is not True:
+        raise AttemptDenied("independent slot reconciliation required")
+    if store.authority.verifier.decode(token,audience="assistx-executor")!=claims:
+        raise AttemptDenied("recovery credential changed")
+    if store.recover_answer_candidate(attempt,terminal,projection=projection,task_id=attempt.task_id,
+                   claim_id=attempt.claim_id,agent_id=attempt.agent_id)!=candidate:
+        raise AttemptDenied("recovery evidence changed")
+    ep=resolve_projected_endpoint(projection,attempt.alias)
+    result=dict(model=ep.alias,provider_model=ep.policy.provider_model,node_id=ep.policy.node_id,
+                runtime_instance_id=ep.runtime_id,model_instance_id=ep.model_instance_id,
+                artifact_fingerprint=ep.artifact_fingerprint,execution_path="claim_bound_core_harness",
+                content=candidate["answer"],content_sha256=candidate["answer_sha256"],exit_code=0,harness_rounds=1,
+                recovered_response=True,recovery_evidence={k:candidate[k] for k in
+                    ("correlation_id","request_sha256","physical_execution_id","response_sha256","answer_sha256")})
+    return _complete_core_task(neo,task_id=attempt.task_id,agent_id=attempt.agent_id,claim_id=attempt.claim_id,
+              projection=projection,result=result,recovery={**owner,"expiry":claims["exp"]*1000})

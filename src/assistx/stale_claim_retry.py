@@ -31,21 +31,24 @@ WHERE toUpper(coalesce(t.status, '')) IN ['CLAIMED','RUNNING','CLAIMED_PASSIVE']
 WITH t, ($signal_limit > 0 AND t.kind = 'signal_request'
          AND t.status IN ['CLAIMED','RUNNING']
          AND t.lease_expires_at_ts IS NOT NULL AND t.lease_expires_at_ts < timestamp()
-         AND coalesce(t.execution_attempt,0) >= $signal_limit) AS exhausted
-SET t.status = CASE WHEN exhausted THEN 'REVIEW' ELSE 'READY' END,
+         AND coalesce(t.execution_attempt,0) >= $signal_limit) AS exhausted,
+     (coalesce(t.agent_loop_reserved,false) OR EXISTS {
+       MATCH (g:TraceGroup)-[:FOR_TASK]->(t) WHERE g.agent_loop_nonce IS NOT NULL
+     }) AS uncertain
+SET t.status = CASE WHEN exhausted OR uncertain THEN 'REVIEW' ELSE 'READY' END,
     t.claimed_by = null, t.claimed_at_ts = null,
     t.lease_expires_at_ts = null, t.last_heartbeat_ts = null,
-    t.last_passive_claim_result = CASE WHEN exhausted THEN 'expired_retry_budget_exhausted' ELSE 'expired_stale_reaped' END
-FOREACH (_ IN CASE WHEN exhausted THEN [1] ELSE [] END |
+    t.last_passive_claim_result = CASE WHEN uncertain THEN 'expired_agent_loop_reconciliation_required' WHEN exhausted THEN 'expired_retry_budget_exhausted' ELSE 'expired_stale_reaped' END
+FOREACH (_ IN CASE WHEN exhausted OR uncertain THEN [1] ELSE [] END |
     SET t.stale_claim_retry_hold = true,
         t.dead_lettered = true,
-        t.dead_letter_reason = 'stale_claim_retry_budget_exhausted',
+        t.dead_letter_reason = CASE WHEN uncertain THEN 'agent_loop_reconciliation_required' ELSE 'stale_claim_retry_budget_exhausted' END,
         t.dead_lettered_by = 'stale-claim-reaper',
         t.dead_lettered_at = datetime(), t.dead_lettered_at_ts = timestamp(),
         t.updated_at = datetime(), t.updated_at_ts = timestamp())
 REMOVE t.passive_claim_id,t.passive_claim_agent_id,t.passive_claim_lease_id,
        t.passive_claim_mode,t.passive_claimed_at,t.passive_claimed_at_ts,t.passive_claim_expires_at_ts
-RETURN count(t) AS reaped, sum(CASE WHEN exhausted THEN 1 ELSE 0 END) AS retry_held
+RETURN count(t) AS reaped, sum(CASE WHEN exhausted OR uncertain THEN 1 ELSE 0 END) AS retry_held
 """
 
 

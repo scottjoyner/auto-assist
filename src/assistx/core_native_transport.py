@@ -172,3 +172,74 @@ class CoreNativeTransport:
         return MobileTerminalObservation(execution_id,lease.runtime_id,lease.generation,
                  pin.artifact_fingerprint,lease.slot,lease.epoch,slot["lease_token_sha256"],
                  sha(raw),finish,True),raw
+
+
+_SLOT_RECONCILIATION_DOMAIN=b"assistx-core-slot-reconciliation-v1\0"
+
+
+class CoreSlotReconciliationVerifier:
+    """Read-only gate for recovered publication, not a slot release operation.
+
+    Only a resource owner's independently verified fresh attestation of this
+    exact execution's release/quiescence can supplement the local observation.
+    The signer must consult authoritative runtime and release evidence, not
+    simply sign the supplied challenge. Never create a lock or remove a marker.
+    Conservative same-epoch policy: a successor epoch stays unverified.
+    """
+    def __init__(self,*,ledger,marker_directory,terminal_store,owner_key,attest):
+        from pathlib import Path
+        from .fleet_resource_slot_ledger import FencedSlotLedger
+        from .core_witnessed_terminal import CoreWitnessedTerminalStore
+        if (not isinstance(ledger,FencedSlotLedger)
+                or type(terminal_store) is not CoreWitnessedTerminalStore
+                or not isinstance(owner_key,Ed25519PublicKey) or not callable(attest)):
+            raise CoreBrokerHold("independent reconciliation dependencies required")
+        raw=lambda k:k.public_bytes_raw()
+        if raw(owner_key) in (raw(terminal_store.authority._witness_key),raw(terminal_store.authority.verifier.public_key)):
+            raise CoreBrokerHold("independent physical owner key required")
+        self.ledger=ledger;self.root=Path(marker_directory);self.store=terminal_store
+        self.owner_key=owner_key;self.attest=attest
+
+    def __call__(self,attempt,terminal,candidate):
+        import os,stat,fcntl
+        dir_fd=lock_fd=None
+        try:
+            start=time.monotonic();deadline=start+2
+            if (not isinstance(attempt,CoreAttempt) or not isinstance(terminal,MobileTerminalObservation)
+                    or type(candidate) is not dict or terminal.terminal is not True
+                    or (attempt.runtime_id,terminal.runtime_id,terminal.runtime_generation)!=(self.ledger.runtime_id,self.ledger.runtime_id,self.ledger.generation)
+                    or any(candidate.get(k)!=getattr(attempt,k) for k in ("task_id","claim_id","agent_id","correlation_id","request_sha256"))
+                    or candidate.get("physical_execution_id")!=terminal.execution_id
+                    or candidate.get("response_sha256")!=terminal.response_sha256):return False
+            if sha(self.store.recover_response(attempt,terminal))!=terminal.response_sha256:return False
+            if not self.root.is_absolute() or self.root.resolve(strict=True)!=self.root:return False
+            dir_fd=os.open(self.root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+            directory=os.fstat(dir_fd)
+            if directory.st_uid!=os.geteuid() or directory.st_mode&0o077:return False
+            prefix=sha(self.ledger.runtime_id.encode());lock=f"{prefix}.slot-{terminal.slot}.lock";marker=f"{prefix}.slot-{terminal.slot}.inflight"
+            lock_fd=os.open(lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=dir_fd)
+            fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            def clean():
+                ls=os.fstat(lock_fd);lp=os.stat(lock,dir_fd=dir_fd,follow_symlinks=False);dp=os.stat(self.root,follow_symlinks=False)
+                if (not stat.S_ISREG(ls.st_mode) or ls.st_uid!=os.geteuid() or ls.st_mode&0o077 or ls.st_nlink!=1
+                        or (ls.st_dev,ls.st_ino)!=(lp.st_dev,lp.st_ino)
+                        or (directory.st_dev,directory.st_ino)!=(dp.st_dev,dp.st_ino)
+                        or dp.st_uid!=os.geteuid() or dp.st_mode&0o077):return False
+                try:os.stat(marker,dir_fd=dir_fd,follow_symlinks=False);return False
+                except FileNotFoundError:pass
+                return self.ledger.observe_released_epoch(terminal.slot,terminal.epoch)
+            if not clean() or time.monotonic()>=deadline:return False
+            expected={"schema":"core-slot-reconciliation-v1","challenge":secrets.token_hex(32),
+                      "attempt_sha256":sha(canonical(asdict(attempt))),"terminal_sha256":sha(canonical(asdict(terminal))),
+                      "resource_owner_receipt_sha256":self.ledger.owner_receipt_sha256,
+                      "slot_released":True,"execution_quiescent":True,"exclusive_runtime":True}
+            wire=canonical(expected)
+            body,sig=self.attest(json.loads(wire),deadline)
+            if type(body) is not dict or canonical(body)!=wire or type(sig) is not bytes or len(sig)!=64:return False
+            self.owner_key.verify(sig,_SLOT_RECONCILIATION_DOMAIN+wire)
+            return time.monotonic()<deadline and clean() and time.monotonic()<deadline
+        except Exception:
+            return False
+        finally:
+            if lock_fd is not None:os.close(lock_fd)
+            if dir_fd is not None:os.close(dir_fd)

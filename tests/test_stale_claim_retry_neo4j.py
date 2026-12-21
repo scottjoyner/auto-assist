@@ -50,3 +50,29 @@ def test_real_retry_boundary(graph, monkeypatch):
                     'other':('READY',False,99),'passive':('READY',False,99)}
     result=reap_stale_claims(graph)
     assert result['reaped']==0 and result['retry_held']==0
+
+
+def test_reserved_loop_expiry(graph, monkeypatch):
+    from contextlib import nullcontext
+    from assistx.swarm_core import release_expired_task_leases
+    monkeypatch.setenv('ASSISTX_STALE_SIGNAL_MAX_ATTEMPTS','0')
+    graph.run("""
+    UNWIND ['marked','legacy','ordinary'] AS id
+    CREATE (t:Task {id:id, status:'RUNNING', lease_expires_at_ts:1,
+                    stale_retry_fixture:true, agent_loop_reserved:id='marked'})
+    FOREACH (_ IN CASE WHEN id='legacy' THEN [1] ELSE [] END |
+      CREATE (:TraceGroup {agent_loop_nonce:'historical-fixture', stale_retry_fixture:true})-[:FOR_TASK]->(t))
+    """).consume()
+    try:
+        result=reap_stale_claims(graph)
+        assert result['reaped']==3 and result['retry_held']==2
+        def states():
+            return {r['id']:(r['status'],r['held']) for r in graph.run("MATCH (t:Task {stale_retry_fixture:true}) RETURN t.id AS id,t.status AS status,coalesce(t.stale_claim_retry_hold,false) AS held")}
+        assert states()=={'marked':('REVIEW',True),'legacy':('REVIEW',True),'ordinary':('READY',False)}
+        graph.run("MATCH (t:Task {stale_retry_fixture:true}) SET t.status='RUNNING',t.lease_expires_at_ts=1 REMOVE t.stale_claim_retry_hold").consume()
+        class Neo:
+            def _session(self): return nullcontext(graph)
+        assert release_expired_task_leases(Neo(),now_ms=2)==3
+        assert states()=={'marked':('REVIEW',True),'legacy':('REVIEW',True),'ordinary':('READY',False)}
+    finally:
+        graph.run("MATCH (g:TraceGroup {stale_retry_fixture:true}) DETACH DELETE g").consume()

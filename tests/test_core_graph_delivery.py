@@ -333,3 +333,114 @@ def test_real_graph_lost_ack_duplicate_relationship_stays_uncertain(seeded_neo4j
         assert dict(row) == {"status":"DONE", "runs":1, "memories":1,
                              "run_edges":2 if duplicate == "run" else 1,
                              "memory_edges":2 if duplicate == "memory" else 1}
+
+
+# Exercise the recovery composition against a genuinely witnessed, encrypted
+# local fixture response and the existing transaction test double. No graph
+# or physical effect is available to the recovery function itself.
+from test_core_physical_broker import rig  # noqa: F401
+from test_core_witnessed_terminal import terminal_store  # noqa: F401
+
+
+def test_recovered_publication_requires_independent_checks_and_live_owner(rig,terminal_store):
+    from assistx.inference_attempt_ledger import AttemptDenied
+    t=terminal_store;rig.invoke();attempt,_,terminal,_=t.records[0]
+    p=rig.projection;p.revision="fixture-revision";p.total_slots=1
+    token=rig.signer.encode(rig.claims)
+    _,_,state=case();state.update(claim_id=attempt.claim_id,agent_id=attempt.agent_id,
+        owner_issuer=rig.claims['owner_issuer'],owner_subject=rig.claims['owner_subject'],
+        task_expiry=rig.claims['exp']*1000+1000,retry_hold=False)
+    before=t.authority.path.read_bytes();generation=t.witness.generation;events=list(rig.events)
+    def invoke(tx,**changes):
+        kw=dict(store=t.store,attempt=attempt,terminal=terminal,token=token,projection=p,
+                validate_answer=lambda a,n,c:c['answer']=='ok',verify_slot_reconciled=lambda *_:True)
+        return m.complete_recovered_core_task(neo_for(tx),**{**kw,**changes})
+    for check in ('validate_answer','verify_slot_reconciled'):
+        for denied in (None,lambda *_:False,lambda *_:1):
+            tx=Tx(state)
+            with pytest.raises(AttemptDenied):invoke(tx,**{check:denied})
+            assert tx.calls==[]
+    for patch in ({'owner_subject':'other'},{'owner_issuer':'other'},{'retry_hold':True},
+                  {'task_status':'REVIEW'},{'task_expiry':1},{'task_expiry':rig.claims['exp']*1000-1},
+                  {'claim_id':'other'},{'revision':'changed'}):
+        tx=Tx({**state,**patch});assert invoke(tx) is None and tx.commits==0
+        assert m._COMMIT not in [q for q,_ in tx.calls]
+    bad_token=rig.signer.encode({**rig.claims,'scopes':['inference']})
+    tx=Tx(state)
+    with pytest.raises(AttemptDenied):invoke(tx,token=bad_token)
+    assert not tx.calls
+    def mutate(a,n,c):
+        c['answer']='substituted';return True
+    tx=Tx(state);assert invoke(tx,validate_answer=mutate)['status']=='DONE'
+    params=tx.calls[-1][1];result=json.loads(params['result_json'])
+    assert result['content']=='ok' and result['recovered_response'] is True
+    assert result['recovery_evidence']['response_sha256']==terminal.response_sha256
+    assert result['recovery_evidence']['physical_execution_id']==terminal.execution_id
+    assert params['recovery'] is True and tx.commits==1
+    assert t.authority.path.read_bytes()==before and t.witness.generation==generation and rig.events==events
+
+
+def test_real_recovered_publication_races(rig,terminal_store):
+    """Actual Neo4j locks; synthetic terminal and independent verifier fixtures."""
+    import os,threading
+    from neo4j import GraphDatabase
+    uri=os.environ.get('ASSISTX_NATIVE_TEST_NEO4J_URI','')
+    password=os.environ.get('ASSISTX_NATIVE_TEST_NEO4J_PASSWORD','')
+    if os.environ.get('ASSISTX_NATIVE_DISPOSABLE_GRAPH')!='1' or not uri.startswith('bolt://127.0.0.1:') or not password:
+        pytest.skip('explicit disposable loopback graph required')
+    with GraphDatabase.driver(uri,auth=('neo4j',password),connection_timeout=2,max_transaction_retry_time=0) as driver:
+        def session():return driver.session(database='neo4j')
+        neo=SimpleNamespace(_session=session)
+        with session() as s:
+            assert s.run('MATCH (n) RETURN count(n) AS n').single(strict=True)['n']==0
+        t=terminal_store;rig.invoke();attempt,_,terminal,_=t.records[0]
+        p=rig.projection;p.revision='race-fixture';p.total_slots=1
+        token=rig.signer.encode(rig.claims)
+        now=int(time.time()*1000);expiry=rig.claims['exp']*1000+1000
+        with session() as s:
+            s.run("CREATE (:FleetProjectionState {name:'canonical',generation:$g,revision:$rev,status:'approved',expires_at_ts:$exp,owner_approval_receipt_sha256:$pin}),(:WorkSupplyState {name:'canonical',projection_generation:$g,total_slots:1,generated_at_ts:$now}),(:Task {id:$task,status:'RUNNING',claim_id:$claim,claimed_by:$agent,owner_issuer:$issuer,owner_subject:$owner,execution_attempt:1,lease_expires_at_ts:$lease,agent_loop_reserved:true})",g=p.generation,rev=p.revision,exp=p.expires_at_ms,pin='a'*64,now=now,task=attempt.task_id,claim=attempt.claim_id,agent=attempt.agent_id,issuer=rig.claims['owner_issuer'],owner=rig.claims['owner_subject'],lease=expiry).consume()
+        def publish():
+            return m.complete_recovered_core_task(neo,store=t.store,attempt=attempt,terminal=terminal,token=token,projection=p,validate_answer=lambda a,n,c:c['answer']=='ok',verify_slot_reconciled=lambda *_:True)
+        def state():
+            with session() as s:
+                return dict(s.run("MATCH (t:Task {id:$task}) OPTIONAL MATCH (t)-[:EXECUTED_BY]->(r:AgentRun) OPTIONAL MATCH (t)-[:RELATED_MEMORY]->(m:MemoryItem) RETURN t.status AS status,count(DISTINCT r) AS runs,count(DISTINCT m) AS memories",task=attempt.task_id).single(strict=True))
+        def writer_wins(query,reset):
+            started=threading.Event();finished=threading.Event();out=[]
+            def worker():
+                started.set()
+                try:out.append(publish())
+                except BaseException as e:out.append(e)
+                finally:finished.set()
+            with session() as s:
+                with s.begin_transaction(timeout=10) as tx:
+                    tx.run(query,task=attempt.task_id).consume()
+                    th=threading.Thread(target=worker,daemon=True);th.start()
+                    assert started.wait(2) and not finished.wait(.3)
+                    tx.commit()
+                th.join(12);assert not th.is_alive() and out==[None],repr(out)
+                assert state()['runs']==state()['memories']==0
+                s.run(reset,task=attempt.task_id,owner=rig.claims['owner_subject'],expiry=expiry).consume()
+        writer_wins("MATCH (t:Task {id:$task}) SET t.owner_subject='other'","MATCH (t:Task {id:$task}) SET t.owner_subject=$owner")
+        writer_wins("MATCH (t:Task {id:$task}) SET t.lease_expires_at_ts=1,t.status='REVIEW',t.stale_claim_retry_hold=true","MATCH (t:Task {id:$task}) SET t.lease_expires_at_ts=$expiry,t.status='RUNNING',t.stale_claim_retry_hold=false")
+        writer_wins("MATCH (p:FleetProjectionState {name:'canonical'}) SET p.status='revoked'","MATCH (p:FleetProjectionState {name:'canonical'}) SET p.status='approved'")
+        # Publish simultaneously; the task lock permits one graph commit.
+        barrier=threading.Barrier(2);out=[]
+        def compete():
+            try:barrier.wait(3);out.append(publish())
+            except BaseException as e:out.append(e)
+        before=t.authority.path.read_bytes();generation=t.witness.generation;events=list(rig.events)
+        threads=[threading.Thread(target=compete,daemon=True) for _ in range(2)]
+        for th in threads:th.start()
+        for th in threads:th.join(12)
+        assert all(not th.is_alive() for th in threads) and len(out)==2 and sum(isinstance(x,dict) for x in out)==1 and sum(x is None for x in out)==1,repr(out)
+        assert state()==dict(status='DONE',runs=1,memories=1)
+        assert publish() is None
+        assert t.authority.path.read_bytes()==before and t.witness.generation==generation and rig.events==events
+
+
+@pytest.mark.parametrize("extra",[{"recovered_response":True},{"recovered_response":False},{"recovery_evidence":{}}])
+def test_ordinary_publication_rejects_recovery_metadata(extra):
+    p,r,s=case();tx=Tx(s)
+    with pytest.raises(ValueError,match="independent recovery entrypoint"):
+        complete(tx,p,{**r,**extra})
+    assert not tx.calls and tx.commits==0
