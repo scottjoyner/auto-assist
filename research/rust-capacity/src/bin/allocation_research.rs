@@ -998,3 +998,21 @@ mod tests {
             bad_cache_affinity,
         ] {
             assert!(validate_request_contract(&input).is_err());
+        }
+    }
+
+    #[test]
+    fn native_input_contract_accepts_typed_string_fleet_records() {
+        let input = json!({
+            "tasks": [{
+                "id":"t","status":"READY","required_capabilities":["gpu"],
+                "payload":{"kv_cache":{"affinity_node_id":"xwing"}}
+            }],
+            "nodes": [{
+                "hostname":"xwing","capabilities":["gpu"],"loaded_models":["model-a"]
+            }],
+            "value_matrix": {"entries":[{"node_id":"xwing","model_id":"model-a"}]}
+        });
+        assert!(validate_request_contract(&input).is_ok());
+    }
+}
