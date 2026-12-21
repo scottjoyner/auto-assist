@@ -3,7 +3,7 @@
 //! It does not dispatch tasks or authorize execution.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 fn active(node: &Value) -> bool {
     node["online"].as_bool() == Some(true)
@@ -58,12 +58,6 @@ pub fn normalize(v: &Value) -> Result<Value, String> {
         }
         rejected_nodes += 1;
     }
-    // Repeated IDs remain excluded even when later observations are valid.
-    for id in seen_nodes.iter() {
-        if nodes.iter().filter(|n| n["id"].as_str() == Some(id.as_str())).count() > 1 {
-            accepted_nodes.remove(id);
-        }
-    }
     let mut accepted_models = BTreeMap::<(String, String), f64>::new();
     let mut rejected_models = 0_usize;
     let mut duplicate_models = 0_usize;
@@ -90,12 +84,6 @@ pub fn normalize(v: &Value) -> Result<Value, String> {
         }
         rejected_models += 1;
     }
-    for key in seen_models.iter() {
-        if entries.iter().filter(|e| e["node_id"].as_str() == Some(&key.0)
-            && e["model_id"].as_str() == Some(&key.1)).count() > 1 {
-            accepted_models.remove(key);
-        }
-    }
     let slots = accepted_nodes.values().try_fold(0_i64, |acc, n|
         acc.checked_add(*n).ok_or("capacity overflow"))?;
     let tps: f64 = accepted_models.values().sum();
@@ -117,9 +105,14 @@ pub fn normalize(v: &Value) -> Result<Value, String> {
 fn main() {
     let stdin = io::stdin();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    for line in stdin.lock().lines() {
-        let line = match line { Ok(x) if x.len() <= 1_048_576 => x, _ => std::process::exit(2) };
-        let v: Value = match serde_json::from_str(&line) { Ok(x) => x, Err(_) => std::process::exit(2) };
+    let mut input = stdin.lock();
+    loop {
+        let mut line = Vec::new();
+        let n = match (&mut input).take(1_048_577).read_until(b'\n', &mut line) {
+            Ok(n) if n <= 1_048_576 => n, _ => std::process::exit(2)
+        };
+        if n == 0 { break; }
+        let v: Value = match serde_json::from_slice(&line) { Ok(x) => x, Err(_) => std::process::exit(2) };
         let result = match normalize(&v) { Ok(x) => x, Err(_) => std::process::exit(2) };
         if writeln!(stdout, "{result}").is_err() { std::process::exit(2); }
     }
@@ -146,5 +139,7 @@ mod tests {
     #[test] fn missing_clock() { let mut v=sample(); v.as_object_mut().unwrap().remove("observed_at_unix_ms"); assert!(normalize(&v).is_err()); }
     #[test] fn invalid_age() { let mut v=sample(); v["max_age_ms"]=json!(0); assert!(normalize(&v).is_err()); }
     #[test] fn extreme_negative_timestamp() { let mut v=sample(); v["nodes"][0]["observed_at_unix_ms"]=json!(i64::MIN); assert_eq!(normalize(&v).unwrap()["eligible_slots"],0); }
+    #[test] fn triple_duplicate_node() { let mut v=sample(); let n=v["nodes"][0].clone(); v["nodes"].as_array_mut().unwrap().extend([n.clone(),n]); assert_eq!(normalize(&v).unwrap()["eligible_slots"],0); }
+    #[test] fn triple_duplicate_model() { let mut v=sample(); let n=v["value_matrix"]["entries"][0].clone(); v["value_matrix"]["entries"].as_array_mut().unwrap().extend([n.clone(),n]); assert_eq!(normalize(&v).unwrap()["verified_loaded_tps"],0.0); }
     #[test] fn idempotent() { let v=sample(); assert_eq!(normalize(&v).unwrap(),normalize(&v).unwrap()); }
 }
