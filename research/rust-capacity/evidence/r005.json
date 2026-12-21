@@ -1,0 +1,28 @@
+{
+  "phase": "R005",
+  "date": "2026-12-21",
+  "host": "xwing",
+  "commit_under_test": "d4e36281366a8fc89513c4dad840d2a5ae452edf",
+  "toolchain": "rustc 1.96.0",
+  "build": "cargo build --offline --locked --release --bin capacity_guard -j 1",
+  "test": "cargo test --offline --locked --bin capacity_guard -j 1",
+  "tests_passed": 15,
+  "tests_failed": 0,
+  "release_build_seconds": 0.98,
+  "binary_sha256": "2bfa58fad587d4c568c75cbaf46d3ba36a4e0b67e723a7574cb9b34ae9b33aba",
+  "smoke": {
+    "admission_authorized": false,
+    "advisory_only": true,
+    "eligible_slots": 2,
+    "verified_loaded_tps": 12,
+    "force_kill": false
+  },
+  "scope": "research-only offline advisory capacity guard; not deployed",
+  "limitations": [
+    "Not integrated into AssistX production",
+    "15 unit tests are not a security audit",
+    "No property fuzzing or concurrency tests",
+    "No live admission authority",
+    "No independent clean-room build"
+  ]
+}
