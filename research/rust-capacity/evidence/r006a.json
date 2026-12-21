@@ -1,0 +1,40 @@
+{
+  "schema": "assistx.r006a.native-qualification.v1",
+  "observed_at": "2026-12-21",
+  "host": "xwing",
+  "source_repository": "scottjoyner/auto-assist",
+  "source_branch": "research/rust-migration-r001-capacity-20261221",
+  "source_commit": "62dcd79420661f3f29d0d8720170ab2427200ee8",
+  "source_git_blob": "947f8b8ae042f5d50c34e3efc79e7b95aed25948",
+  "local_source_sha256": "9f682e9617de7e2ebd45e209affa750ce98cc154baf774d305a8a4b36cb2088d",
+  "rustc": "1.96.0",
+  "cargo": "1.96.0",
+  "build_mode": "offline locked single job",
+  "tests": {
+    "passed": 17,
+    "failed": 0
+  },
+  "release_build": {
+    "status": "PASS",
+    "seconds": 2.25
+  },
+  "oversized_input_1048577_bytes": {
+    "status": "REJECTED_AS_EXPECTED"
+  },
+  "prior_capacity_replay": {
+    "cases": 264,
+    "parity": 264,
+    "mismatches": [],
+    "deterministic": true,
+    "negative_controls": "4/4",
+    "advisory_violations": []
+  },
+  "release_binary_sha256": "6e8c8f4fb95639e92db1b90ef7a80712f51ad81e3f3470ff1b81c3f08281a363",
+  "cargo_lock_sha256": "a669a30a7385588c34a59989b74a23579a69dd823021150528151b70336bd668",
+  "resource_after": {
+    "mem_available_kib": 6808236,
+    "swap_free_kib": 27884428
+  },
+  "production_deployment": false,
+  "scope": "research-only advisory capacity normalization; no production integration or live admission authority"
+}
