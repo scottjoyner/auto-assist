@@ -49,7 +49,7 @@ pub fn normalize(v: &Value) -> Result<Value, String> {
             continue;
         }
         let ts = node["observed_at_unix_ms"].as_i64();
-        let fresh = ts.is_some_and(|t| t <= now && now - t <= max_age);
+        let fresh = ts.is_some_and(|t| t <= now && now.checked_sub(t).is_some_and(|age| age <= max_age));
         if active(node) && fresh {
             if let Some(slots) = positive_int(&node["max_concurrent"], 4096) {
                 accepted_nodes.insert(id, slots);
@@ -79,7 +79,7 @@ pub fn normalize(v: &Value) -> Result<Value, String> {
             continue;
         }
         let ts = entry["observed_at_unix_ms"].as_i64();
-        let fresh = ts.is_some_and(|t| t <= now && now - t <= max_age);
+        let fresh = ts.is_some_and(|t| t <= now && now.checked_sub(t).is_some_and(|age| age <= max_age));
         if fresh && entry["loaded"].as_bool() == Some(true)
             && entry["online"].as_bool() == Some(true)
             && accepted_nodes.contains_key(&key.0) {
@@ -145,5 +145,6 @@ mod tests {
     #[test] fn unknown_model_node() { let mut v=sample(); v["value_matrix"]["entries"][0]["node_id"]=json!("b"); assert_eq!(normalize(&v).unwrap()["verified_loaded_tps"],0.0); }
     #[test] fn missing_clock() { let mut v=sample(); v.as_object_mut().unwrap().remove("observed_at_unix_ms"); assert!(normalize(&v).is_err()); }
     #[test] fn invalid_age() { let mut v=sample(); v["max_age_ms"]=json!(0); assert!(normalize(&v).is_err()); }
+    #[test] fn extreme_negative_timestamp() { let mut v=sample(); v["nodes"][0]["observed_at_unix_ms"]=json!(i64::MIN); assert_eq!(normalize(&v).unwrap()["eligible_slots"],0); }
     #[test] fn idempotent() { let v=sample(); assert_eq!(normalize(&v).unwrap(),normalize(&v).unwrap()); }
 }
