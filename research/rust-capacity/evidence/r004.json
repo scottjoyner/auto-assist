@@ -1,0 +1,61 @@
+{
+  "phase": "R004",
+  "date": "2026-12-21",
+  "host": "xwing",
+  "workspace": "/media/scott/data/assistx-r004.NBIBNAa4",
+  "base_commit": "03bdc0448a2b22252f264385f3cd58d1e7d98173",
+  "toolchain": "rustc 1.96.0",
+  "serde_json": "1.0.149",
+  "cargo_lock_sha256": "a669a30a7385588c34a59989b74a23579a69dd823021150528151b70336bd668",
+  "fixture_sha256": "7b46071f144491154b90da2bbd05729afa59dc6c364fdfeef29a59fa9ceaf8ef",
+  "binary_sha256": "db9d58c3cdac5099216a5fc00e67d5da087d8d397a82d6afec61c6e17021fab6",
+  "binary_bytes": 685144,
+  "build_seconds": 4.67,
+  "locked_replay": {
+    "cases": 264,
+    "parity": 264,
+    "deterministic": true,
+    "negative_controls": "4/4",
+    "advisory_violations": []
+  },
+  "benchmark": {
+    "cases_per_trial": 264,
+    "warmup_per_language": 1,
+    "timed_trials_per_language": 6,
+    "wall_ms": {
+      "python": [
+        19.227,
+        20.178,
+        17.949,
+        20.289,
+        18.125,
+        18.329
+      ],
+      "rust": [
+        3.001,
+        3.204,
+        3.526,
+        2.908,
+        3.363,
+        3.412
+      ]
+    },
+    "median_ms": {
+      "python": 18.778,
+      "rust": 3.2835
+    },
+    "speedup": 5.718897517892493,
+    "scope": "process startup + JSONL serialization + forecast + IPC; synthetic, not production"
+  },
+  "resource_after_benchmark": {
+    "mem_available_kib": 7185868,
+    "swap_free_kib": 27773952
+  },
+  "limitations": [
+    "Cached serde_json 1.0.149 substituted for 1.0.145 and pinned",
+    "No live service deployment",
+    "Legacy accounting behavior preserved; no admission authority",
+    "Locked build reused compiled artifacts; no independent clean rebuild yet",
+    "rust-anything toolkit itself not executed"
+  ]
+}
