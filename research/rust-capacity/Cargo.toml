@@ -1,0 +1,9 @@
+[package]
+name = "assistx-capacity-research"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[dependencies]
+serde_json = "=1.0.145"
