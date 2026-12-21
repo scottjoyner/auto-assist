@@ -55,3 +55,6 @@ jobs:
 
       - name: Differential replay and malformed-input controls
         run: python3 research/rust-capacity/replay_allocation_r006.py research/rust-capacity/target/release/allocation_research /tmp/allocation-r006.jsonl
+
+      - name: R007 typed input-contract controls
+        run: python3 research/rust-capacity/replay_allocation_r007.py research/rust-capacity/target/release/allocation_research /tmp/allocation-r006.jsonl

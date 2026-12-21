@@ -33,16 +33,38 @@ x1-370 swap critically constrained; do not compile there until admission passes.
 ## Outstanding risks
 The R005 capacity guard remains research-only. R006A removed its quadratic duplicate scans and bounded line input before allocation. R005 policy choices (strict online AND service_ok, normal control mode and freshness) are candidate semantics, not approved production policy. R006's 265 parity cases and five negative controls are synthetic, not a security audit or fuzz campaign. No live shadow validation or production integration has occurred. The upstream rust-anything CLI has not yet been executed. Do not claim production latency gains.
 
-## R007 next actions
+## R007 — typed allocation boundary qualified
 
-1. Extend the differential recorder with approved anonymized historical allocation requests and adversarial numerical/identity boundaries. Keep the synthetic corpus pinned.
-2. Compare R006 planner recommendations with R005 fail-closed capacity evidence. Recommendations must never override freshness, blocked-node, owner, resource or endpoint admission policy.
-3. Introduce a typed allocation request/result contract and separate reusable library from CLI; preserve advisory-only output.
-4. Connect Magnitude economics: expected reuse, reacquisition cost, ContextPacket reconstruction, evidence confidence, displacement and switching costs. Keep knowledge acquisition and execution migration as separate decision gates.
-5. When SensorGraph MCP becomes available, read status, watermark, capacity and recent evidence first. Persist only a compact immutable observation with source commit, pinned blobs, fixture digest, run ID, environment and evidence hash, subject to owner/fence checks. No direct SQLite writes.
-6. Evaluate Trace Viewer ingestion as the next independent migration target. Preserve SensorGraft, FleetGraph and qualified Strata kernels.
-7. Measure real service RSS, startup and latency under matched, resource-admitted loads. Shadow compare before proposing any deployment. No live wiring or traffic change without separate approval.
+A 23-case exploratory probe of unusual JSON types found eight differences
+outside the typed fleet input domain. The canonical NodeRegistryEntry contract
+declares string node IDs, optional string host names and list-of-string
+capabilities. The native research CLI now rejects non-string identity fields,
+non-string capability arrays, malformed loaded-model lists, non-string
+value-matrix identities and non-string cache affinity identities before
+scoring.
 
+- R006 typed-domain parity retained: 265/265 exact.
+- Native Rust unit tests: 7/7.
+- Negative/contract controls: 14/14 rejected.
+- Determinism: PASS; advisory violations: 0.
+- Rustfmt and Clippy with warnings denied: PASS.
+- Fresh locked release build on X-Wing: 9.83 seconds.
+- Eight paired synthetic trials: median Python 64.195 ms; Rust 20.840 ms; 3.08x process-level ratio.
+- Rust source SHA-256: a2215618ab8bad00612b29e791a70bdc80b4451a9159574bc11d1cd8d3f9963a.
+- Release binary SHA-256: 8f3380c99c46b779a52fd3aba826573dc9384db8617509a46940631b41a1878d.
+
+This remains an isolated advisory-only executable. No AssistX service was wired
+to it, and no production resource admission or dispatch authority was added.
+See evidence/r007.json and replay_allocation_r007.py.
+
+## R008 next actions
+
+1. Reconnect official SensorGraph MCP and read status, watermark, utilization and capacity before writing any observation. No direct database writes.
+2. Join immutable, read-only SensorGraph evidence envelopes to R006/R007 allocation requests with explicit owner/fence and freshness proofs.
+3. Compare recommendation-only allocations with R005 guard evidence and approved historical AssistX workloads. Preserve a separate hard gate for actual admission.
+4. Incorporate Magnitude's acquisition/reacquisition and switching-cost estimates as explainable features; keep knowledge acquisition distinct from execution migration.
+5. Begin Trace Viewer ingestion as the next bounded service migration; retain SensorGraft, FleetGraph and Strata's qualified native kernels.
+6. Benchmark RSS, startup and latency under controlled live-read-only shadow load on an admitted host. Maintain rollback and explicit production approval.
 
 ## R006 continuation snapshot
 
@@ -55,3 +77,16 @@ The R005 capacity guard remains research-only. R006A removed its quadratic dupli
 - Benchmark: 8 paired trials; median Python 64.519 ms, Rust 21.172 ms, 3.05x synthetic process-level ratio. No inference/network/database I/O.
 - Isolated X-Wing workspace: `/media/scott/data/assistx-r006`; no existing service restarted or modified.
 - SensorGraph coordinator tools were not exposed in this ChatGPT session. No SensorGraph query or graph write was performed.
+
+## R007 continuation snapshot
+
+- Native source: `research/rust-capacity/src/bin/allocation_research.rs`.
+- Source SHA-256: `a2215618ab8bad00612b29e791a70bdc80b4451a9159574bc11d1cd8d3f9963a`.
+- Source Git blob: `538ec1e9a8c904d23be1904651006e319adb757a`.
+- Release binary SHA-256: `8f3380c99c46b779a52fd3aba826573dc9384db8617509a46940631b41a1878d`.
+- Baseline fixture remains 265 cases, SHA-256 `b2d24be1869783bce5df81fb34eed2e11ffcf8ef1df38449e8a309ce3771ddff`.
+- Results: 265/265 parity, 7/7 unit tests, 14/14 negative controls; rustfmt and Clippy pass.
+- Synthetic benchmark: median Python 64.195 ms, Rust 20.840 ms, ratio 3.08x.
+- Isolated X-Wing workspace: `/media/scott/data/assistx-r007`; no production modifications.
+- SensorGraph MCP not available in-session; no graph query/write claimed.
+

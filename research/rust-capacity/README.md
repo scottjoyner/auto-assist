@@ -106,3 +106,35 @@ approved historical workload fixtures, real read-only shadow comparisons,
 freshness and identity constraints, the R005 capacity guard boundary, resource
 accounting, rollback and independent operator approval. Do not route live
 requests to this binary.
+
+
+## R007 — typed input-contract hardening
+
+A separate adversarial probe exercised 23 additional JSON shapes. The R006
+candidate produced eight differences on values outside the typed fleet wire
+domain: non-string node identifiers, non-string capability values,
+non-array/non-string loaded-model identifiers, and non-string KV-cache
+affinity identities. The fleet NodeRegistryEntry schema declares node IDs and
+hosts as strings and capabilities as `list[str]`. R007 makes these assumptions
+explicit at the native JSONL boundary and fails closed rather than attempting
+ambiguous coercions.
+
+R007 adds seven native unit tests total (the five R006 planner tests plus two
+typed-boundary tests) and extends replay to 14 malformed/contract controls.
+Results: 265/265 exact output parity on the original pinned typed synthetic
+corpus, deterministic replay, 14/14 invalid/oversized inputs rejected, zero
+advisory violations. Formatting and Clippy passed; clean locked release build
+completed in 9.83 seconds.
+
+Eight paired fresh-process trials measured median Python 64.195 ms versus
+Rust 20.840 ms, a 3.08x ratio for the same 265-case synthetic workload. This
+is not a production service benchmark. See `evidence/r007.json` for source
+pins, schema provenance, full timing samples, binary/source hashes and
+limitations.
+
+Reproduce the R007 boundary controls after the R006 baseline recorder:
+
+    python3 research/rust-capacity/replay_allocation_r007.py research/rust-capacity/target/release/allocation_research /tmp/allocation-r006.jsonl
+
+The Python implementation remains active. These checks do not grant admission
+authority and do not imply live AssistX integration.

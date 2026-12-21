@@ -732,6 +732,81 @@ fn rows<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], String> {
     Ok(array)
 }
 
+fn validate_optional_string_field(row: &Value, key: &str, context: &str) -> Result<(), String> {
+    if row
+        .get(key)
+        .is_some_and(|value| !value.is_null() && !value.is_string())
+    {
+        return Err(format!("{context}.{key} must be a string or null"));
+    }
+    Ok(())
+}
+
+fn validate_string_array_field(row: &Value, key: &str, context: &str) -> Result<(), String> {
+    let Some(value) = row.get(key).filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let values = value
+        .as_array()
+        .ok_or_else(|| format!("{context}.{key} must be an array of strings"))?;
+    if values.iter().any(|item| !item.is_string()) {
+        return Err(format!("{context}.{key} must contain only strings"));
+    }
+    Ok(())
+}
+
+/// Enforce the typed fleet wire contract before scoring.
+///
+/// The Python implementation was permissive about malformed JSON value types.
+/// The native boundary deliberately rejects non-string identities, capability
+/// names and loaded-model identifiers rather than guessing how to coerce them.
+fn validate_request_contract(input: &Value) -> Result<(), String> {
+    let tasks = rows(input, "tasks")?;
+    let nodes = rows(input, "nodes")?;
+
+    for (index, task) in tasks.iter().enumerate() {
+        let context = format!("tasks[{index}]");
+        validate_string_array_field(task, "required_capabilities", &context)?;
+        let task_payload = payload(task);
+        if let Some(cache) = task_payload
+            .get("kv_cache")
+            .filter(|value| value.is_object())
+        {
+            validate_optional_string_field(cache, "affinity_node_id", "task.payload.kv_cache")?;
+        }
+    }
+
+    for (index, node) in nodes.iter().enumerate() {
+        let context = format!("nodes[{index}]");
+        validate_optional_string_field(node, "hostname", &context)?;
+        validate_optional_string_field(node, "id", &context)?;
+        validate_string_array_field(node, "capabilities", &context)?;
+        validate_string_array_field(node, "loaded_models", &context)?;
+    }
+
+    if let Some(matrix) = input.get("value_matrix").filter(|value| !value.is_null()) {
+        if !matrix.is_object() {
+            return Err("value_matrix must be an object".to_owned());
+        }
+        if let Some(entries) = matrix.get("entries").filter(|value| !value.is_null()) {
+            let entries = entries
+                .as_array()
+                .ok_or_else(|| "value_matrix.entries must be an array".to_owned())?;
+            if entries.len() > MAX_ROWS || entries.iter().any(|row| !row.is_object()) {
+                return Err(
+                    "value_matrix.entries exceeds bounds or contains a non-object row".to_owned(),
+                );
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                let context = format!("value_matrix.entries[{index}]");
+                validate_optional_string_field(entry, "node_id", &context)?;
+                validate_optional_string_field(entry, "model_id", &context)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
@@ -754,8 +829,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let value: Value = serde_json::from_slice(&line).map_err(|error| error.to_string())?;
-        rows(&value, "tasks")?;
-        rows(&value, "nodes")?;
+        validate_request_contract(&value)?;
         let answer = build_allocation_plan(&value, 1_800_000_000_000)?;
         serde_json::to_writer(&mut output, &answer).map_err(|error| error.to_string())?;
         output.write_all(b"\n").map_err(|error| error.to_string())?;
@@ -885,4 +959,42 @@ mod tests {
         assert_eq!(components["context_packet_bonus"], 0.06);
         assert_eq!(components["cache_mode"], "miss");
     }
-}
+
+    #[test]
+    fn native_input_contract_rejects_untyped_identity_and_collection_fields() {
+        let bad_node_id = json!({
+            "tasks": [],
+            "nodes": [{"hostname": 42}],
+            "value_matrix": {"entries": []}
+        });
+        let bad_capabilities = json!({
+            "tasks": [{"id":"t","status":"READY","required_capabilities":[42]}],
+            "nodes": [{"hostname":"n","capabilities":["gpu"],"loaded_models":["m"]}],
+            "value_matrix": {"entries": []}
+        });
+        let bad_loaded_models = json!({
+            "tasks": [],
+            "nodes": [{"hostname":"n","loaded_models":"model"}],
+            "value_matrix": {"entries": []}
+        });
+        let bad_model_identity = json!({
+            "tasks": [],
+            "nodes": [],
+            "value_matrix": {"entries": [{"node_id":"n","model_id":42}]}
+        });
+        let bad_cache_affinity = json!({
+            "tasks": [{
+                "id":"t","status":"READY",
+                "payload":{"kv_cache":{"affinity_node_id":42}}
+            }],
+            "nodes": [],
+            "value_matrix": {"entries": []}
+        });
+        for input in [
+            bad_node_id,
+            bad_capabilities,
+            bad_loaded_models,
+            bad_model_identity,
+            bad_cache_affinity,
+        ] {
+            assert!(validate_request_contract(&input).is_err());

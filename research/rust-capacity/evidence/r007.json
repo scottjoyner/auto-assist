@@ -1,0 +1,105 @@
+{
+  "phase": "R007",
+  "date": "2026-12-21",
+  "qualification_status": "PASS — typed boundary hardened; NOT DEPLOYED",
+  "host": "xwing",
+  "isolated_workspace": "/media/scott/data/assistx-r007",
+  "python_oracle": {
+    "commit": "8db21b197c0f1da20953fa11d008d97068865aee",
+    "allocation_engine_blob": "8c3113c44f65349b333767c195bf517c04d072bd",
+    "kv_cache_blob": "232b7e2b76243169cf174db1d70c562eb2cd7f90",
+    "fixture_sha256": "b2d24be1869783bce5df81fb34eed2e11ffcf8ef1df38449e8a309ce3771ddff",
+    "fixture_cases": 265
+  },
+  "schema_reference": {
+    "node_registry_path": "src/assistx/contracts/schemas/node_registry.py",
+    "node_registry_blob": "aad3e6f66ee05ae627bbf2e3f99246f008f02b95",
+    "model_endpoint_registry_path": "src/assistx/contracts/schemas/model_endpoint_registry.py",
+    "model_endpoint_registry_blob": "63420a9b1d654292805c3ebbb06c5b9cea4639b3",
+    "contract": "node_id:string, host:optional string, capabilities:list[string]; endpoint identifiers and model names are strings"
+  },
+  "changes": {
+    "research/rust-capacity/src/bin/allocation_research.rs": "Added fail-closed request-shape validation for node identity, capabilities, loaded-model lists, value-matrix identity and cache affinity.",
+    "research/rust-capacity/replay_allocation_r007.py": "Added representative negative controls for the typed boundary.",
+    "research/rust-capacity/benchmark_allocation_r007.py": "Paired process benchmark runner."
+  },
+  "qualification": {
+    "rustc": "1.96.0",
+    "cargo": "1.96.0",
+    "serde_json": "1.0.149",
+    "rustfmt": "PASS",
+    "clippy_deny_warnings": "PASS",
+    "native_unit_tests": "7/7 PASS",
+    "clean_release_build_seconds": 9.83,
+    "differential_replay": {
+      "cases": 265,
+      "exact_parity": "265/265",
+      "deterministic": true,
+      "mismatches": 0,
+      "negative_controls": "14/14 rejected",
+      "advisory_violations": 0
+    }
+  },
+  "exploratory_adversarial_probe": {
+    "cases": 23,
+    "R006_out_of_contract_parity": "15/23",
+    "R006_out_of_contract_mismatches": 8,
+    "affected_shapes": [
+      "non-string node identities",
+      "non-string capability entries",
+      "non-array or non-string loaded-model identifiers",
+      "non-string cache affinity identity"
+    ],
+    "R007_disposition": "Define and enforce the typed boundary at the native JSONL ingress; representative malformed shapes now fail closed rather than being coerced."
+  },
+  "benchmark": {
+    "case_count": 265,
+    "input_bytes": 795767,
+    "median_python_ms": 64.19485004153103,
+    "median_rust_ms": 20.8404230652377,
+    "paired_trials": 8,
+    "process_speedup": 3.0803045523873984,
+    "python_ms": [
+      65.95203303731978,
+      56.722434936091304,
+      64.62013709824532,
+      63.875201041810215,
+      63.737581949681044,
+      63.65522800479084,
+      64.51449904125184,
+      66.87830900773406
+    ],
+    "rust_ms": [
+      22.21788896713406,
+      20.142320077866316,
+      23.540146998129785,
+      19.891239004209638,
+      20.835609058849514,
+      21.21859707403928,
+      20.84523707162589,
+      19.788846955634654
+    ],
+    "scope": "fresh process startup + JSONL parsing + allocation forecast + JSONL serialization; synthetic replay; no service I/O",
+    "warmups_per_implementation": 1
+  },
+  "artifacts": {
+    "rust_source_sha256": "a2215618ab8bad00612b29e791a70bdc80b4451a9159574bc11d1cd8d3f9963a",
+    "rust_source_git_blob": "538ec1e9a8c904d23be1904651006e319adb757a",
+    "release_binary_sha256": "8f3380c99c46b779a52fd3aba826573dc9384db8617509a46940631b41a1878d",
+    "fixture_bytes": 1150124,
+    "benchmark_report_sha256": "bb8c3b2335cd9218d175e8033bb8f1b3e68b881059f51f84d3199827db31d135"
+  },
+  "resource_snapshot_after_run": {
+    "mem_available_kib": 7176596,
+    "swap_free_kib": 27775220,
+    "io_psi_some_avg300": 0.21,
+    "io_psi_full_avg300": 0.15
+  },
+  "limitations": [
+    "The 265-case parity set is synthetic, not approved historical fleet traffic.",
+    "The typed boundary is a research executable contract; it has not yet been wired into AssistX or live admission.",
+    "No live shadow traffic, database reads/writes, worker dispatch, reservations or production changes occurred.",
+    "Upstream rust-anything CLI was not installed or executed.",
+    "SensorGraph coordinator tools were not available in this session; no SensorGraph query/write occurred."
+  ]
+}
