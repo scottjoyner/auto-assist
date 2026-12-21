@@ -90,3 +90,19 @@ See evidence/r007.json and replay_allocation_r007.py.
 - Isolated X-Wing workspace: `/media/scott/data/assistx-r007`; no production modifications.
 - SensorGraph MCP not available in-session; no graph query/write claimed.
 
+
+
+## R006A — hardened capacity guard requalification (2026-12-21)
+
+The hardening source at commit `62dcd79420661f3f29d0d8720170ab2427200ee8` was re-fetched by exact commit and its Git blob verified as `947f8b8ae042f5d50c34e3efc79e7b95aed25948`. It was copied to the isolated X-Wing research workspace and qualified using Rust/Cargo 1.96.0, offline, locked, single-job.
+
+- Unit tests: **17/17 PASS**.
+- Release build: PASS, 2.25 seconds.
+- 1,048,577-byte line: rejected before unbounded allocation.
+- Original capacity corpus: 264/264 exact replay, deterministic; 4/4 negative controls; zero advisory violations.
+- Cargo.lock SHA-256: `a669a30a7385588c34a59989b74a23579a69dd823021150528151b70336bd668`.
+- Release binary SHA-256: `6e8c8f4fb95639e92db1b90ef7a80712f51ad81e3f3470ff1b81c3f08281a363`.
+- Post-build X-Wing: MemAvailable 6,808,236 KiB; SwapFree 27,884,428 KiB.
+- Evidence: `research/rust-capacity/evidence/r006a.json`, commit `3e78594c3a06c97fcd8da5a36e8ecd2ceeb63851`.
+
+This verifies the R006A hardening source. It does not authorize live AssistX admission or production deployment. Preserve the existing R006/R007 allocation-research work described above; do not restart or overwrite it. The next priority is to reconcile the advanced allocation work with the SensorGraft/Magnitude checkpoint and pin its actual upstream source revision before extending the bridge.
