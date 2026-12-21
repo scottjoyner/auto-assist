@@ -1,0 +1,27 @@
+[Reading 25 lines from start (total: 25 lines, 0 remaining)]
+
+{
+  "advisory_violations": 0,
+  "benchmark": "existing R007 evidence remains unchanged; no new benchmark claimed",
+  "build_mode": "offline locked single-job",
+  "clippy_deny_warnings": "PASS",
+  "deterministic": true,
+  "differential_parity": "265/265",
+  "fixture_cases": 265,
+  "fixture_file": "allocation-r007/fixtures/allocation-r006.jsonl",
+  "fixture_sha256": "b2d24be1869783bce5df81fb34eed2e11ffcf8ef1df38449e8a309ce3771ddff",
+  "host": "xwing",
+  "mismatches": 0,
+  "native_unit_tests": "7/7 PASS",
+  "negative_controls": "14/14 rejected",
+  "observed_at_utc": "2026-12-21T23:30:18.464906+00:00",
+  "phase": "R007 typed-input allocation planner re-verification",
+  "production_deployment": false,
+  "release_binary_sha256": "8f3380c99c46b779a52fd3aba826573dc9384db8617509a46940631b41a1878d",
+  "rust_source_sha256": "a2215618ab8bad00612b29e791a70bdc80b4451a9159574bc11d1cd8d3f9963a",
+  "rustfmt": "PASS",
+  "service_integration": false,
+  "toolchain": "Rust/Cargo 1.96.0",
+  "typed_contract": "non-string identities/capabilities and invalid loaded-model/affinity shapes fail closed",
+  "workspace": "/media/scott/data/assistx-r007"
+}
