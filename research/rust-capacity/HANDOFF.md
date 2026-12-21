@@ -6,7 +6,7 @@ Continue R006 native allocation engineering in an isolated research workspace. P
 ## Canonical state
 Repository https://github.com/scottjoyner/auto-assist
 Branch research/rust-migration-r001-capacity-20261221
-Qualified evidence head 48e82fbdea32735c8b2f5ed4f121ec4426d9c9d9
+Pre-R006 branch head 62dcd79420661f3f29d0d8720170ab2427200ee8; R006 adds an isolated native allocator and reproducible qualification evidence.
 Python oracle pin 8db21b197c0f1da20953fa11d008d97068865aee
 Oracle blob 46d2cd1aae2bf5cfdf23a0584280a8c27e3eb5d2
 X-Wing workspace /media/scott/data/assistx-r004.NBIBNAa4
@@ -31,12 +31,27 @@ From a checkout of the research branch:
 x1-370 swap critically constrained; do not compile there until admission passes. X-Wing previously admitted with >=6 GiB available RAM, >=1 GiB swap free, low I/O pressure and adequate secondary storage. Recheck before each build; use single job, nice 15, ionice idle, bounded timeout and virtual memory limit 2621440 KiB. Do not launch competing inference. SSH config permission error was bypassed with -F /dev/null and StrictHostKeyChecking=yes; never disable host-key verification.
 
 ## Outstanding risks
-Guard is research-only. Its duplicate-observation cleanup is quadratic and its lines() input reader checks size after allocation; fix both before hostile-input qualification. Strict online AND service_ok and normal control mode are intentional candidate policy choices, not yet approved production semantics. Missing timestamps and identity fail closed. No live shadow validation, independent clean rebuild, fuzzing, upstream rust-anything execution or production integration. Do not claim production latency gains.
+The R005 capacity guard remains research-only. R006A removed its quadratic duplicate scans and bounded line input before allocation. R005 policy choices (strict online AND service_ok, normal control mode and freshness) are candidate semantics, not approved production policy. R006's 265 parity cases and five negative controls are synthetic, not a security audit or fuzz campaign. No live shadow validation or production integration has occurred. The upstream rust-anything CLI has not yet been executed. Do not claim production latency gains.
 
-## R006 next actions
-1. Pin allocation_engine.py, kv_cache.py and tests from the canonical Python commit. Record exact full outputs, including ties, cache tiers, operator controls, rejected placements, confidence, session affinity, and opportunity costs.
-2. Implement native allocation in a separate binary/crate; preserve advisory-only semantics and original parity before introducing guard policy changes.
-3. Qualify with deterministic replay, malformed and adversarial controls, resource bounds, and paired benchmark. Fix R005 complexity and input framing first.
-4. Integrate verified computational knowledge reuse, acquisition and displacement economics only as a separately qualified R007 policy.
-5. Extend migration to trace-viewer ingestion, fleet-topology, launcher, watchdog, resilience and power services; preserve existing native SensorGraft/FleetGraph and Strata.
-6. Publish source, tests, lockfiles, exact commit IDs, checksums, limitations, and NAS archive receipts. Update knowledge repo with durable pointers.
+## R007 next actions
+
+1. Extend the differential recorder with approved anonymized historical allocation requests and adversarial numerical/identity boundaries. Keep the synthetic corpus pinned.
+2. Compare R006 planner recommendations with R005 fail-closed capacity evidence. Recommendations must never override freshness, blocked-node, owner, resource or endpoint admission policy.
+3. Introduce a typed allocation request/result contract and separate reusable library from CLI; preserve advisory-only output.
+4. Connect Magnitude economics: expected reuse, reacquisition cost, ContextPacket reconstruction, evidence confidence, displacement and switching costs. Keep knowledge acquisition and execution migration as separate decision gates.
+5. When SensorGraph MCP becomes available, read status, watermark, capacity and recent evidence first. Persist only a compact immutable observation with source commit, pinned blobs, fixture digest, run ID, environment and evidence hash, subject to owner/fence checks. No direct SQLite writes.
+6. Evaluate Trace Viewer ingestion as the next independent migration target. Preserve SensorGraft, FleetGraph and qualified Strata kernels.
+7. Measure real service RSS, startup and latency under matched, resource-admitted loads. Shadow compare before proposing any deployment. No live wiring or traffic change without separate approval.
+
+
+## R006 continuation snapshot
+
+- Candidate: `research/rust-capacity/src/bin/allocation_research.rs`.
+- Python pins: allocation `8c3113c44f65349b333767c195bf517c04d072bd`; KV cache `232b7e2b76243169cf174db1d70c562eb2cd7f90`; source commit `8db21b197c0f1da20953fa11d008d97068865aee`.
+- Fixture: 265 cases; SHA-256 `b2d24be1869783bce5df81fb34eed2e11ffcf8ef1df38449e8a309ce3771ddff`.
+- Release binary SHA-256: `aa143ebd9be988ab0c2cdb609c8fd4877279ab6e12124fb23ead35c429a54f48`.
+- Rust source SHA-256: `bbe6ac3d45b724cd7146d828873c8fb9755173370df3be98d39c5d2d94c794b7`.
+- Results: 265/265 parity; 5/5 Rust unit tests; 5/5 negative controls; rustfmt and Clippy clean; clean single-job release build 10.766 s.
+- Benchmark: 8 paired trials; median Python 64.519 ms, Rust 21.172 ms, 3.05x synthetic process-level ratio. No inference/network/database I/O.
+- Isolated X-Wing workspace: `/media/scott/data/assistx-r006`; no existing service restarted or modified.
+- SensorGraph coordinator tools were not exposed in this ChatGPT session. No SensorGraph query or graph write was performed.

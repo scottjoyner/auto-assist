@@ -1,6 +1,6 @@
-# R002/R003: AssistX capacity migration candidate
+# AssistX Rust capacity and allocation research
 
-Status: R004 QUALIFIED on 264 pinned synthetic cases; NOT DEPLOYED.
+Status: R004 capacity forecast parity qualified; R005 advisory safety guard has 15/15 native controls; R006 allocation planner has 265/265 differential parity, 5/5 native unit tests and 5/5 malformed-input controls. NOT DEPLOYED.
 
 This standalone research executable reads one forecast input JSON object per line
 and returns one result per line. It has no network, scheduler, process-control,
@@ -50,3 +50,59 @@ trials yielded median 18.778 ms Python vs 3.2835 ms Rust (5.72x) for synthetic
 not measure production service latency or establish safe admission authority.
 See evidence/r004.json for measurements. No service changes or deployment.
 rust-anything itself has not yet been installed or executed.
+
+
+## R006 — Native allocation planner
+
+The R006 executable is an isolated Rust JSONL planner at
+`research/rust-capacity/src/bin/allocation_research.rs`. It ports the pinned
+`build_allocation_plan` behavior, including priority, quality, throughput,
+confidence, current load, displacement, verified task reliability, KV-cache
+locality, ContextPacket savings, session affinity, rejected placements,
+alternatives and opportunity cost. It does not dispatch, reserve capacity,
+or control workers.
+
+Pinned Python inputs:
+
+- Commit: `8db21b197c0f1da20953fa11d008d97068865aee`
+- `allocation_engine.py` Git blob: `8c3113c44f65349b333767c195bf517c04d072bd`
+- `kv_cache.py` Git blob: `232b7e2b76243169cf174db1d70c562eb2cd7f90`
+
+The R006 baseline contains 265 deterministic synthetic cases. On X-Wing,
+Rust/Cargo 1.96.0 and locked `serde_json 1.0.149` were used. A clean,
+single-job release build completed in 10.766 seconds. Formatting and Clippy
+passed, five Rust unit tests passed, and replay yielded 265/265 exact JSON
+matches, deterministic output, five rejected malformed/oversized inputs and
+zero advisory violations.
+
+Eight paired fresh-process trials measured median 64.519 ms for Python versus
+21.172 ms for Rust, a 3.05x process-level ratio in this synthetic JSONL
+workload. This includes process startup, parsing, allocation and serialization.
+It excludes service, network, database and model inference costs, and is not a
+production latency benchmark. See `evidence/r006.json` for full samples,
+hashes, host resource snapshot and limitations.
+
+### Reproduce R006
+
+From repository root:
+
+    python3 scripts/record_allocation_r006.py --repo-root . --output /tmp/allocation-r006.jsonl
+    rustfmt --edition 2024 --check research/rust-capacity/src/bin/allocation_research.rs
+    cargo clippy --locked --manifest-path research/rust-capacity/Cargo.toml --bin allocation_research -- -D warnings
+    cargo test --locked --manifest-path research/rust-capacity/Cargo.toml --bin allocation_research
+    cargo build --locked --release --manifest-path research/rust-capacity/Cargo.toml --bin allocation_research -j 1
+    python3 research/rust-capacity/replay_allocation_r006.py research/rust-capacity/target/release/allocation_research /tmp/allocation-r006.jsonl
+
+The recorder fails closed when either pinned Python Git blob changes. The replay
+checks exact output parity, deterministic replay, advisory-only results and
+bounded malformed-input rejection. Benchmark runner:
+`research/rust-capacity/benchmark_allocation_r006.py`.
+
+## Promotion boundary
+
+The Python planner remains the active implementation. R006 is not a production
+replacement or admission authority. Before considering integration, qualify
+approved historical workload fixtures, real read-only shadow comparisons,
+freshness and identity constraints, the R005 capacity guard boundary, resource
+accounting, rollback and independent operator approval. Do not route live
+requests to this binary.

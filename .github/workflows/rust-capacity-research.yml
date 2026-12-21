@@ -1,0 +1,56 @@
+name: rust-capacity-research
+
+on:
+  push:
+    branches:
+      - "research/rust-migration-r001-capacity-20261221"
+    paths:
+      - "research/rust-capacity/**"
+      - "scripts/record_allocation_r006.py"
+      - "src/assistx/allocation_engine.py"
+      - "src/assistx/kv_cache.py"
+      - ".github/workflows/rust-capacity-research.yml"
+  pull_request:
+    paths:
+      - "research/rust-capacity/**"
+      - "scripts/record_allocation_r006.py"
+      - "src/assistx/allocation_engine.py"
+      - "src/assistx/kv_cache.py"
+      - ".github/workflows/rust-capacity-research.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  allocation-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check Rust formatting
+        run: rustfmt --edition 2024 --check research/rust-capacity/src/bin/allocation_research.rs
+
+      - name: Clippy
+        run: cargo clippy --locked --manifest-path research/rust-capacity/Cargo.toml --bin allocation_research -- -D warnings
+
+      - name: Native unit controls
+        run: cargo test --locked --manifest-path research/rust-capacity/Cargo.toml --bin allocation_research
+
+      - name: Release build
+        run: cargo build --locked --release --manifest-path research/rust-capacity/Cargo.toml --bin allocation_research -j 1
+
+      - name: Record pinned Python allocation behavior
+        run: python3 scripts/record_allocation_r006.py --repo-root . --output /tmp/allocation-r006.jsonl
+
+      - name: Differential replay and malformed-input controls
+        run: python3 research/rust-capacity/replay_allocation_r006.py research/rust-capacity/target/release/allocation_research /tmp/allocation-r006.jsonl

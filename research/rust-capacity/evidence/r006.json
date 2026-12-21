@@ -1,0 +1,88 @@
+{
+  "phase": "R006",
+  "date": "2026-12-21",
+  "qualification_status": "PASS — synthetic differential parity; NOT DEPLOYED",
+  "host": "xwing",
+  "isolated_workspace": "/media/scott/data/assistx-r006",
+  "pinned_python_source": {
+    "commit": "8db21b197c0f1da20953fa11d008d97068865aee",
+    "files": {
+      "src/assistx/allocation_engine.py": "8c3113c44f65349b333767c195bf517c04d072bd",
+      "src/assistx/kv_cache.py": "232b7e2b76243169cf174db1d70c562eb2cd7f90"
+    }
+  },
+  "rust_toolchain": {
+    "rustc": "1.96.0 (ac68faa20 2026-05-25)",
+    "cargo": "1.96.0",
+    "serde_json": "1.0.149",
+    "manifest_git_blob": "44fb2fcb251da71fdf666ae7b8c3ff6051cfc151",
+    "lockfile_git_blob": "1bb7db18f23e6178741acb445ca0054422c94b4e",
+    "lockfile_sha256": "a669a30a7385588c34a59989b74a23579a69dd823021150528151b70336bd668"
+  },
+  "artifacts": {
+    "rust_source_sha256": "bbe6ac3d45b724cd7146d828873c8fb9755173370df3be98d39c5d2d94c794b7",
+    "rust_source_git_blob": "5ec54e24947cf6afc0abf14f116a95db3145a6e0",
+    "release_binary_sha256": "aa143ebd9be988ab0c2cdb609c8fd4877279ab6e12124fb23ead35c429a54f48",
+    "baseline_fixture_sha256": "b2d24be1869783bce5df81fb34eed2e11ffcf8ef1df38449e8a309ce3771ddff",
+    "baseline_fixture_cases": 265,
+    "baseline_fixture_bytes": 1150124,
+    "benchmark_report_sha256": "aac11bd3f7bac19ee6d698f9db2d710fc1f256f8452520898d8e8b2768046546"
+  },
+  "build_and_qualification": {
+    "clean_release_build_seconds": 10.766,
+    "rustfmt_check": "PASS",
+    "clippy_deny_warnings": "PASS",
+    "native_unit_tests": "5/5 PASS",
+    "differential_replay": {
+      "cases": 265,
+      "exact_parity": "265/265",
+      "mismatches": 0,
+      "deterministic": true,
+      "malformed_and_oversized_controls": "5/5 rejected",
+      "advisory_violations": 0
+    }
+  },
+  "benchmark": {
+    "case_count": 265,
+    "input_bytes": 795767,
+    "median_python_ms": 64.51881944667548,
+    "median_rust_ms": 21.17179147899151,
+    "paired_trials": 8,
+    "process_speedup": 3.0473953756202756,
+    "python_ms": [
+      65.0144029641524,
+      68.3453370584175,
+      69.20688098762184,
+      62.24388105329126,
+      64.02323592919856,
+      67.09807901643217,
+      56.18832097388804,
+      30.52775701507926
+    ],
+    "rust_ms": [
+      22.556165931746364,
+      20.896565984003246,
+      21.44701697397977,
+      23.522026021964848,
+      20.315796951763332,
+      22.479051956906915,
+      14.360284083522856,
+      9.577421005815268
+    ],
+    "scope": "fresh process startup + JSONL parsing + allocation forecast + JSONL serialization; synthetic replay; no service I/O",
+    "warmups_per_implementation": 1
+  },
+  "resource_snapshot_after_build": {
+    "mem_available_kib": 7088676,
+    "swap_free_kib": 27775272,
+    "io_psi_some_avg300": 0.14,
+    "io_psi_full_avg300": 0.11
+  },
+  "limitations": [
+    "Offline synthetic differential qualification only; no live AssistX service integration or shadow traffic.",
+    "The executable produces non-executable recommendations and does not dispatch tasks, reserve capacity, control workers, access Redis, or write graph records.",
+    "No production RSS, latency, throughput, or end-to-end fleet improvement is claimed.",
+    "This iteration used a dedicated recorder/replay harness. The upstream rust-anything CLI has not yet been installed or executed; its current manifest requires Rust 1.97, while the qualified X-Wing run used Rust 1.96.",
+    "SensorGraph coordinator tools were not exposed in this session; no SensorGraph query or graph write was performed."
+  ]
+}
