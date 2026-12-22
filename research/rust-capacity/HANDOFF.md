@@ -137,3 +137,14 @@ This is synthetic offline qualification. The planner remains advisory-only and i
 ## Current SensorGraph resume coordinates
 
 The SensorGraft session graph is at generation 3, namespace SessionContinuity, journal revision 26. The next action is to pin/recover the authoritative Magnitude source repository and exact active IncrementalSession/ReceiptJournal identity. The old Magnitude worktree's .git indirection targets a missing common Git directory. Do not guess the source commit or claim computational restoration.
+
+
+## Magnitude source lineage recovery (2026-12-21) — generation 6
+
+The AssistX continuation now uses SensorGraft checkpoint `cp-assistx-rust-g6-20261221` (journal revision 62, 24 nodes / 29 edges). The exact SensorGraft pointer and NAS checksum are listed in the generation-6 handoff bundle.
+
+A local Magnitude Git recovery checkout was found at `/tmp/magnitude-lineage-recovery.ewIESJ`. The previously reported commit `9b6e6ba10e9ada81ad72d5ccf8c3c02d910ca576` is present on local branch `recovery/strata-checkpoint-placement-20261219`, parent `f0067225e63687d8aa92b145a51b23fd85e3cfd1`, and is an ancestor of local HEAD `1731f1a8cdc6e04715e334e9731135e08f49a0a9`. Exact committed files (Cargo.toml, pinned.rs, sensorgraph.rs, journal.rs, incremental.rs, lib.rs) are archived with SHA-256 and Git blob IDs in the related NAS session package under `magnitude-source-snapshots/checkpoint-placement-9b6e6ba/`.
+
+The local recovery checkout remains dirty (3 tracked modifications and 129 untracked entries); it was not modified. Fork remote `scottjoyner/magnitude` requires credentials unavailable to shell; the commit is unsigned/no verifiable signature. Treat local Git lineage as verified, but not external fork publisher authenticity. The upstream `magnitudedev/magnitude` main head was observed as `65c107f9e6cb654609a33ac0c66f9c7900084870`.
+
+A4 remains open: no active Magnitude ReceiptJournal was found in inspected home/worktree/receipt/NAS scopes and no dedicated receipt-service process/unit was observed. The source provides `ReceiptJournal::open_read_only(path)`; only use it after exact existing path confirmation. Never call writable `open()` or create a journal during discovery. Do not treat historical fixtures or the Python strata-receipt-ledger as a live Magnitude session.
