@@ -181,3 +181,19 @@ Native source code clarifies that `magnitude-strata-task-compute` takes explicit
 A seven-host read-only runtime inventory (x1-370, X-Wing, OptiPlex, Deathstar, Beelink, Joyner, ThinkPad) found no native producer/exporter process or systemd unit and no listener on 19181–19183. MacBook Air and Raspberry Pi remain uninspected due SSH authentication denial. Receipt: NAS evidence/native-receipt-runtime-fleet-inventory.json, SHA-256 `374b72fe8b5df05f10a8ffcaae019851a1b2d8f1682afd18324f610d93d6a10a`.
 
 A4 must now recover the actual owner-orchestrator invocation/config that supplied per-task paths, or gain authorized access to the remaining hosts. Do not confuse per-task fixture journals with a persistent shared IncrementalSession. No journal created/opened; no service changes.
+
+
+## SensorGraft generation 10 — corrected AssistX/Magnitude integration boundary
+
+Current checkpoint: `cp-assistx-rust-g10-20261221`; SensorGraft revision 94 (36 nodes / 45 edges). State SHA-256 `699d68fd8a60aded9007a6e724ec135adcbe48bbf7a815959f51a62dbe13b2cd`; DB SHA-256 `61699ba34cd47234167e6934938495fcff06f2c3ca7f02b1f6e78199a1736c6f`.
+
+A review of the recovered Magnitude source and AssistX phase123–126 work corrects the prior assumption that an existing chat orchestrator merely had a missing journal path:
+- Magnitude's `magnitude-strata-task-compute` is a one-shot CPU-only bounded `assistx.strata-task.v1` graph-arithmetic producer, explicitly **not a general chat/inference completion hook**. It expects the trusted AssistX claim worker to authenticate/reserve task, claim, agent, owner and lease before invocation.
+- No production invocation of this task producer exists outside its own package/docs/tests in the recovered Magnitude commit.
+- AssistX `ReceiptSupervisor` phases123–126 are historical immutable snapshot readers, with fenced child, bounded pagination and stale-witness handling. Their docs explicitly exclude active writer recovery, persistent daemon and production routing.
+- No production call sites for `ReceiptSupervisor(...)` or `RecoveryPromotion(...)` exist in the reviewed AssistX worktree commit `4b0389ea855bd7d45248b627053d7db53487a88f`.
+- Historical AssistX ingestion is opt-in; it does not re-execute Magnitude plans and independent replay remains false.
+
+The Phase122 offline native journal is documented at 404,628 bytes and SHA-256 `c2b285a4578d5d4ea7e4b3e1c1c69e91dcae6c9a22f803fce7ae23d65e23bb4a`. No exact match was found among 83 candidate .journal files in selected local scopes; remaining NAS backup roots were not completely scanned. Do not label it a live session.
+
+Next design choice: (A) authenticated per-task claim-worker integration for bounded graph arithmetic, or (B) a separate long-lived interactive session writer with stable SessionId/PlanId/SourcePins and generation checkpointing. Keep historical receipt ingestion independent. No production code or services were changed.
