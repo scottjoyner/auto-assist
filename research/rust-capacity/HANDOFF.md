@@ -170,3 +170,14 @@ A3 Magnitude source lineage remains locally recovered at commit `9b6e6ba10e9ada8
 A4 X-Wing-specific result: active 8050S Magnitude inference service has model/cache/device options but no native ReceiptJournal configuration. Active Qwen4 Strata API has slot_save_path and session_save_reclaim disabled. The Python strata_control .runs journal is operator action history; magnitude_receipt.py is an offline graph projection of client-observed receipts. Neither is the native Rust source-bound IncrementalSession ReceiptJournal. No native .sgj/.journal/session-state candidate was found in checked X-Wing runtime roots. Evidence is NAS evidence/xwing-runtime-receipt-contract.json (SHA-256 `927eb3d6c9da6768fb30148bb8d65fc0c7c7b206cc476e3e3bcc1b9c5596af5c`).
 
 A4 remains blocked: MacBook Air and Raspberry Pi SSH authentication denied, therefore not inspected. Other prior checked fleet nodes had negative bounded searches. Next obtain authorized access for those uninspected hosts and inspect remaining designated host/service configs. Use native ReceiptJournal::open_read_only only after confirming the exact existing file path, type and ownership. If no native journal exists after the complete authorized inventory, record NO LIVE NATIVE SESSION FOUND and plan a new separately authorized session. Do not substitute model context save files, Python .runs, client projections or fixtures. No X-Wing services/configurations were changed.
+
+
+## SensorGraft generation 9 — native receipt runtime and per-task path semantics
+
+Current AssistX checkpoint: `cp-assistx-rust-g9-20261221`; SensorGraft revision 86 (33 nodes / 41 edges). State SHA-256 `865a2a90491fbd27ff2da39b4d8dbd3a7100e2f59828741742484c297e3ce3c0`; DB SHA-256 `f9e73550c9ac253eaae9c15ec8190d1a364ff47857095263ce8b66cccc5188b0`.
+
+Native source code clarifies that `magnitude-strata-task-compute` takes explicit REQUEST.json, NEW_JOURNAL and NEW_SNAPSHOT paths; it refuses pre-existing outputs and produces a per-task journal/snapshot. `magnitude-strata-receipt-service` takes an explicit existing SNAPSHOT and serves read-only on loopback 127.0.0.1:19181 by default. Neither binary defines a default global session path.
+
+A seven-host read-only runtime inventory (x1-370, X-Wing, OptiPlex, Deathstar, Beelink, Joyner, ThinkPad) found no native producer/exporter process or systemd unit and no listener on 19181–19183. MacBook Air and Raspberry Pi remain uninspected due SSH authentication denial. Receipt: NAS evidence/native-receipt-runtime-fleet-inventory.json, SHA-256 `374b72fe8b5df05f10a8ffcaae019851a1b2d8f1682afd18324f610d93d6a10a`.
+
+A4 must now recover the actual owner-orchestrator invocation/config that supplied per-task paths, or gain authorized access to the remaining hosts. Do not confuse per-task fixture journals with a persistent shared IncrementalSession. No journal created/opened; no service changes.
