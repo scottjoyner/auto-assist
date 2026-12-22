@@ -148,3 +148,14 @@ A local Magnitude Git recovery checkout was found at `/tmp/magnitude-lineage-rec
 The local recovery checkout remains dirty (3 tracked modifications and 129 untracked entries); it was not modified. Fork remote `scottjoyner/magnitude` requires credentials unavailable to shell; the commit is unsigned/no verifiable signature. Treat local Git lineage as verified, but not external fork publisher authenticity. The upstream `magnitudedev/magnitude` main head was observed as `65c107f9e6cb654609a33ac0c66f9c7900084870`.
 
 A4 remains open: no active Magnitude ReceiptJournal was found in inspected home/worktree/receipt/NAS scopes and no dedicated receipt-service process/unit was observed. The source provides `ReceiptJournal::open_read_only(path)`; only use it after exact existing path confirmation. Never call writable `open()` or create a journal during discovery. Do not treat historical fixtures or the Python strata-receipt-ledger as a live Magnitude session.
+
+
+## SensorGraft generation 7 and cross-host Magnitude ReceiptJournal discovery (2026-12-21)
+
+The current AssistX SensorGraph session checkpoint is `cp-assistx-rust-g7-20261221`, journal revision 70 (27 nodes / 33 edges). The project/session checkpoint is preserved independently from Magnitude's detailed computational receipt state.
+
+Magnitude source lineage is locally recovered at commit `9b6e6ba10e9ada81ad72d5ccf8c3c02d910ca576` on `recovery/strata-checkpoint-placement-20261219`, parent `f0067225e63687d8aa92b145a51b23fd85e3cfd1`, ancestor of local HEAD `1731f1a8cdc6e04715e334e9731135e08f49a0a9`. The exact committed source tree is archived with per-file hashes under `magnitude-source-snapshots/checkpoint-placement-9b6e6ba/`. Fork publication/authenticity remains unverified (credentials required; unsigned/no verifiable signature). The dirty source-recovery worktree was preserved unchanged.
+
+A4 cross-host checks covered x1-370, X-Wing, OptiPlex, Deathstar, Beelink, Joyner and ThinkPad. X-Wing has a separate 8050S inference server, but no ReceiptJournal descriptor was observed; other checked nodes had no matching receipt service/process or journal filename in scoped searches. The live source-bound Magnitude SessionId/PlanId/generation/SourcePins/ReceiptJournal head remain NOT CAPTURED. Evidence is NAS `evidence/cross-host-magnitude-session-discovery.json`, SHA-256 `27ce21121b26f593c308806da5504a687ffa529790fd3bb8d940fe6fdb487936`.
+
+Continue A4 by inspecting X-Wing 8050S installation/service configuration and owner-approved target-host configuration for an exact pre-existing journal path. Use only `ReceiptJournal::open_read_only` after path/file confirmation. Never create/open a writable journal during discovery, or confuse the running inference server/model cache with the computational session. If all authorized sources are exhausted, record NO LIVE SESSION FOUND. Do not redeploy or alter the 8050S service.
