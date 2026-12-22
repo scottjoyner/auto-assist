@@ -490,3 +490,29 @@ def test_strata_v2_readiness_requires_owner_only_policy_and_private_spool(monkey
     ready, reason = client.strata_task_v2_ready()
     assert ready is False
     assert reason == "strata_v2_policy_digest_mismatch"
+
+
+
+def test_process_task_does_not_complete_after_native_lease_loss():
+    from assistx.agents import hermes_agent_adapter
+
+    calls = []
+    class LeaseLostClient:
+        def strata_task_v2_ready(self):
+            return True, "ready"
+        def claim_task(self, task_id, session_id):
+            return {"claimed": True, "task": {"id": task_id, "claim_id": "claim-v2-lost"}}
+        def heartbeat(self, task_id, session_id, claim_id):
+            calls.append(("heartbeat", claim_id))
+        def run_strata_task_v2(self, task_id, session_id, task):
+            return {"success": False, "error": "executor_lease_lost"}
+        def clear_task_credential(self):
+            calls.append(("clear_credentials",))
+        def complete_task(self, **kwargs):
+            calls.append(("complete", kwargs))
+            raise AssertionError("fenced claim must not submit a stale completion")
+
+    task = {"id": "sensor-task-lease-lost", "kind": "sensorgraft_strata_v2",
+            "execution_attempt": 1, "payload": {}}
+    hermes_agent_adapter.process_task(LeaseLostClient(), task)
+    assert calls == [("heartbeat", "claim-v2-lost"), ("clear_credentials",)]
