@@ -1225,12 +1225,48 @@ def process_task(assistx: AssistXClient, task: Dict[str, Any]) -> None:
     session_id = uuid.uuid4().hex
     logger.info("Processing task %s: %s", task_id, title)
 
+    if task.get("kind") == "sensorgraft_strata_v2":
+        ready, reason = assistx.strata_task_v2_ready()
+        if not ready:
+            logger.warning(
+                "SensorGraph V2 task %s left unclaimed: deployment preflight %s",
+                task_id, reason,
+            )
+            return
+
     claim = assistx.claim_task(task_id, session_id)
     if not claim:
         return
     claimed_task = claim.get("task") or {}
     task.update(claimed_task)
     claim_id = str(claimed_task.get("claim_id") or claim.get("claim_id") or "")
+
+    # SensorGraph V2 is an explicitly typed native task, not a Hermes prompt.
+    # The strict adapter validates the live claim token and lease, runs the
+    # isolated native child, and the same scoped token authorizes completion.
+    if task.get("kind") == "sensorgraft_strata_v2":
+        assistx.heartbeat(task_id, session_id, claim_id)
+        result = assistx.run_strata_task_v2(task_id, session_id, task)
+        if result.get("success") is True and isinstance(result.get("result"), dict):
+            native_result = result["result"]
+            summary = f"SensorGraph V2 native result: {native_result.get('result')}"
+            assistx.complete_task(
+                task_id=task_id, session_id=session_id, status="DONE",
+                summary=summary[:500],
+                result={"native_execution": native_result, "elapsed": result.get("elapsed", 0.0)},
+                claim_id=claim_id,
+            )
+            logger.info("SensorGraph V2 task %s completed under claim %s", task_id, claim_id)
+        else:
+            error = str(result.get("error") or "sensorgraft_strata_v2_failed")
+            assistx.complete_task(
+                task_id=task_id, session_id=session_id, status="FAILED",
+                summary=f"SensorGraph V2 failed: {error}"[:500],
+                result={"error": error, "elapsed": result.get("elapsed", 0.0)},
+                claim_id=claim_id,
+            )
+            logger.warning("SensorGraph V2 task %s failed under claim %s: %s", task_id, claim_id, error)
+        return
 
     context = assistx.get_context(task_id, title)
     context_refs = context.get("references", []) if isinstance(context, dict) else []
