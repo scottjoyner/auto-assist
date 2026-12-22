@@ -1247,6 +1247,16 @@ def process_task(assistx: AssistXClient, task: Dict[str, Any]) -> None:
     if task.get("kind") == "sensorgraft_strata_v2":
         assistx.heartbeat(task_id, session_id, claim_id)
         result = assistx.run_strata_task_v2(task_id, session_id, task)
+        if result.get("error") == "executor_lease_lost":
+            # The API will reject completion under a lost/fenced claim. Leave
+            # the Task for normal lease expiry/reclaim instead of submitting a
+            # stale FAILED result with the invalidated token.
+            assistx.clear_task_credential()
+            logger.warning(
+                "SensorGraph V2 task %s lost its claim; completion deferred to lease expiry",
+                task_id,
+            )
+            return
         if result.get("success") is True and isinstance(result.get("result"), dict):
             native_result = result["result"]
             summary = f"SensorGraph V2 native result: {native_result.get('result')}"
