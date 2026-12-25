@@ -50,10 +50,14 @@ class CompletionStore(RestartStore):
         return row
 
     def complete(self, evidence, verify, sample_tick):
+        return self._complete(evidence, verify, sample_tick, lambda: None)
+
+    def _complete(self, evidence, verify, sample_tick, authorize):
         if type(evidence) is not Evidence:
             raise ValueError("typed evidence required")
         # Historical replays are read-only, even after a restart.
         with self._transaction():
+            authorize()
             prior = self._prior(evidence)
             if prior:
                 return prior
@@ -63,6 +67,7 @@ class CompletionStore(RestartStore):
         if verify(evidence) is not True:
             raise ValueError("evidence not verified")
         with self._transaction():
+            authorize()
             prior = self._prior(evidence)
             if prior:
                 return prior
