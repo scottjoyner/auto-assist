@@ -25,8 +25,13 @@ def _frame(fields):
     return out
 
 
-def restore_archive(data, *, expected_digest, key_for_worker, review):
-    """Return immutable history only; no database, encoder or lease changes."""
+def restore_archive(data, *, expected_digest, key_for_worker, review, expected_sources=None):
+    """Return immutable history only; no database, encoder or lease changes.
+
+    expected_sources is an optional independent tuple of source SHA-256 pins.
+    None preserves the original digest-only contract; () witnesses empty history.
+    A census from the archive itself is not independent evidence.
+    """
     if type(data) is not bytes or not len(MAGIC)+1 <= len(data) <= MAX_ARCHIVE:
         raise ValueError('archive byte bounds exceeded')
     if not hmac.compare_digest(digest(data), check_digest(expected_digest)):
@@ -36,6 +41,13 @@ def restore_archive(data, *, expected_digest, key_for_worker, review):
     count = data[len(MAGIC)]
     if count > MAX_JOBS:
         raise ValueError('archive job budget exceeded')
+    remaining = None
+    if expected_sources is not None:
+        if type(expected_sources) is not tuple or len(expected_sources) > MAX_JOBS:
+            raise ValueError('source census bounds exceeded')
+        remaining = {check_digest(pin) for pin in expected_sources}
+        if len(remaining) != len(expected_sources) or count != len(remaining):
+            raise ValueError('source census count or duplicate mismatch')
     offset = len(MAGIC)+1
     previous = b''
     records = []
@@ -55,6 +67,10 @@ def restore_archive(data, *, expected_digest, key_for_worker, review):
             raise ValueError('archive order or publication mismatch')
         previous = job
         pin = digest(source)
+        if remaining is not None:
+            if pin not in remaining:
+                raise ValueError('source census membership mismatch')
+            remaining.remove(pin)
         check_manifest(source, manifest, artifact, pin)
         receipt = Receipt(worker.decode('ascii'), job.decode('ascii'), int.from_bytes(epoch, 'big'),
                           digest(manifest), len(manifest))
@@ -65,6 +81,8 @@ def restore_archive(data, *, expected_digest, key_for_worker, review):
         records.append(Preview(receipt, sig, manifest, source, artifact, check_digest(pixels.decode('ascii'))))
     if offset != len(data):
         raise ValueError('archive trailing bytes')
+    if remaining:
+        raise ValueError('source census incomplete')
     # Parse and authenticate every record before invoking the expensive oracle.
     for item in records:
         if item.decoded_sha256 != reviewed_digest(item.source, item.manifest, item.artifact, review):
@@ -72,11 +90,12 @@ def restore_archive(data, *, expected_digest, key_for_worker, review):
     return tuple(records)
 
 
-def export_archive(path, *, key_for_worker, review, expected_digest=None):
+def export_archive(path, *, key_for_worker, review, expected_digest=None, expected_sources=None):
     """Capture a consistent terminal census, then authenticate outside SQLite.
 
     First capture may create a candidate digest; retain it independently to
-    detect deletion/rollback on later exports or imports. Trusted local DB only.
+    detect deletion/rollback on later exports or imports. An independent source
+    census can constrain even first capture. Trusted local DB only.
     """
     db = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, isolation_level=None)
     try:
@@ -107,5 +126,6 @@ def export_archive(path, *, key_for_worker, review, expected_digest=None):
         db.close()
     data = bytes(out)
     pin = digest(data) if expected_digest is None else expected_digest
-    restore_archive(data, expected_digest=pin, key_for_worker=key_for_worker, review=review)
+    restore_archive(data, expected_digest=pin, key_for_worker=key_for_worker, review=review,
+                    expected_sources=expected_sources)
     return data
