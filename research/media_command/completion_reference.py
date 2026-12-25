@@ -47,6 +47,7 @@ class CompletionStore(RestartStore):
         row = self.db.execute("SELECT epoch,expiry,state FROM lease WHERE job=?", (evidence.job,)).fetchone()
         if row is None or row[0] != pack(evidence.epoch) or row[2] != "active" or unpack(row[1]) <= clock:
             raise RuntimeError("inactive or expired lease")
+        return row
 
     def complete(self, evidence, verify, sample_tick):
         if type(evidence) is not Evidence:
@@ -69,10 +70,17 @@ class CompletionStore(RestartStore):
             fresh = tick(sample_tick())
             if not clock <= fresh < MAX_TICK:
                 raise ValueError("clock regression or exhaustion")
-            self._active(evidence, fresh)
-            self.db.execute("INSERT INTO completion VALUES (?,?,?,?, 'HOLD')", (evidence.job, pack(evidence.epoch), evidence.sha256, evidence.size))
+            lease = self._active(evidence, fresh)
+            inserted = self.db.execute("INSERT INTO completion VALUES (?,?,?,?, 'HOLD')", (evidence.job, pack(evidence.epoch), evidence.sha256, evidence.size)).rowcount
             # Existing schema calls inactive leases expired. The completion row
             # distinguishes terminal success; retain the lease to reject reuse.
-            self.db.execute("UPDATE lease SET state='expired' WHERE job=?", (evidence.job,))
-            self.db.execute("UPDATE coordinator SET clock=? WHERE id=1", (pack(fresh),))
+            retired = self.db.execute("UPDATE lease SET state='expired' WHERE job=?", (evidence.job,)).rowcount
+            advanced = self.db.execute("UPDATE coordinator SET clock=? WHERE id=1", (pack(fresh),)).rowcount
+            receipt = self.db.execute("SELECT epoch,sha256,size,publication FROM completion WHERE job=?", (evidence.job,)).fetchone()
+            terminal = self.db.execute("SELECT epoch,expiry,state FROM lease WHERE job=?", (evidence.job,)).fetchone()
+            if ((inserted, retired, advanced) != (1, 1, 1) or
+                    receipt != (pack(evidence.epoch), evidence.sha256, evidence.size, "HOLD") or
+                    terminal != (lease[0], lease[1], "expired") or
+                    self.state() != (evidence.epoch, fresh)):
+                raise RuntimeError("completion readback mismatch")
         return "COMMITTED"

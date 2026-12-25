@@ -110,3 +110,28 @@ class CompletionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.complete(lambda _: self.fail())
         self.assertEqual(self.count(), 0)
+
+    def assert_readback_rollback(self, trigger):
+        self.store.db.execute(trigger)
+        with self.assertRaisesRegex(RuntimeError, "completion readback mismatch"):
+            self.complete()
+        p = self.peer()
+        self.assertEqual(p.db.execute("SELECT count(*) FROM completion").fetchone()[0], 0)
+        self.assertEqual(p.db.execute("SELECT epoch,expiry,state FROM lease").fetchone(),
+                         (b"\0" * 8, (120).to_bytes(8, "big"), "active"))
+        self.assertEqual(p.state(), (0, 100))
+
+    def test_silently_ignored_insert(self):
+        self.assert_readback_rollback("CREATE TRIGGER ignore_write BEFORE INSERT ON completion BEGIN SELECT RAISE(IGNORE); END")
+
+    def test_silently_ignored_lease_update(self):
+        self.assert_readback_rollback("CREATE TRIGGER ignore_write BEFORE UPDATE OF state ON lease BEGIN SELECT RAISE(IGNORE); END")
+
+    def test_silently_ignored_clock_update(self):
+        self.assert_readback_rollback("CREATE TRIGGER ignore_write BEFORE UPDATE OF clock ON coordinator BEGIN SELECT RAISE(IGNORE); END")
+
+    def test_corrupted_receipt_readback(self):
+        self.assert_readback_rollback("CREATE TRIGGER corrupt AFTER INSERT ON completion BEGIN UPDATE completion SET size=0 WHERE job=NEW.job; END")
+
+    def test_changed_lease_expiry_readback(self):
+        self.assert_readback_rollback("CREATE TRIGGER corrupt AFTER UPDATE OF state ON lease BEGIN UPDATE lease SET expiry=X'0000000000000079' WHERE job=NEW.job; END")
