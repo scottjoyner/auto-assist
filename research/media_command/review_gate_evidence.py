@@ -60,6 +60,19 @@ def verify_gates(candidate_evidence, submissions, *, expected_candidate_evidence
         pin(obj.get(field))
     if obj.get('caption_origin') != 'SCRIPTED_SYNTHETIC_NOT_ASR':
         raise ValueError('unsupported caption origin')
+    rows, disposition = _verify_attestations(submissions, expected_candidate_evidence_sha256,
+                                             expected_context, expected_issuers,
+                                             expected_attestation_sha256, key_for_reviewer)
+    return canonical(dict(schema='mc-review-gate-evidence-v1', context=expected_context,
+                          candidate_evidence_sha256=expected_candidate_evidence_sha256, candidate_id=obj['candidate_id'],
+                          artifact_sha256=obj['artifact_sha256'], captions_sha256=obj['captions_sha256'],
+                          checks=rows, fixture_disposition=disposition,
+                          publication='HOLD', privacy='PENDING', rights='UNVERIFIED'))
+
+
+def _verify_attestations(submissions, expected_candidate_evidence_sha256, expected_context,
+                         expected_issuers, expected_attestation_sha256, key_for_reviewer):
+    """Shared role authentication; callers must validate their evidence schema first."""
     label(expected_context)
     if (type(expected_issuers) is not tuple or len(expected_issuers) != 2 or
             type(expected_attestation_sha256) is not tuple or len(expected_attestation_sha256) != 2):
@@ -91,8 +104,4 @@ def verify_gates(candidate_evidence, submissions, *, expected_candidate_evidence
     if hmac.compare_digest(*keys):
         raise ValueError('distinct reviewer keys required')
     disposition = 'FIXTURE_CLEAR' if all(r['fixture_verdict'] == 'FIXTURE_CLEAR' for r in rows) else 'REVIEW_REQUIRED'
-    return canonical(dict(schema='mc-review-gate-evidence-v1', context=expected_context,
-                          candidate_evidence_sha256=expected_candidate_evidence_sha256, candidate_id=obj['candidate_id'],
-                          artifact_sha256=obj['artifact_sha256'], captions_sha256=obj['captions_sha256'],
-                          checks=rows, fixture_disposition=disposition,
-                          publication='HOLD', privacy='PENDING', rights='UNVERIFIED'))
+    return rows, disposition
