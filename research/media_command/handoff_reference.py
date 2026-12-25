@@ -78,3 +78,20 @@ def accept(store, source, handoff, *, worker, epoch, key_for_worker, sample_tick
     verify_handoff(source, handoff, worker=worker, epoch=epoch, key=key_for_worker(worker))
     return store.complete_worker(handoff.receipt, handoff.signature, key_for_worker=key_for_worker,
                                  payload=handoff.artifact, sample_tick=sample_tick)
+
+
+def audit_handoff(store, source, *, worker, epoch, key_for_worker):
+    """Recheck stored authenticated output against the caller's original source.
+
+    Source bytes are supplied by the trusted caller, not persisted here. No
+    subprocess or clock advance is needed to audit the historical result.
+    """
+    if type(source) is not Source:
+        raise ValueError("typed source required")
+    stored = store.audit_worker(source.job(), key_for_worker=key_for_worker)
+    receipt = stored.receipt
+    if (receipt.worker, receipt.job, receipt.epoch) != (worker, source.job(), epoch):
+        raise ValueError("historical assignment mismatch")
+    if stored.payload != source.header() + bytes(255 - p for p in source.pixels):
+        raise ValueError("historical recipe output mismatch")
+    return Handoff(digest(source.pgm()), stored.payload, receipt, stored.signature)
