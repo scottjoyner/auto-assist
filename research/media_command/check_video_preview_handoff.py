@@ -5,6 +5,7 @@ import sys
 import tempfile
 
 from video_preview_reference import PreviewStore, preview_job
+from video_archive_reference import export_archive, restore_archive
 from worker_receipt import Receipt, tag
 
 
@@ -76,6 +77,16 @@ def check(producer_root, consumer_root):
                 raise RuntimeError('expected distinct pixel digests')
         finally:
             peer.close()
+        # Capture a verified archive, close/remove the fixture DB, then audit offline.
+        archive = export_archive(db, key_for_worker=resolve, review=review)
+        archive_pin = digest(archive)
+        db.unlink()
+        restored = restore_archive(archive, expected_digest=archive_pin, key_for_worker=resolve, review=review)
+        expected = sorted((receipt.job, source, manifest, artifact, receipt, signature)
+                          for _, source, manifest, artifact, receipt, signature in jobs)
+        if [(r.receipt.job, r.source, r.manifest, r.artifact, r.receipt, r.signature) for r in restored] != expected:
+            raise RuntimeError('offline video archive mismatch')
+        print(f'2/2 offline video archive records verified; bytes={len(archive)} sha256={archive_pin} HOLD')
         # Fresh store: a correctly signed manifest for the wrong crop must not commit.
         pin, source, _, _, receipt, _ = jobs[0]
         wrong = root / 'wrong.mp4'
