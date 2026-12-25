@@ -94,6 +94,10 @@ def audit(path, key_for_worker):
     Compare the returned digest to a separately trusted checkpoint to detect
     complete record deletion or rollback. A valid digest is not a signature.
     """
+    return _scan(path, key_for_worker)
+
+
+def _scan(path, key_for_worker, *, collect=None, max_records=None):
     db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, isolation_level=None)
     try:
         db.execute('BEGIN')
@@ -105,6 +109,8 @@ def audit(path, key_for_worker):
         if (db.execute("SELECT 1 FROM provenance WHERE typeof(source)!='blob' OR length(source) NOT BETWEEN 1 AND 4096 LIMIT 1").fetchone() or
                 db.execute("SELECT 1 FROM artifact_custody WHERE typeof(canonical)!='blob' OR typeof(signature)!='blob' OR typeof(payload)!='blob' OR length(canonical) NOT BETWEEN 1 AND 512 OR length(signature)!=32 OR length(payload) NOT BETWEEN 1 AND 4140 LIMIT 1").fetchone()):
             raise ValueError('provenance bounds exceeded')
+        if max_records is not None and db.execute('SELECT count(*) FROM completion').fetchone()[0] > max_records:
+            raise ValueError('snapshot record limit exceeded')
         h = hashlib.sha256(b'MC-PROVENANCE-AUDIT-V1\x00')
         count = 0
         rows = db.execute('SELECT p.*, k.canonical,k.signature,k.payload,c.epoch,c.sha256,c.size,c.publication,a.epoch,a.worker,l.epoch,l.state FROM provenance p JOIN artifact_custody k ON p.job=k.job JOIN completion c ON p.job=c.job LEFT JOIN worker_assignment a ON p.job=a.job LEFT JOIN lease l ON p.job=l.job ORDER BY p.job')
@@ -116,7 +122,10 @@ def audit(path, key_for_worker):
             if (job != expected_job or artifact != expected or receipt.canonical() != canonical or
                     not verify(receipt, sig, assignment=(worker, job, receipt.epoch), key=key_for_worker(worker), payload=artifact)):
                 raise ValueError('provenance verification failed')
-            for field in (job.encode(), recipe.encode(), source, canonical, sig, artifact, epoch, publication.encode()):
+            fields = (job.encode(), recipe.encode(), source, canonical, sig, artifact, epoch, publication.encode())
+            if collect is not None:
+                collect(fields)
+            for field in fields:
                 h.update(struct.pack('>Q', len(field)))
                 h.update(field)
             count += 1
