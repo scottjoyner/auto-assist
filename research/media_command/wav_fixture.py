@@ -62,3 +62,21 @@ def admit(store, plan, receipt, signature, payload, *, key_for_worker, sample_ti
         raise ValueError('independent WAV oracle mismatch')
     return store.complete_worker(receipt, signature, key_for_worker=key_for_worker,
                                  payload=payload, sample_tick=sample_tick)
+
+
+def audit_wav(store, plan, *, worker, epoch, key_for_worker):
+    """Verify historical WAV custody against the caller's original PCM plan.
+
+    The plan is not recovered from storage. No worker execution, clock advance
+    or publication is performed by this read-side fixture.
+    """
+    if type(plan) is not Plan:
+        raise ValueError('typed plan required')
+    if type(worker) is not str or type(epoch) is not int:
+        raise ValueError('invalid expected assignment')
+    stored = store.audit_worker(plan.job, key_for_worker=key_for_worker)
+    if (stored.receipt.worker, stored.receipt.job, stored.receipt.epoch) != (worker, plan.job, epoch):
+        raise ValueError('historical assignment mismatch')
+    if stored.payload != plan.expected():
+        raise ValueError('historical WAV oracle mismatch')
+    return stored
