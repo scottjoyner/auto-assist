@@ -52,7 +52,7 @@ class CompletionStore(RestartStore):
     def complete(self, evidence, verify, sample_tick):
         return self._complete(evidence, verify, sample_tick, lambda: None)
 
-    def _complete(self, evidence, verify, sample_tick, authorize):
+    def _complete(self, evidence, verify, sample_tick, authorize, custody=lambda replay: None):
         if type(evidence) is not Evidence:
             raise ValueError("typed evidence required")
         # Historical replays are read-only, even after a restart.
@@ -60,6 +60,7 @@ class CompletionStore(RestartStore):
             authorize()
             prior = self._prior(evidence)
             if prior:
+                custody(True)
                 return prior
             _, clock = self._require_epoch(evidence.epoch)
             self._active(evidence, clock)
@@ -70,6 +71,7 @@ class CompletionStore(RestartStore):
             authorize()
             prior = self._prior(evidence)
             if prior:
+                custody(True)
                 return prior
             _, clock = self._require_epoch(evidence.epoch)
             fresh = tick(sample_tick())
@@ -81,6 +83,7 @@ class CompletionStore(RestartStore):
             # distinguishes terminal success; retain the lease to reject reuse.
             retired = self.db.execute("UPDATE lease SET state='expired' WHERE job=?", (evidence.job,)).rowcount
             advanced = self.db.execute("UPDATE coordinator SET clock=? WHERE id=1", (pack(fresh),)).rowcount
+            custody(False)
             receipt = self.db.execute("SELECT epoch,sha256,size,publication FROM completion WHERE job=?", (evidence.job,)).fetchone()
             terminal = self.db.execute("SELECT epoch,expiry,state FROM lease WHERE job=?", (evidence.job,)).fetchone()
             if ((inserted, retired, advanced) != (1, 1, 1) or

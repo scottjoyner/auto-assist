@@ -3,6 +3,7 @@ from clock_reference import MAX_TICK, tick
 from completion_reference import CompletionStore, Evidence
 from restart_reference import pack
 from worker_receipt import Receipt, identity, verify
+from custody_reference import ensure_schema, bind, audit
 
 
 class AuthenticatedStore(CompletionStore):
@@ -13,6 +14,7 @@ class AuthenticatedStore(CompletionStore):
         try:
             with self._transaction():
                 self.db.execute("CREATE TABLE IF NOT EXISTS worker_assignment (job TEXT PRIMARY KEY NOT NULL, epoch BLOB NOT NULL, worker TEXT NOT NULL)")
+                ensure_schema(self.db)
         except BaseException:
             self.close()
             raise
@@ -64,4 +66,8 @@ class AuthenticatedStore(CompletionStore):
                       key=key, payload=payload):
             raise ValueError("worker receipt verification failed")
         evidence = Evidence(receipt.job, receipt.epoch, receipt.digest, receipt.size)
-        return self._complete(evidence, lambda _: True, sample_tick, authorize)
+        return self._complete(evidence, lambda _: True, sample_tick, authorize,
+                              lambda replay: bind(self.db, receipt, signature, payload, replay))
+
+    def audit_worker(self, job, *, key_for_worker):
+        return audit(self, job, key_for_worker=key_for_worker)
