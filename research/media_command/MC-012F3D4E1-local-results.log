@@ -1,0 +1,17 @@
+test_delete_completion_after (test_bound_process_exit.ProcessExitTests.test_delete_completion_after) ... ok
+test_delete_completion_before (test_bound_process_exit.ProcessExitTests.test_delete_completion_before) ... ok
+test_delete_registration_after (test_bound_process_exit.ProcessExitTests.test_delete_registration_after) ... ok
+test_delete_registration_before (test_bound_process_exit.ProcessExitTests.test_delete_registration_before) ... ok
+test_wal_completion_after (test_bound_process_exit.ProcessExitTests.test_wal_completion_after) ... ok
+test_wal_completion_before (test_bound_process_exit.ProcessExitTests.test_wal_completion_before) ... ok
+test_wal_registration_after (test_bound_process_exit.ProcessExitTests.test_wal_registration_after) ... ok
+test_wal_registration_before (test_bound_process_exit.ProcessExitTests.test_wal_registration_before) ... ok
+test_delete_commit (test_review_bound_snapshot.SnapshotTests.test_delete_commit) ... ok
+test_delete_rollback (test_review_bound_snapshot.SnapshotTests.test_delete_rollback) ... ok
+test_wal_commit (test_review_bound_snapshot.SnapshotTests.test_wal_commit) ... ok
+test_wal_rollback (test_review_bound_snapshot.SnapshotTests.test_wal_rollback) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 11.113s
+
+OK
