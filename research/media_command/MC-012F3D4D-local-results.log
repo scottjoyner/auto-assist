@@ -1,0 +1,13 @@
+test_completion_absent_and_matching_receipt (test_review_bound_observation.ObservationTests.test_completion_absent_and_matching_receipt) ... ok
+test_corrupt_receipt_and_orphan_window (test_review_bound_observation.ObservationTests.test_corrupt_receipt_and_orphan_window) ... ok
+test_different_receipt (test_review_bound_observation.ObservationTests.test_different_receipt) ... ok
+test_different_registration_window (test_review_bound_observation.ObservationTests.test_different_registration_window) ... ok
+test_full_rollback_held_identity_after_reopen (test_review_bound_observation.ObservationTests.test_full_rollback_held_identity_after_reopen) ... ok
+test_missing_state_and_file_not_created (test_review_bound_observation.ObservationTests.test_missing_state_and_file_not_created) ... ok
+test_registration_absent_and_matching_window (test_review_bound_observation.ObservationTests.test_registration_absent_and_matching_window) ... ok
+test_wrong_independent_identity (test_review_bound_observation.ObservationTests.test_wrong_independent_identity) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.281s
+
+OK
