@@ -56,6 +56,7 @@ class ProcessExitTests(unittest.TestCase):
             finally:
                 j.close()
             child = subprocess.run([sys.executable,'-B','-c',CHILD,str(path),kind,phase],
+                                   cwd=Path(__file__).resolve().parent,
                                    stdin=subprocess.DEVNULL,capture_output=True,timeout=10)
             self.assertEqual(child.returncode,73 if phase=='before' else 74,child.stderr.decode())
             epoch = 1 if kind=='register' else 2
