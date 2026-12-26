@@ -1,0 +1,27 @@
+test_epoch_and_clock_regression_refused (test_review_intent_delta.DeltaTests.test_epoch_and_clock_regression_refused) ... ok
+test_independent_pin_and_target_required (test_review_intent_delta.DeltaTests.test_independent_pin_and_target_required) ... ok
+test_matching_receipt_is_observation_only (test_review_intent_delta.DeltaTests.test_matching_receipt_is_observation_only) ... ok
+test_unchanged_snapshot_does_not_clear_intent (test_review_intent_delta.DeltaTests.test_unchanged_snapshot_does_not_clear_intent) ... ok
+test_unrelated_change_refused (test_review_intent_delta.DeltaTests.test_unrelated_change_refused) ... ok
+test_wrong_receipt_pin_refused (test_review_intent_delta.DeltaTests.test_wrong_receipt_pin_refused) ... ok
+test_census_bound (test_review_intent_witness.WitnessTests.test_census_bound) ... ok
+test_committed_receipt_under_intent_not_attributed (test_review_intent_witness.WitnessTests.test_committed_receipt_under_intent_not_attributed) ... ok
+test_corrupt_receipt_refused (test_review_intent_witness.WitnessTests.test_corrupt_receipt_refused) ... ok
+test_missing_file_and_table_never_initialized (test_review_intent_witness.WitnessTests.test_missing_file_and_table_never_initialized) ... ok
+test_missing_row_and_orphan_window_refused (test_review_intent_witness.WitnessTests.test_missing_row_and_orphan_window_refused) ... ok
+test_pending_intent_is_read_only_and_stays_held (test_review_intent_witness.WitnessTests.test_pending_intent_is_read_only_and_stays_held) ... ok
+test_state_change_invalidates_witness_pin (test_review_intent_witness.WitnessTests.test_state_change_invalidates_witness_pin) ... ok
+test_epoch_overflow_does_not_wrap (test_review_intent.IntentTests.test_epoch_overflow_does_not_wrap) ... ok
+test_failed_disarm_preserves_receipt_and_hold (test_review_intent.IntentTests.test_failed_disarm_preserves_receipt_and_hold) ... ok
+test_full_rollback_preserves_prearm_and_blocks_reopen (test_review_intent.IntentTests.test_full_rollback_preserves_prearm_and_blocks_reopen) ... ok
+test_missing_state_is_not_reinitialized (test_review_intent.IntentTests.test_missing_state_is_not_reinitialized) ... ok
+test_policy_refusal_conservatively_holds_all_writers (test_review_intent.IntentTests.test_policy_refusal_conservatively_holds_all_writers) ... ok
+test_process_death_after_prearm_before_operation (test_review_intent.IntentTests.test_process_death_after_prearm_before_operation) ... ok
+test_process_death_after_receipt_commit_before_disarm (test_review_intent.IntentTests.test_process_death_after_receipt_commit_before_disarm) ... ok
+test_second_writer_cannot_claim_armed_epoch (test_review_intent.IntentTests.test_second_writer_cannot_claim_armed_epoch) ... ok
+test_success_and_retry_clear_intent (test_review_intent.IntentTests.test_success_and_retry_clear_intent) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 2.256s
+
+OK
