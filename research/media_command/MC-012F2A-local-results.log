@@ -1,0 +1,10 @@
+clean: source=25cd0dd9814998d1d9e023ea8e472e3e372f7a8a99a4f485ef5cb603329fa7f7 derivative=27420991ddc5b629beb62d792938aa78d0f8c10df3325c29fe736928bda0b59a bytes=82647
+redaction=87272f5e19a5d833034f7c6bd38c354bb1888c096529b0e7cbf2d09e8b85eec0 metadata=8d1d51b9dddc32685dbb3f433dccd8d90de19e0eeac874f040dc4f005523208e pcm=0cd00bc9e1959bf3db1c5dc7d8e4c8f8802e4ee7bb39c3a58fc9841a3733dfa5
+frames=20 decoded_video_bytes=622080 pcm_samples=44100
+wrong-mask: refused (masked pixel mismatch)
+wrong-audio: refused (decoded audio binding mismatch)
+tagged: exact decoded media preserved; artifact=2ae60e32a295574a1db4e345095cf3931495bf06edbbe56086c5c4d59bd26a78 redaction=533339f2f0a641abdc1603de82f38bc8fdf5fbe28bf6d2114fabe3d7885aed3c
+fresh-redaction-tagged-metadata: refused (metadata tag refused)
+stale-redaction-pin: refused (binding digest mismatch)
+changed-captions: refused (binding digest mismatch)
+1/1 clean chain accepted; 5/5 negative controls refused; HOLD/PENDING/UNVERIFIED
