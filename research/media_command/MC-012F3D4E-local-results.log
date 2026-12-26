@@ -1,0 +1,19 @@
+test_census_bounds_and_clock_exhaustion (test_review_recovery_proposal.ProposalTests.test_census_bounds_and_clock_exhaustion) ... ok
+test_different_receipt_requires_investigation (test_review_recovery_proposal.ProposalTests.test_different_receipt_requires_investigation) ... ok
+test_external_floor_cannot_regress (test_review_recovery_proposal.ProposalTests.test_external_floor_cannot_regress) ... ok
+test_floor_expires_retained_windows_without_writes (test_review_recovery_proposal.ProposalTests.test_floor_expires_retained_windows_without_writes) ... ok
+test_matching_receipt_is_not_authority (test_review_recovery_proposal.ProposalTests.test_matching_receipt_is_not_authority) ... ok
+test_wrong_pin_and_changed_envelope (test_review_recovery_proposal.ProposalTests.test_wrong_pin_and_changed_envelope) ... ok
+test_completion_absent_and_matching_receipt (test_review_bound_observation.ObservationTests.test_completion_absent_and_matching_receipt) ... ok
+test_corrupt_receipt_and_orphan_window (test_review_bound_observation.ObservationTests.test_corrupt_receipt_and_orphan_window) ... ok
+test_different_receipt (test_review_bound_observation.ObservationTests.test_different_receipt) ... ok
+test_different_registration_window (test_review_bound_observation.ObservationTests.test_different_registration_window) ... ok
+test_full_rollback_held_identity_after_reopen (test_review_bound_observation.ObservationTests.test_full_rollback_held_identity_after_reopen) ... ok
+test_missing_state_and_file_not_created (test_review_bound_observation.ObservationTests.test_missing_state_and_file_not_created) ... ok
+test_registration_absent_and_matching_window (test_review_bound_observation.ObservationTests.test_registration_absent_and_matching_window) ... ok
+test_wrong_independent_identity (test_review_bound_observation.ObservationTests.test_wrong_independent_identity) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.240s
+
+OK
