@@ -1,0 +1,25 @@
+test_authenticated_commit_and_retry_reauthenticate (test_authenticated_review_completion.CompletionTests.test_authenticated_commit_and_retry_reauthenticate) ... ok
+test_blocked_inventory_receipt_keeps_all_gates (test_authenticated_review_completion.CompletionTests.test_blocked_inventory_receipt_keeps_all_gates) ... ok
+test_conflicting_authenticated_receipt_does_not_replace (test_authenticated_review_completion.CompletionTests.test_conflicting_authenticated_receipt_does_not_replace) ... ok
+test_prior_signatures_never_consume (test_authenticated_review_completion.CompletionTests.test_prior_signatures_never_consume) ... ok
+test_second_bad_signature_never_consumes_round (test_authenticated_review_completion.CompletionTests.test_second_bad_signature_never_consumes_round) ... ok
+test_substitution_and_wrong_policy_never_consume (test_authenticated_review_completion.CompletionTests.test_substitution_and_wrong_policy_never_consume) ... ok
+test_unregistered_new_target_rejected_even_authenticated (test_authenticated_review_completion.CompletionTests.test_unregistered_new_target_rejected_even_authenticated) ... ok
+test_killed_after_commit_recovers_and_fences_conflict (test_review_round_crash.CrashTests.test_killed_after_commit_recovers_and_fences_conflict) ... ok
+test_killed_before_commit_rolls_back_and_allows_retry (test_review_round_crash.CrashTests.test_killed_before_commit_rolls_back_and_allows_retry) ... ok
+test_registration_crash_after_commit_preserves_reservation (test_review_round_crash.CrashTests.test_registration_crash_after_commit_preserves_reservation) ... ok
+test_registration_crash_before_commit_is_retryable (test_review_round_crash.CrashTests.test_registration_crash_before_commit_is_retryable) ... ok
+test_commit_retry_and_restart (test_review_round_journal.JournalTests.test_commit_retry_and_restart) ... ok
+test_concurrent_conflicting_completion (test_review_round_journal.JournalTests.test_concurrent_conflicting_completion) ... ok
+test_concurrent_identical_completion (test_review_round_journal.JournalTests.test_concurrent_identical_completion) ... ok
+test_conflicting_second_receipt_does_not_overwrite (test_review_round_journal.JournalTests.test_conflicting_second_receipt_does_not_overwrite) ... ok
+test_duplicate_registration_before_and_after_completion (test_review_round_journal.JournalTests.test_duplicate_registration_before_and_after_completion) ... ok
+test_failed_update_rolls_back (test_review_round_journal.JournalTests.test_failed_update_rolls_back) ... ok
+test_gate_and_canonical_refusals (test_review_round_journal.JournalTests.test_gate_and_canonical_refusals) ... ok
+test_pending_read_and_corrupt_readback (test_review_round_journal.JournalTests.test_pending_read_and_corrupt_readback) ... ok
+test_unregistered_wrong_target_and_wrong_pin (test_review_round_journal.JournalTests.test_unregistered_wrong_target_and_wrong_pin) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 2.813s
+
+OK
