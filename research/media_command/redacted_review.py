@@ -3,15 +3,9 @@ from narration_binding import bounded, canonical, gates, match, pin, record, MAX
 from review_gate_evidence import _verify_attestations
 
 
-def verify_redacted_reviews(parent, redaction, derivative, captions, submissions, *,
-                            expected_parent_sha256, expected_redaction_sha256, expected_context,
-                            expected_issuers, expected_attestation_sha256, key_for_reviewer):
-    """Accept only fresh role attestations scoped to the verified redaction pin.
-
-    Both evidence pins must come from trusted prior verification. This bridge
-    verifies lineage, exact bytes and reviewer assertions, not pixels, metadata,
-    coverage, rights ownership or legal clearance. No inherited approval.
-    """
+def verified_redaction(parent, redaction, derivative, captions, *,
+                       expected_parent_sha256, expected_redaction_sha256):
+    """Validate exact parent/redaction pins, lineage and derivative bytes."""
     match(bounded(parent, 32768), expected_parent_sha256)
     match(bounded(redaction, 32768), expected_redaction_sha256)
     original = record(parent, 'mc-narrated-candidate-v1')
@@ -39,6 +33,21 @@ def verify_redacted_reviews(parent, redaction, derivative, captions, submissions
         raise ValueError('redaction evidence scope mismatch')
     match(bounded(derivative, MAX_MEDIA), revised['derivative_sha256'])
     match(bounded(captions, MAX_CAPTIONS), revised['captions_sha256'])
+    return original, revised
+
+
+def verify_redacted_reviews(parent, redaction, derivative, captions, submissions, *,
+                            expected_parent_sha256, expected_redaction_sha256, expected_context,
+                            expected_issuers, expected_attestation_sha256, key_for_reviewer):
+    """Accept only fresh role attestations scoped to the verified redaction pin.
+
+    Both evidence pins must come from trusted prior verification. This bridge
+    verifies lineage, exact bytes and reviewer assertions, not pixels, metadata,
+    coverage, rights ownership or legal clearance. No inherited approval.
+    """
+    _, revised = verified_redaction(parent, redaction, derivative, captions,
+                                   expected_parent_sha256=expected_parent_sha256,
+                                   expected_redaction_sha256=expected_redaction_sha256)
     checks, disposition = _verify_attestations(submissions, expected_redaction_sha256, expected_context,
                                                expected_issuers, expected_attestation_sha256, key_for_reviewer)
     return canonical(dict(schema='mc-redacted-review-evidence-v1', context=expected_context,
