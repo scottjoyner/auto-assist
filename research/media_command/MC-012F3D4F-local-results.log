@@ -1,0 +1,15 @@
+test_duplicate_identity_and_bounds (test_review_window_census.CensusTests.test_duplicate_identity_and_bounds) ... ok
+test_empty_then_exact_census (test_review_window_census.CensusTests.test_empty_then_exact_census) ... ok
+test_missing_extra_and_same_count_substitution (test_review_window_census.CensusTests.test_missing_extra_and_same_count_substitution) ... ok
+test_orphan_and_missing_window (test_review_window_census.CensusTests.test_orphan_and_missing_window) ... ok
+test_pending_intent_unchanged_and_missing_db (test_review_window_census.CensusTests.test_pending_intent_unchanged_and_missing_db) ... ok
+test_uncommitted_window_not_visible (test_review_window_census.CensusTests.test_uncommitted_window_not_visible) ... ok
+test_delete_commit (test_review_bound_snapshot.SnapshotTests.test_delete_commit) ... ok
+test_delete_rollback (test_review_bound_snapshot.SnapshotTests.test_delete_rollback) ... ok
+test_wal_commit (test_review_bound_snapshot.SnapshotTests.test_wal_commit) ... ok
+test_wal_rollback (test_review_bound_snapshot.SnapshotTests.test_wal_rollback) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.302s
+
+OK
