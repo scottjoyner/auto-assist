@@ -1,0 +1,14 @@
+test_conflicting_receipt_preserves_original (test_review_freshness.FreshnessTests.test_conflicting_receipt_preserves_original) ... ok
+test_duplicate_cannot_extend_window (test_review_freshness.FreshnessTests.test_duplicate_cannot_extend_window) ... ok
+test_expired_refusal_persists_high_water_on_restart (test_review_freshness.FreshnessTests.test_expired_refusal_persists_high_water_on_restart) ... ok
+test_failed_write_rolls_back_receipt_and_clock (test_review_freshness.FreshnessTests.test_failed_write_rolls_back_receipt_and_clock) ... ok
+test_future_and_expired_registration (test_review_freshness.FreshnessTests.test_future_and_expired_registration) ... ok
+test_inclusive_start_exclusive_end (test_review_freshness.FreshnessTests.test_inclusive_start_exclusive_end) ... ok
+test_invalid_ticks_and_windows (test_review_freshness.FreshnessTests.test_invalid_ticks_and_windows) ... ok
+test_legacy_round_without_window_refused (test_review_freshness.FreshnessTests.test_legacy_round_without_window_refused) ... ok
+test_successful_sample_persists_across_connections (test_review_freshness.FreshnessTests.test_successful_sample_persists_across_connections) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.311s
+
+OK
