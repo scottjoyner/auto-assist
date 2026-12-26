@@ -1,0 +1,48 @@
+test_blocked_and_inconclusive_inventory_cannot_be_overridden (test_unified_review.UnifiedTests.test_blocked_and_inconclusive_inventory_cannot_be_overridden) ... ok
+test_bytes_and_pins_checked_before_reviewer_keys (test_unified_review.UnifiedTests.test_bytes_and_pins_checked_before_reviewer_keys) ... ok
+test_changed_valid_metadata_invalidates_old_reviews (test_unified_review.UnifiedTests.test_changed_valid_metadata_invalidates_old_reviews) ... ok
+test_no_prior_signature_transfer (test_unified_review.UnifiedTests.test_no_prior_signature_transfer) ... ok
+test_rehashed_cross_derivative_and_gate_mutations_refused (test_unified_review.UnifiedTests.test_rehashed_cross_derivative_and_gate_mutations_refused) ... ok
+test_rehashed_rights_census_and_status_mismatch (test_unified_review.UnifiedTests.test_rehashed_rights_census_and_status_mismatch) ... ok
+test_review_verdicts_context_and_signature (test_unified_review.UnifiedTests.test_review_verdicts_context_and_signature) ... ok
+test_verified_upstream_chain_and_two_signatures_still_hold (test_unified_review.UnifiedTests.test_verified_upstream_chain_and_two_signatures_still_hold) ... ok
+test_authenticated_commit_and_retry_reauthenticate (test_authenticated_review_completion.CompletionTests.test_authenticated_commit_and_retry_reauthenticate) ... ok
+test_blocked_inventory_receipt_keeps_all_gates (test_authenticated_review_completion.CompletionTests.test_blocked_inventory_receipt_keeps_all_gates) ... ok
+test_conflicting_authenticated_receipt_does_not_replace (test_authenticated_review_completion.CompletionTests.test_conflicting_authenticated_receipt_does_not_replace) ... ok
+test_prior_signatures_never_consume (test_authenticated_review_completion.CompletionTests.test_prior_signatures_never_consume) ... ok
+test_second_bad_signature_never_consumes_round (test_authenticated_review_completion.CompletionTests.test_second_bad_signature_never_consumes_round) ... ok
+test_substitution_and_wrong_policy_never_consume (test_authenticated_review_completion.CompletionTests.test_substitution_and_wrong_policy_never_consume) ... ok
+test_unregistered_new_target_rejected_even_authenticated (test_authenticated_review_completion.CompletionTests.test_unregistered_new_target_rejected_even_authenticated) ... ok
+test_arm_failure_is_atomic (test_review_bound_intent.BoundTests.test_arm_failure_is_atomic) ... ok
+test_bad_receipt_rejected_before_prearm (test_review_bound_intent.BoundTests.test_bad_receipt_rejected_before_prearm) ... ok
+test_full_rollback_retains_exact_request (test_review_bound_intent.BoundTests.test_full_rollback_retains_exact_request) ... ok
+test_legacy_pending_intent_not_adopted (test_review_bound_intent.BoundTests.test_legacy_pending_intent_not_adopted) ... ok
+test_missing_binding_refuses_reopen (test_review_bound_intent.BoundTests.test_missing_binding_refuses_reopen) ... ok
+test_registration_abort_retains_window_digest (test_review_bound_intent.BoundTests.test_registration_abort_retains_window_digest) ... ok
+test_success_clears_binding_and_retry (test_review_bound_intent.BoundTests.test_success_clears_binding_and_retry) ... ok
+test_wrong_binding_cannot_disarm (test_review_bound_intent.BoundTests.test_wrong_binding_cannot_disarm) ... ok
+test_allowed_key_cannot_hide_arbitrary_value (test_metadata_policy.MetadataTests.test_allowed_key_cannot_hide_arbitrary_value) ... ok
+test_bad_pin_or_gate_before_probe (test_metadata_policy.MetadataTests.test_bad_pin_or_gate_before_probe) ... ok
+test_chapters_groups_and_side_data (test_metadata_policy.MetadataTests.test_chapters_groups_and_side_data) ... ok
+test_clean_and_exact_pin (test_metadata_policy.MetadataTests.test_clean_and_exact_pin) ... ok
+test_extra_stream_or_attachment (test_metadata_policy.MetadataTests.test_extra_stream_or_attachment) ... ok
+test_location_and_custom_metadata (test_metadata_policy.MetadataTests.test_location_and_custom_metadata) ... ok
+test_missing_sections_invalid_json_duplicate_and_bounds (test_metadata_policy.MetadataTests.test_missing_sections_invalid_json_duplicate_and_bounds) ... ok
+test_wrong_stream_codec_and_order (test_metadata_policy.MetadataTests.test_wrong_stream_codec_and_order) ... ok
+test_audio_mismatch_either_mux (test_narrated_redaction.RedactionTests.test_audio_mismatch_either_mux) ... ok
+test_exact_new_identity_and_hold (test_narrated_redaction.RedactionTests.test_exact_new_identity_and_hold) ... ok
+test_invalid_decoder_result (test_narrated_redaction.RedactionTests.test_invalid_decoder_result) ... ok
+test_original_pixels_bound_to_candidate (test_narrated_redaction.RedactionTests.test_original_pixels_bound_to_candidate) ... ok
+test_visual_leak_or_outside_change (test_narrated_redaction.RedactionTests.test_visual_leak_or_outside_change) ... ok
+test_wrong_pins_before_decode (test_narrated_redaction.RedactionTests.test_wrong_pins_before_decode) ... ok
+test_duplicate_identity_and_bounds (test_review_window_census.CensusTests.test_duplicate_identity_and_bounds) ... ok
+test_empty_then_exact_census (test_review_window_census.CensusTests.test_empty_then_exact_census) ... ok
+test_missing_extra_and_same_count_substitution (test_review_window_census.CensusTests.test_missing_extra_and_same_count_substitution) ... ok
+test_orphan_and_missing_window (test_review_window_census.CensusTests.test_orphan_and_missing_window) ... ok
+test_pending_intent_unchanged_and_missing_db (test_review_window_census.CensusTests.test_pending_intent_unchanged_and_missing_db) ... ok
+test_uncommitted_window_not_visible (test_review_window_census.CensusTests.test_uncommitted_window_not_visible) ... ok
+
+----------------------------------------------------------------------
+Ran 43 tests in 1.764s
+
+OK

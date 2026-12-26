@@ -1,0 +1,9 @@
+bad-review-signature: refused (gate authentication failed)
+substituted-caption: refused (binding digest mismatch)
+stale-artifact: refused (binding digest mismatch)
+location-tagged-derivative: refused (metadata tag refused)
+original=4fe89d326fdad7b55a006884db01c295afff9922b7bf48ea46073c9be2e33670 portable=ad6509372a20b13bfce68552524fdb3d2acd95a30fcbdf55166f6c374ed7fdaf bytes=82596
+frames=20 decoded_video_bytes=622080 pcm_samples=44100
+redaction=9c6a46dfba9efbecdb3cd8a8feac72688963ae874f05f94205cbbe93fca7014c metadata=c71a8ff418e5983a3a34e6c325d52acd050969ab8723e95bc7bc524b1bfe1f59 rights=c5a69e09bee83ba7e85d73f0f12087d739bb7e7b24a0620dd0314ccb1e1d26d1
+target=790bc58e84cfcf07758348bc02a4397c82b3d0c18f39ff61d22d5bae3dda0ca6 receipt=cca922cf40246fa0a390594812004cdcb10c15a6044ba342c47f52b396d82520
+1/1 physical synthetic chain accepted; 4/4 negative controls refused; exact retry and restart readback PASS; HOLD/PENDING/UNVERIFIED

@@ -1,0 +1,17 @@
+Traceback (most recent call last):
+  File "/tmp/mc-fleet-qualification.AbY26m/research/media_command/check_redaction_metadata_chain.py", line 136, in <module>
+    main()
+    ~~~~^^
+  File "/tmp/mc-fleet-qualification.AbY26m/research/media_command/check_redaction_metadata_chain.py", line 106, in main
+    observation = metadata(evidence, clean)
+  File "/tmp/mc-fleet-qualification.AbY26m/research/media_command/check_redaction_metadata_chain.py", line 101, in metadata
+    return verify_metadata(evidence, data, expected_redaction_sha256=digest(evidence),
+        probe=lambda raw: probe(paths[raw]))
+  File "/tmp/mc-fleet-qualification.AbY26m/research/media_command/metadata_policy.py", line 77, in verify_metadata
+    observation = inspect_report(probe(derivative))
+  File "/tmp/mc-fleet-qualification.AbY26m/research/media_command/metadata_policy.py", line 47, in inspect_report
+    observed = [tags(fmt, FORMAT_TAGS)]
+                ~~~~^^^^^^^^^^^^^^^^^^
+  File "/tmp/mc-fleet-qualification.AbY26m/research/media_command/metadata_policy.py", line 26, in tags
+    raise ValueError('metadata tag refused')
+ValueError: metadata tag refused
