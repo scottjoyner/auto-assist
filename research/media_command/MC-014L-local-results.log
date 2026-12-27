@@ -1,0 +1,14 @@
+test_blocked_and_inconclusive (test_native_gate_replay.ReplayTests.test_blocked_and_inconclusive) ... ok
+test_bounds_before_keys (test_native_gate_replay.ReplayTests.test_bounds_before_keys) ... ok
+test_duplicate_reviewer_policy_and_shared_key (test_native_gate_replay.ReplayTests.test_duplicate_reviewer_policy_and_shared_key) ... ok
+test_exact_replay (test_native_gate_replay.ReplayTests.test_exact_replay) ... ok
+test_new_revision_cannot_reuse_old_attestations (test_native_gate_replay.ReplayTests.test_new_revision_cannot_reuse_old_attestations) ... ok
+test_noncanonical_and_gate_scope_before_keys (test_native_gate_replay.ReplayTests.test_noncanonical_and_gate_scope_before_keys) ... ok
+test_rehashed_record_mutation (test_native_gate_replay.ReplayTests.test_rehashed_record_mutation) ... ok
+test_signature_document_and_role_substitution (test_native_gate_replay.ReplayTests.test_signature_document_and_role_substitution) ... ok
+test_stale_scope_or_wrong_record_pin_before_keys (test_native_gate_replay.ReplayTests.test_stale_scope_or_wrong_record_pin_before_keys) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.010s
+
+OK
