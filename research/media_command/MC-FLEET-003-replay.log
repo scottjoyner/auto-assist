@@ -1,0 +1,8 @@
+wrong-capsule-pin: refused (binding digest mismatch)
+inventory-signature: refused (rights inventory authentication failed)
+review-signature: refused (gate authentication failed)
+review-document: refused (binding digest mismatch)
+missing-review: refused (review census)
+gate-escalation: refused (capsule envelope)
+capsule=bbeaa77dc922b16875fe7c6872851f35f2ebbb7c1ace33ab639859944d6e3f30 bytes=3200 receipt=cca922cf40246fa0a390594812004cdcb10c15a6044ba342c47f52b396d82520
+1/1 saved-signature physical replay byte-identical; 6/6 negative controls refused; HOLD/PENDING/UNVERIFIED
