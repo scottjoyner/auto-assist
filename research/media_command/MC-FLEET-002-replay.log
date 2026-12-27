@@ -4,4 +4,3 @@ wrong-target-pin: refused (binding digest mismatch)
 redaction=9c6a46dfba9efbecdb3cd8a8feac72688963ae874f05f94205cbbe93fca7014c metadata=c71a8ff418e5983a3a34e6c325d52acd050969ab8723e95bc7bc524b1bfe1f59 rights=c5a69e09bee83ba7e85d73f0f12087d739bb7e7b24a0620dd0314ccb1e1d26d1
 target=790bc58e84cfcf07758348bc02a4397c82b3d0c18f39ff61d22d5bae3dda0ca6 receipt=cca922cf40246fa0a390594812004cdcb10c15a6044ba342c47f52b396d82520
 5/5 replay evidence records byte-identical; journal read-only match; 2/2 negative controls refused; HOLD/PENDING/UNVERIFIED
-LOG_END
