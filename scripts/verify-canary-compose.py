@@ -45,6 +45,8 @@ def validate(model):
                     errors.append(f"{name}: unsafe execution flag {key}")
             if env.get("REDIS_URL") != "redis://redis:6379/0":
                 errors.append(f"{name}: Redis must use isolated service DNS")
+            if name == "worker" and env.get("RQ_QUEUE") != "assistx":
+                errors.append("worker: queue must match API producer on isolated Redis")
             if name != "api" and env.get("ASSISTX_URL") != "http://api:8000":
                 errors.append(f"{name}: API must use isolated service DNS")
     if "canary-executor" not in services.get("hermes-adapter", {}).get("profiles", []):
