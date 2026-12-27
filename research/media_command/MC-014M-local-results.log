@@ -1,0 +1,14 @@
+test_conflicting_revision (test_native_response_journal.JournalTests.test_conflicting_revision) ... ok
+test_empty_and_missing (test_native_response_journal.JournalTests.test_empty_and_missing) ... ok
+test_exact_restart_and_retry (test_native_response_journal.JournalTests.test_exact_restart_and_retry) ... ok
+test_exclusive_initialization (test_native_response_journal.JournalTests.test_exclusive_initialization) ... ok
+test_failed_readback_rolls_back (test_native_response_journal.JournalTests.test_failed_readback_rolls_back) ... ok
+test_rehashed_scope_mutation_and_task_substitution (test_native_response_journal.JournalTests.test_rehashed_scope_mutation_and_task_substitution) ... ok
+test_tampered_stored_bytes (test_native_response_journal.JournalTests.test_tampered_stored_bytes) ... ok
+test_writer_lock_no_overwrite (test_native_response_journal.JournalTests.test_writer_lock_no_overwrite) ... ok
+test_wrong_pin_and_bounds_before_connect (test_native_response_journal.JournalTests.test_wrong_pin_and_bounds_before_connect) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.272s
+
+OK
