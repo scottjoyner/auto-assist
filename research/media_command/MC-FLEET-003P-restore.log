@@ -1,0 +1,3 @@
+historical custody and physical audit PASS; EXACT_REPLAY; state unchanged
+metrics={"min_plane_psnr_db": {"u": 48.27, "v": 48.83, "y": 48.22}, "min_slot_snr_db": 44.37, "padding_peak": 0, "padding_samples": 616, "slot_snr_db": [44.37, 58.304]}
+publication=HOLD
