@@ -1,0 +1,49 @@
+Python 3.13.5
+SQLite 3.46.1
+git version 2.47.3
+c94b3fa68856d94f2f165d13e291c98f27c98bc8 native_response_journal.py
+8495a3b3f58f8065810a920b5d25529c1919d2b8 test_native_response_journal.py
+0e7f604141a5a31a33aa5cbcb9eeebdd89ce1d6b test_native_response_process_exit.py
+ccb9e064e7d8dd9cc1ac1daa4ded27f7e51e35a4 test_native_response_hot_journal.py
+Initial run (exit 0):
+test_spilled_uncommitted_update_is_rolled_back (test_native_response_hot_journal.HotJournalTests.test_spilled_uncommitted_update_is_rolled_back) ... child exit=74; database changed; hot sidecar=35328 bytes
+read-only refused both pins; writable retry restored exact original database
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.951s
+
+OK
+Regression run:
+test_conflicting_revision (test_native_response_journal.JournalTests.test_conflicting_revision) ... ok
+test_empty_and_missing (test_native_response_journal.JournalTests.test_empty_and_missing) ... ok
+test_exact_restart_and_retry (test_native_response_journal.JournalTests.test_exact_restart_and_retry) ... ok
+test_exclusive_initialization (test_native_response_journal.JournalTests.test_exclusive_initialization) ... ok
+test_failed_readback_rolls_back (test_native_response_journal.JournalTests.test_failed_readback_rolls_back) ... ok
+test_rehashed_scope_mutation_and_task_substitution (test_native_response_journal.JournalTests.test_rehashed_scope_mutation_and_task_substitution) ... ok
+test_tampered_stored_bytes (test_native_response_journal.JournalTests.test_tampered_stored_bytes) ... ok
+test_writer_lock_no_overwrite (test_native_response_journal.JournalTests.test_writer_lock_no_overwrite) ... ok
+test_wrong_pin_and_bounds_before_connect (test_native_response_journal.JournalTests.test_wrong_pin_and_bounds_before_connect) ... ok
+test_exit_after_commit_before_acknowledgement (test_native_response_process_exit.ProcessExitTests.test_exit_after_commit_before_acknowledgement) ... after-commit: exit=73, exact recovery and retry
+ok
+test_exit_after_insert_and_readback_before_commit (test_native_response_process_exit.ProcessExitTests.test_exit_after_insert_and_readback_before_commit) ... before-commit: exit=72, read-only missing
+ok
+test_exit_before_insert (test_native_response_process_exit.ProcessExitTests.test_exit_before_insert) ... before-insert: exit=71, read-only missing
+ok
+test_spilled_uncommitted_update_is_rolled_back (test_native_response_hot_journal.HotJournalTests.test_spilled_uncommitted_update_is_rolled_back) ... child exit=74; database changed; hot sidecar=35328 bytes
+read-only refused both pins; writable retry restored exact original database
+ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 4.811s
+
+OK
+Repeat run:
+test_spilled_uncommitted_update_is_rolled_back (test_native_response_hot_journal.HotJournalTests.test_spilled_uncommitted_update_is_rolled_back) ... child exit=74; database changed; hot sidecar=35328 bytes
+read-only refused both pins; writable retry restored exact original database
+ok
+
+----------------------------------------------------------------------
+Ran 1 test in 1.487s
+
+OK
