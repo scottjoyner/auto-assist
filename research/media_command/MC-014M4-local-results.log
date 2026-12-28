@@ -1,0 +1,17 @@
+test_complete_exact_census (test_native_replay_dependencies.DependencyTests.test_complete_exact_census) ... ok
+test_fixed_census_and_empty_checkout_refused (test_native_replay_dependencies.DependencyTests.test_fixed_census_and_empty_checkout_refused) ... ok
+test_missing_dependency (test_native_replay_dependencies.DependencyTests.test_missing_dependency) ... ok
+test_oversized_dependency (test_native_replay_dependencies.DependencyTests.test_oversized_dependency) ... ok
+test_same_size_mutation (test_native_replay_dependencies.DependencyTests.test_same_size_mutation) ... ok
+test_symlink_directory (test_native_replay_dependencies.DependencyTests.test_symlink_directory) ... ok
+test_symlink_file (test_native_replay_dependencies.DependencyTests.test_symlink_file) ... ok
+test_wrong_root (test_native_replay_dependencies.DependencyTests.test_wrong_root) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.026s
+
+OK
+3.13.5 3.46.1
+git version 2.47.3
+3a75fcb4e9dc25536d2ae73e7bbd947be7a39806
+actual pinned dispatch blob: ('media_delivery_review_dispatch.py', '3a75fcb4e9dc25536d2ae73e7bbd947be7a39806')
