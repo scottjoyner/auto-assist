@@ -1,0 +1,13 @@
+test_blocked_and_inconclusive_remain_hold (test_native_response_replay.ReplayTests.test_blocked_and_inconclusive_remain_hold) ... ok
+test_exact_read_only_reauthentication (test_native_response_replay.ReplayTests.test_exact_read_only_reauthentication) ... ok
+test_inconsistent_nested_scope_hash_refused (test_native_response_replay.ReplayTests.test_inconsistent_nested_scope_hash_refused) ... ok
+test_rehashed_forged_verdict_still_refused (test_native_response_replay.ReplayTests.test_rehashed_forged_verdict_still_refused) ... ok
+test_stale_head_even_with_old_valid_pins (test_native_response_replay.ReplayTests.test_stale_head_even_with_old_valid_pins) ... ok
+test_substituted_documents_signatures_roles (test_native_response_replay.ReplayTests.test_substituted_documents_signatures_roles) ... ok
+test_wrong_independent_pins (test_native_response_replay.ReplayTests.test_wrong_independent_pins) ... ok
+test_wrong_policy (test_native_response_replay.ReplayTests.test_wrong_policy) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.066s
+
+OK
