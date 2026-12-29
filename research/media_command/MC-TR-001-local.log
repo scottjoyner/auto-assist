@@ -1,0 +1,9 @@
+test_cross_runtime_identity_and_bounds (test_native_intent_browser.BrowserIntentTests.test_cross_runtime_identity_and_bounds) ... ok
+test_noncanonical_and_size_refusal (test_native_intent_browser.BrowserIntentTests.test_noncanonical_and_size_refusal) ... ok
+test_pin_mismatch_and_snapshot (test_native_intent_browser.BrowserIntentTests.test_pin_mismatch_and_snapshot) ... ok
+test_rehashed_invalid_semantics (test_native_intent_browser.BrowserIntentTests.test_rehashed_invalid_semantics) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 8.855s
+
+OK
