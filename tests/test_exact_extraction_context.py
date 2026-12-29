@@ -5,11 +5,11 @@ SRC = b'    raise ValueError("usage total mismatch")'
 REV = "a"*40
 PATH = "src/assistx/hermes_local_usage.py"
 Q = "In validate_snapshot, copy the exact string argument of the FINAL raise ValueError statement in this excerpt. Ignore any earlier raise statements."
-def fixture():
+def fixture(model=MODEL):
     j=dict(source_file=PATH,source_revision=REV,source=SRC.decode(),source_sha256=sha(SRC),question=Q,expected="usage total mismatch")
     j["id"]=sha(json.dumps(j,sort_keys=True).encode())
     usage={"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}
-    raw=wire({"model":MODEL,"id":"response-1","choices":[{"finish_reason":"stop","message":{"content":j["expected"]}}],"usage":usage})
+    raw=wire({"model":model,"id":"response-1","choices":[{"finish_reason":"stop","message":{"content":j["expected"]}}],"usage":usage})
     r=dict(job_id=j["id"],source_sha256=j["source_sha256"],source_revision=REV,response_sha256=sha(raw),response_id="response-1",passed=True,production_claim=False,answer=j["expected"],finish="stop",usage=usage,peak_mC=76000)
     return {"job":j,"receipt":r,"response_b64":base64.b64encode(raw).decode()}
 def lookup(rev,path):
@@ -46,6 +46,15 @@ class Tests(unittest.TestCase):
         self.assertIsNone(literal("In load_export, copy the exact string argument of the single raise ValueError statement shown.",SRC.decode()+"\n"+SRC.decode()))
     def test_budget(self):
         with self.assertRaises(ValueError):compact([fixture()],lookup,1024)
+    def test_explicit_new_profile(self):
+        new="deathstar-lfm3-1.7b-q8-rx480"
+        x=fixture(new)
+        with self.assertRaises(ValueError):check(x,lookup)
+        p=compact([x],lookup,expected_model=new)
+        self.assertEqual(p["model"],new)
+        self.assertEqual(len(p["facts"]),1)
+    def test_unknown_model(self):
+        with self.assertRaises(ValueError):compact([fixture()],lookup,expected_model="unknown")
     def test_invalid_usage(self):
         x=fixture();x["receipt"]["usage"]["total_tokens"]=0
         with self.assertRaises(ValueError):check(x,lookup)
