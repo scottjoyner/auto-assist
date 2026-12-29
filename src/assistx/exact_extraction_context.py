@@ -15,6 +15,7 @@ import textwrap
 from .exact_extraction_triage import classify_exact_extraction
 
 MODEL = "deathstar-lfm3-omni-2b-q8-rx480"
+SUPPORTED_MODELS = frozenset((MODEL, "deathstar-lfm3-1.7b-q8-rx480"))
 ALLOWED = frozenset(("src/assistx/hermes_local_usage.py",
                      "src/assistx/local_review_observations.py"))
 HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -82,7 +83,8 @@ def literal(question, source):
         return value.value, method
     return None
 
-def check(row, source_lookup):
+def check(row, source_lookup, expected_model=MODEL):
+    require(expected_model in SUPPORTED_MODELS, "unsupported model")
     require(type(row) is dict and set(row) == {"job", "receipt", "response_b64"}, "record shape")
     j, r = row["job"], row["receipt"]
     require(type(j) is dict and set(j) == FIELDS and all(type(v) is str for v in j.values()), "job shape")
@@ -101,7 +103,7 @@ def check(row, source_lookup):
     out = decode(raw)
     require(type(r) is dict and r.get("passed") is True and r.get("production_claim") is False, "receipt authority")
     require(r.get("job_id") == j["id"] and r.get("source_sha256") == j["source_sha256"] and r.get("source_revision") == j["source_revision"] and r.get("response_sha256") == sha(raw), "receipt identity")
-    require(out.get("model") == MODEL and out.get("id") == r.get("response_id") and type(out.get("id")) is str and out["id"], "provider identity")
+    require(out.get("model") == expected_model and out.get("id") == r.get("response_id") and type(out.get("id")) is str and out["id"], "provider identity")
     require(type(out.get("choices")) is list and len(out["choices"]) == 1, "choice count")
     ch = out["choices"][0]
     require(ch.get("finish_reason") == r.get("finish") == "stop", "incomplete response")
@@ -120,14 +122,15 @@ def check(row, source_lookup):
             "response_id":out["id"], "prompt_tokens":usage["prompt_tokens"],
             "completion_tokens":usage["completion_tokens"], "peak_mC":r["peak_mC"]}
 
-def compact(rows, source_lookup, budget=32768):
+def compact(rows, source_lookup, budget=32768, expected_model=MODEL):
+    require(expected_model in SUPPORTED_MODELS, "unsupported model")
     require(type(rows) is list and 0 < len(rows) <= 128, "record bound")
     require(type(budget) is int and 1024 <= budget <= 65536, "wire budget")
     seen, provider = set(), set()
     facts, sources, rejected = [], {}, {}
     for row in rows:
         try:
-            f = check(row, source_lookup)
+            f = check(row, source_lookup, expected_model)
             require(f["job_id"] not in seen and f["response_id"] not in provider, "duplicate identity")
             seen.add(f["job_id"]); provider.add(f["response_id"])
             key = f["revision"] + ":" + f["path"]
@@ -137,7 +140,7 @@ def compact(rows, source_lookup, budget=32768):
             reason = str(exc) if type(exc) is ValueError else type(exc).__name__
             rejected[reason] = rejected.get(reason,0)+1
     require(facts, "no independently verified facts")
-    payload = {"schema":"assistx.deathstar-extraction-context.v1", "model":MODEL,
+    payload = {"schema":"assistx.deathstar-extraction-context.v1", "model":expected_model,
                "sources":sources,"facts":sorted(facts,key=lambda f:f["job_id"]),
                "input_records":len(rows),"rejected":rejected,"production_admission":False,
                "engineering_acceptance_verified":False,"inference_performed":False}
@@ -170,6 +173,7 @@ def main():
     p.add_argument("input",type=pathlib.Path);p.add_argument("repo",type=pathlib.Path)
     p.add_argument("output",type=pathlib.Path);p.add_argument("--budget",type=int,default=32768)
     p.add_argument("--view",type=pathlib.Path)
+    p.add_argument("--expected-model",choices=sorted(SUPPORTED_MODELS),default=MODEL)
     a=p.parse_args()
     with a.input.open("rb") as f: raw=f.read(MAX_INPUT+1)
     require(len(raw)<=MAX_INPUT,"input exceeds limit")
@@ -184,7 +188,7 @@ def main():
             require(len(b)==size,"blob size changed")
             cache[key]=b
         return cache[key]
-    payload=compact(decode(raw),lookup,a.budget)
+    payload=compact(decode(raw),lookup,a.budget,a.expected_model)
     data=wire(payload)
     view = wire(render_context(payload)) if a.view is not None else None
     with a.output.open("xb") as f:f.write(data)
