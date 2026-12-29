@@ -65,7 +65,7 @@ class RenderStore(AuthenticatedStore):
     def claim_render(self,spec,*,expected_pin,epoch,expiry,worker):
         check(spec,expected_pin)
         super().claim_worker(epoch,job(spec),expiry,worker)
-    def render_claimed(self,spec,source,*,expected_pin,worker,epoch,now_tick):
+    def require_render_lease(self,spec,*,expected_pin,worker,epoch,now_tick):
         plan,budget=check(spec,expected_pin)
         with self._transaction():
             _,clock=self._require_epoch(epoch)
@@ -75,6 +75,9 @@ class RenderStore(AuthenticatedStore):
             if now<clock or row is None or row[0]!=pack(epoch) or row[2]!='active' or unpack(row[1])<=now or assignment!=(pack(epoch),worker):
                 raise RuntimeError('render lease refused')
         resource_guard(budget)
+        return plan,budget
+    def render_claimed(self,spec,source,*,expected_pin,worker,epoch,now_tick):
+        plan,budget=self.require_render_lease(spec,expected_pin=expected_pin,worker=worker,epoch=epoch,now_tick=now_tick)
         return native.build(source,plan,work_bytes=budget)
     def complete_render(self,spec,source,artifact,manifest,receipt,signature,*,expected_pin,worker,epoch,key_for_worker,sample_tick):
         plan,budget=check(spec,expected_pin)
