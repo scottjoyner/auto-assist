@@ -1,0 +1,22 @@
+test_closed_pipes_timeout (test_subprocess_reference.SubprocessTests.test_closed_pipes_timeout) ... ok
+test_combined_cap (test_subprocess_reference.SubprocessTests.test_combined_cap) ... ok
+test_exact_cap (test_subprocess_reference.SubprocessTests.test_exact_cap) ... ok
+test_invalid_requests (test_subprocess_reference.SubprocessTests.test_invalid_requests) ... ok
+test_literal_argument (test_subprocess_reference.SubprocessTests.test_literal_argument) ... ok
+test_nonzero (test_subprocess_reference.SubprocessTests.test_nonzero) ... ok
+test_spawn_error (test_subprocess_reference.SubprocessTests.test_spawn_error) ... ok
+test_stdin_closed (test_subprocess_reference.SubprocessTests.test_stdin_closed) ... ok
+test_success_two_streams (test_subprocess_reference.SubprocessTests.test_success_two_streams) ... ok
+test_timeout_reaped (test_subprocess_reference.SubprocessTests.test_timeout_reaped) ... ok
+test_actual_output_limit (test_pre_render_request.AdmissionTests.test_actual_output_limit) ... ok
+test_actual_synthetic_media (test_pre_render_request.AdmissionTests.test_actual_synthetic_media) ... ok
+test_actual_timeout (test_pre_render_request.AdmissionTests.test_actual_timeout) ... ok
+test_independent_canonical_identity (test_pre_render_request.AdmissionTests.test_independent_canonical_identity) ... ok
+test_invalid_pin_no_spawn (test_pre_render_request.AdmissionTests.test_invalid_pin_no_spawn) ... ok
+test_pin_binds_argv_and_budgets_before_spawn (test_pre_render_request.AdmissionTests.test_pin_binds_argv_and_budgets_before_spawn) ... ok
+test_request_bounds (test_pre_render_request.AdmissionTests.test_request_bounds) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 8.800s
+
+OK
