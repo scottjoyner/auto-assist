@@ -9,8 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from assistx.retention_collector import collect_one
+ADAPTER = Path(__file__).resolve().parents[1] / "src/assistx/retention_collector.py"
 
 B, fixture, D = map(Path, sys.argv[1:])
 D.mkdir()
@@ -38,7 +37,15 @@ for i,raw in enumerate(raws):
  claims.append(c);manifests.append(m)
 def step(i,**kwargs):
  args=dict(binary=B,journal=db,source=source,root=root,claim_path=claims[i],claim_pin=pin(claims[i]),manifest=manifests[i],previous_claim=claims[i-1] if i else None,previous_manifest=manifests[i-1] if i else None)
- args.update(kwargs);return collect_one(**args)
+ args.update(kwargs)
+ command=[sys.executable,str(ADAPTER)]
+ for k,v in args.items():
+  if v is not None:
+   option={"root":"custody","claim_path":"claim"}.get(k,k.replace("_","-"))
+   command.extend(["--"+option,str(v)])
+ result=subprocess.run(command,capture_output=True,text=True,timeout=120)
+ if result.returncode:raise RuntimeError(result.stderr[-2000:])
+ return json.loads(result.stdout)
 rows=[]
 for i in range(len(raws)):
  r=step(i);assert r["next_offset"]==sum(map(len,raws[:i+1])) and r["stream_head_sha256"]==pin(claims[i]) and not r["execution_authorized"] and not r["completeness_verified"]
