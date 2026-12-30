@@ -3,7 +3,9 @@
 Canonical AssistX repository is scottjoyner/auto-assist. The opt-in module
 src/assistx/retention_collector.py invokes existing SensorGraft native journal
 commands; no parallel database, service registration or scheduling. Run via
-PYTHONPATH=src python -m assistx.retention_collector --help.
+python src/assistx/retention_collector.py --help. Direct script invocation avoids
+AssistX package initialization and runtime safety-boundary installation; the
+fixture runs a fresh Python CLI process for every step and retry.
 Each step consumes one complete physical line at externally supplied byte
 offsets, validates pinned source, claim and optional late binding, stores
 immutable copies in a private existing custody directory, verifies external
