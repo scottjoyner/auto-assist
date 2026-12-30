@@ -1,9 +1,11 @@
 """Bounded continuation of the existing native cursor without a full snapshot."""
 import json
+import hashlib
+import tempfile
 import os
 import stat
 from pathlib import Path
-from retention_collector import CAP, DP, OP, collect_one, custody, digest, native, parse_claim, require
+from retention_collector import CAP, DP, OP, is_pin, collect_one, custody, digest, native, parse_claim, require
 from retention_pending import object_bytes
 from retention_snapshot import encode
 
@@ -12,7 +14,7 @@ MAX_BYTES = MAX_HISTORY * CAP
 SCOPE = ("collector_sha256", "stream_sha256", "incarnation_sha256")
 
 
-def history(binary, journal, root, head):
+def history(binary, journal, root, head, *, batch_binary_pin=None):
     """Audit exact externally pinned chain and original source custody."""
     root = Path(root)
     require(root.is_dir() and not root.is_symlink(), "private custody root")
@@ -51,9 +53,38 @@ def history(binary, journal, root, head):
     def read(row,cmd):
         _,cp,pin,obj,mp,_=row
         check(native(binary,journal,cmd,cp,pin,obj,mp or "-"))
-    read(rows[-1],"journal-retention-read-source-head")
-    for row in rows:read(row,"journal-retention-read-source-progress")
-    read(rows[-1],"journal-retention-read-source-head")
+    if batch_binary_pin is None:
+        read(rows[-1],"journal-retention-read-source-head")
+        for row in rows:read(row,"journal-retention-read-source-progress")
+        read(rows[-1],"journal-retention-read-source-head")
+    else:
+        # Explicit version capability; never fall back after a native refusal.
+        require(is_pin(batch_binary_pin),"batch binary pin")
+        binary=Path(binary).resolve(strict=True)
+        with binary.open("rb") as f:
+            require(hashlib.file_digest(f,"sha256").hexdigest()==batch_binary_pin,"batch binary digest")
+        inputs,want=[],[]
+        for c,cp,pin,obj,mp,line in rows:
+            _,claim=object_bytes(root,pin,2048)
+            binding=None
+            if mp is not None:
+                _,binding=object_bytes(root,c["late_manifest_sha256"],32768)
+            inputs.append(dict(claim=list(claim),claim_sha256=pin,source=list(line),
+                               manifest=list(binding) if binding is not None else None))
+            kind="decisions" if line.startswith(DP) else "late" if line.startswith(OP) else "ordinary"
+            want.append(dict(checkpoint_sha256=pin,source_sha256=c["source_sha256"],
+                start=c["start"],end=c["end"],decisions_in_span=int(kind=="decisions"),
+                outcomes_in_span=int(kind=="late"),ordinary_lines=int(kind=="ordinary"),disposition=kind))
+        packet=encode(dict(schema="retention-source-audit-batch.v1",rows=inputs))
+        require(len(packet)<=72*1024*1024,"batch envelope cap")
+        with tempfile.NamedTemporaryFile(dir=root,prefix="audit-",suffix=".json") as f:
+            f.write(packet);f.flush()
+            receipt=native(binary,journal,"journal-retention-audit-source-batch",f.name,head)
+        check(receipt)
+        require(receipt.get("historical_source_reads")==len(rows)
+                and receipt.get("rows")==want
+                and type(receipt.get("journal_revision")) is int
+                and receipt["journal_revision"]>=0,"batch receipt mismatch")
     return rows,decisions,outcomes
 
 
@@ -97,8 +128,8 @@ def next_claim(rows,decisions,outcomes,line):
     return claim,manifest
 
 
-def advance(binary,journal,source,root,identity,head,expected_successor):
-    rows,decisions,outcomes=history(binary,journal,root,head)
+def advance(binary,journal,source,root,identity,head,expected_successor,*,batch_binary_pin=None):
+    rows,decisions,outcomes=history(binary,journal,root,head,batch_binary_pin=batch_binary_pin)
     line=capture_next(source,identity,rows)
     if line is None:
         require(expected_successor is None,"approved next complete line unavailable")
@@ -109,7 +140,7 @@ def advance(binary,journal,source,root,identity,head,expected_successor):
     _,prev,_,_,prev_mp,_=rows[-1]
     r=collect_one(binary,journal,source,root,cp,expected_successor,mp,prev,prev_mp)
     require(r["stream_head_sha256"]==expected_successor,"successor mismatch")
-    new,ds,oset=history(binary,journal,root,expected_successor)
+    new,ds,oset=history(binary,journal,root,expected_successor,batch_binary_pin=batch_binary_pin)
     return dict(status="ADVANCED",accepted_head=expected_successor,accepted_bytes=new[-1][0]["end"],
                 accepted_spans=len(new),pending_sequences=sorted(set(ds)-oset),execution_authorized=False,
                 completeness_verified=False)
