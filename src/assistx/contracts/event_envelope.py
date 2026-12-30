@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class AuthState(str, Enum):
@@ -36,6 +36,17 @@ class Actor(BaseModel):
     display_name: Optional[str] = None
 
 
+EVENT_LINK_TARGETS = {
+    "FOR_TASK": frozenset({"Task"}),
+    "FOR_DISPATCH": frozenset({"Dispatch"}),
+    "FOR_ASSIGNMENT": frozenset({"Assignment"}),
+    "FOR_ROUTE": frozenset({"RouteDecision"}),
+    "FOR_TRACE": frozenset({"TraceGroup"}),
+    "FOR_NODE": frozenset({"Node"}),
+    "REFERENCES": frozenset({"Evidence", "ContextPacket"}),
+}
+
+
 class EventLink(BaseModel):
     """A typed relationship from one event to a domain entity."""
 
@@ -44,6 +55,13 @@ class EventLink(BaseModel):
     rel: str = Field(..., description="Relationship name, e.g. FOR_TASK.")
     target_type: str = Field(..., description="Entity label, e.g. Task, Dispatch.")
     target_id: str = Field(..., description="Entity id the event is about.")
+
+    @model_validator(mode="after")
+    def _validate_relationship_target(self):
+        allowed = EVENT_LINK_TARGETS.get(self.rel)
+        if allowed is None or self.target_type not in allowed:
+            raise ValueError("unsupported event link relationship/target pair")
+        return self
 
 
 class EventEnvelope(BaseModel):

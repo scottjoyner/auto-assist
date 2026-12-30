@@ -193,6 +193,7 @@ def test_runtime_capabilities_fail_closed_for_unknown_backend():
 def test_manifest_api_requires_node_identity_and_omits_storage_locator(
     monkeypatch,
 ):
+    pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
     from assistx import api
 
     class CacheNeo:
@@ -252,6 +253,7 @@ def test_manifest_api_requires_node_identity_and_omits_storage_locator(
 def test_cache_event_api_records_only_authenticated_node(monkeypatch):
     from fastapi import HTTPException
 
+    pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
     from assistx import api
 
     class CacheNeo:

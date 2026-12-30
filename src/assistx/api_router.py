@@ -3,11 +3,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from fastapi import APIRouter
+
 from . import api as api_module
 from . import control_room as control_room_module
 from . import router_integration as router_integration_module
-from .api import _neo, app, auth, templates
+from .api import _neo, app, auth, auth_or_internal_service, templates
 from .control_room import LEGACY_UI_PATHS, build_control_room_router
+from .control_room_recovery import build_recovery_router
 from .control_room_runtime import install_control_room_runtime
 from .executor_claims import install_live_executor_claims
 from .executor_security import install_executor_security
@@ -16,6 +19,10 @@ from .fleet_hardware_preview import (
     build_fleet_hardware_preview_page_router,
     build_fleet_hardware_preview_router,
 )
+from .fleet_node_identity_only_route import (
+    build_identity_only_router, install_machine_legacy_task_guard,
+)
+from .mobile_agent_routes import register_mobile_agent_routes
 from .overlay_routes import build_overlay_router
 from .passive_agents import build_passive_agent_router
 from .passive_claims import build_passive_claim_router
@@ -91,11 +98,30 @@ app.include_router(
     )
 )
 app.include_router(build_control_room_router(_neo, auth, templates))
+# The recovery-island panel's data source. control_room.py calls
+# island_recovery_snapshot() to render the panel, but the HTTP ingest route that
+# feeds it was never registered, so every island heartbeat 404'd and the panel
+# rendered STALE (beelink: 31,574 consecutive failures since 2026-10-08). The
+# router is defined in control_room_recovery.py; this is registration only —
+# the route is token-gated (X-Island-Token) and size-capped there.
+app.include_router(build_recovery_router(auth))
 app.include_router(build_router_integration_router(_neo))
-app.include_router(build_runtime_projection_router(_neo, auth_dependency=auth))
+app.include_router(build_runtime_projection_router(_neo, auth_dependency=auth_or_internal_service))
 app.include_router(build_fleet_hardware_preview_router(auth_dependency=auth))
 app.include_router(build_inspection_router(auth_dependency=auth, neo_factory=_neo))
 app.include_router(build_fleet_hardware_preview_page_router(auth_dependency=auth, templates=templates))
+# Bounded API-side identity migration only: machine tokens do not grant Tasks.
+install_machine_legacy_task_guard(app)
+app.include_router(build_identity_only_router())
+
+# The iPhone, Workbench, and Tailnet Serve edge all target these exact mobile
+# routes. Defining mobile_agent_routes.py alone did not expose them in the live
+# assistx.api_router:app process (the public contract returned 404).
+# Keep the existing Tailnet identity and Basic-auth fallback; this is routing
+# registration only, not a new authentication or execution policy.
+_mobile_router = APIRouter()
+register_mobile_agent_routes(_mobile_router, auth, fleet_evidence_factory=_neo)
+app.include_router(_mobile_router)
 app.include_router(build_overlay_router())
 app.include_router(build_passive_agent_router(_neo, auth_dependency=auth))
 app.include_router(build_passive_claim_router(_neo, auth_dependency=auth))

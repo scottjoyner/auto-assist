@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import uuid
 import json
+import math
 import os
 import platform
 import subprocess
@@ -45,10 +46,37 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .kv_cache import runtime_capabilities
+from .lm_studio_client_auth import headers_for_request
 from .recovery_runbooks import RecoveryRunbookExecutor
 
 DEFAULT_CAPS = ["script"]
+
+
+class _RejectPrivilegedRedirect(urllib.request.HTTPRedirectHandler):
+    """Credentialed requests may not redirect to any other endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _privileged_request(auth: tuple[str, str] | None, headers: dict[str, str]) -> bool:
+    if auth is not None:
+        return True
+    names = {str(name).casefold() for name in headers}
+    return any(
+        name in {"authorization", "proxy-authorization", "cookie", "x-fleet-node-token"}
+        or name.endswith(("-token", "-api-key"))
+        for name in names
+    )
+
+
+def _machine_task_legacy_hold() -> bool:
+    """Machine-token intent can NEVER silently inherit operator Basic Tasks.
+
+    A separate signed, resource-fenced machine Task route does not yet exist.
+    Even an empty/partial machine credential must block legacy worker calls.
+    """
+    return "FLEET_NODE_TOKEN" in os.environ or "FLEET_NODE_IDENTITY_APPROVED_ORIGIN" in os.environ
 
 
 def _now() -> str:
@@ -63,6 +91,9 @@ def _http(
     headers: dict[str, str] | None = None,
     timeout: int = 30,
 ) -> tuple[int, Any]:
+    # Mode remains legacy until an authorized per-node token cutover.
+    # In required mode, missing/unsafe tokens stop before any HTTP request.
+    headers = headers_for_request(url, auth, headers)
     req = urllib.request.Request(url, method=method)
     if auth:
         import base64
@@ -74,20 +105,38 @@ def _http(
         req.add_header(key, value)
     if data is not None:
         req.data = json.dumps(data).encode()
+    credentialed = _privileged_request(auth, headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode()
+        if credentialed:
+            # No environment proxies, no redirects for operator Basic or
+            # machine-token headers; a redirected host must never get secrets.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RejectPrivilegedRedirect())
+            response_context = opener.open(req, timeout=timeout)
+        else:
+            response_context = urllib.request.urlopen(req, timeout=timeout)
+        with response_context as resp:
+            raw = resp.read(1024 * 1024 + 1) if credentialed else resp.read()
+            if credentialed and len(raw) > 1024 * 1024:
+                return 0, {"detail": "privileged_response_oversized"}
+            decoded = raw.decode()
             try:
-                return resp.status, json.loads(raw) if raw else {}
+                return resp.status, json.loads(decoded) if decoded else {}
             except json.JSONDecodeError:
-                return resp.status, raw
+                return resp.status, decoded
     except urllib.error.HTTPError as exc:
         try:
-            return exc.code, json.loads(exc.read().decode())
-        except Exception:
-            return exc.code, {"detail": str(exc)}
+            raw = exc.read(65536 + 1)
+            if len(raw) > 65536:
+                return exc.code, {"detail": "http_error_body_oversized"}
+            try:
+                return exc.code, json.loads(raw.decode())
+            except (UnicodeError, json.JSONDecodeError):
+                return exc.code, {"detail": "http_error_without_json"}
+        finally:
+            exc.close()
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return 0, {"detail": str(exc)}
+        # Never expose bearer tokens embedded in a URL or proxy exception.
+        return 0, {"detail": type(exc).__name__}
 
 
 def _detect_hostname() -> str:
@@ -101,15 +150,19 @@ def _detect_capabilities(lmstudio_url: str | None) -> tuple[list[str], list[str]
     if lmstudio_url:
         status, body = _http("GET", f"{lmstudio_url.rstrip('/')}/v1/models", timeout=5)
         if status == 200 and isinstance(body, dict):
-            caps.add("llm")
-            caps.add("lmstudio")
-            models = [item.get("id", "") for item in body.get("data", []) if item.get("id")]
+            rows = body.get("data")
+            if isinstance(rows, list):
+                models = [str(item["id"]) for item in rows
+                          if isinstance(item, dict) and isinstance(item.get("id"), str)
+                          and item["id"].strip()]
+            # An API listener with zero advertised models is NOT an
+            # inference-capable node (observed on x1-370 Nov 2).
+            if models:
+                caps.update(("llm", "lmstudio"))
 
     # Lightweight vision/tooling detection without importing heavyweight libs.
     for command in ("ffmpeg", "python3"):
-        if subprocess.run(
-            ["which", command], capture_output=True, text=True, check=False
-        ).returncode == 0:
+        if subprocess.run(["which", command], capture_output=True, text=True, check=False).returncode == 0:
             caps.add(command)
 
     extra = os.getenv("FLEET_CAPABILITIES", "")
@@ -146,6 +199,71 @@ def _default_model(lmstudio_url: str | None) -> str:
     except Exception:
         pass
     return "local/model"
+
+
+def _legacy_worker_recovery_denied(task: dict[str, Any]) -> bool:
+    """Deny all runbook/recovery envelopes before legacy Basic-auth claims.
+
+    A READY list entry is untrusted; the authoritative CLAIMED response must
+    be checked again. This worker has no token/session-bound recovery principal.
+    """
+    if not isinstance(task, dict):
+        return True
+    task_type = task.get("task_type")
+    if task_type is not None and not isinstance(task_type, str):
+        return True
+    if isinstance(task_type, str) and task_type.strip().lower() in {"script", "recovery"}:
+        return True
+    required = task.get("required_capabilities")
+    if required is not None:
+        if not isinstance(required, list) or any(not isinstance(c, str) for c in required):
+            return True
+        if any(c.strip().lower() == "recovery" for c in required):
+            return True
+    payload = task.get("payload")
+    if payload is not None and not isinstance(payload, dict):
+        return True
+    if isinstance(payload, dict) and "runbook" in payload:
+        return True
+    raw = task.get("payload_json")
+    if raw not in (None, ""):
+        if not isinstance(raw, str) or len(raw) > 64 * 1024:
+            return True
+        def unique(pairs):
+            out = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError("ambiguous task payload JSON")
+                out[key] = value
+            return out
+        def reject_constant(value):
+            raise ValueError("nonstandard JSON constant")
+        try:
+            decoded = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
+        except (ValueError, TypeError, RecursionError):
+            return True
+        if not isinstance(decoded, dict) or "runbook" in decoded:
+            return True
+    return False
+
+
+def _legacy_worker_llm_dispatch_eligible(
+    task: dict[str, Any], caps: list[str], lmstudio_url: str | None
+) -> bool:
+    """Require observed LLM capability and a configured local endpoint.
+
+    Legacy Basic-auth workers may not claim unsupported task types simply
+    because the READY item omits required_capabilities. This is only an
+    extra local denial, never signed runtime capacity authorization.
+    """
+    if not lmstudio_url or "llm" not in {
+        c for c in caps if isinstance(c, str)
+    }:
+        return False
+    kind = task.get("task_type")
+    return kind is None or kind == "" or (
+        isinstance(kind, str) and kind.lower() == "llm"
+    )
 
 
 def execute_task(
@@ -220,9 +338,7 @@ def execute_task(
         }
 
     if payload.get("benchmark"):
-        return _run_benchmark_cases(
-            task, payload, lmstudio_url, should_stop, saved_checkpoint
-        )
+        return _run_benchmark_cases(task, payload, lmstudio_url, should_stop, saved_checkpoint)
     if "llm" in required and lmstudio_url:
         return _run_llm_task(
             task,
@@ -347,9 +463,7 @@ def _run_llm_task(
             "progress": 0.0,
             "checkpoint": {"handler": "llm", "phase": "before_inference"},
         }
-    cache_request = (
-        payload.get("kv_cache") if isinstance(payload.get("kv_cache"), dict) else {}
-    )
+    cache_request = payload.get("kv_cache") if isinstance(payload.get("kv_cache"), dict) else {}
     cache_resolution: dict[str, Any] = {}
     request_fields: dict[str, Any] = {}
     if cache_control_url and cache_request.get("prefix_id"):
@@ -377,9 +491,7 @@ def _run_llm_task(
                 cache_resolution = resolved
                 safe_fields = {"cache_id", "cache_prompt", "session_id", "slot_id"}
                 request_fields = {
-                    key: value
-                    for key, value in (resolved.get("request_fields") or {}).items()
-                    if key in safe_fields
+                    key: value for key, value in (resolved.get("request_fields") or {}).items() if key in safe_fields
                 }
     st, body = _http(
         "POST",
@@ -414,9 +526,7 @@ def _run_llm_task(
             result["kv_cache_event"] = {
                 "cache_id": cache_id,
                 "node_id": node_id,
-                "outcome": (
-                    "RESTORE" if mode == "restore" else "HIT" if mode == "local" else "MISS"
-                ),
+                "outcome": ("RESTORE" if mode == "restore" else "HIT" if mode == "local" else "MISS"),
                 "prefix_id": cache_request.get("prefix_id"),
                 "tokens_saved": int(cache_resolution.get("tokens_saved") or 0),
                 "prefill_ms_saved": int(cache_resolution.get("prefill_ms_saved") or 0),
@@ -439,8 +549,9 @@ def _claim_and_run(
     lmstudio_url: str | None,
 ) -> None:
     task_id = str(task.get("task_id") or task.get("id") or "")
-    if not task_id:
-        return
+    if (not task_id or _legacy_worker_recovery_denied(task)
+            or not _legacy_worker_llm_dispatch_eligible(task, caps, lmstudio_url)):
+        return False  # No unfenced or unsupported work claims in legacy worker.
 
     session_id = f"{node_id}-{uuid.uuid4().hex[:8]}"
     status, claim = _http(
@@ -449,16 +560,55 @@ def _claim_and_run(
         auth=auth,
         data={
             "agent_id": node_id,
-            "capabilities": caps,
+            "capabilities": [c for c in caps if isinstance(c, str)
+                             and c.strip().lower() != "recovery"],
             "session_id": session_id,
             "lease_seconds": 900,
         },
     )
-    if status != 200 or not isinstance(claim, dict):
-        # 404/409/etc: task gone, drained, or claimed elsewhere. Report no-work
-        # so the caller sleeps instead of hot-looping on the same task.
+    if status != 200 or not isinstance(claim, dict) or claim.get("claimed") is not True:
+        # HTTP 200 with missing/false claimed is not an authorized claim.
         return False
-    claim_id = claim.get("claim_id")
+    claimed_task = claim.get("task")
+    if not isinstance(claimed_task, dict):
+        return False
+    claim_id = claimed_task.get("claim_id")
+    # The Neo4j claim response carries claim_id inside the Task, not
+    # top-level. Never send None and silently bypass a stale claim fence.
+    if not isinstance(claim_id, str) or not claim_id.strip():
+        return False
+    if claim.get("claim_id") is not None and claim.get("claim_id") != claim_id:
+        return False
+    if (claimed_task.get("id") != task_id
+            or claimed_task.get("claimed_by") != node_id
+            or claimed_task.get("status") != "CLAIMED"
+            or claimed_task.get("agent_session_id") != session_id):
+        return False
+    # A claim response can differ from the READY list. A legacy worker has no
+    # recovery principal: refuse BEFORE heartbeat, runbook or model execution.
+    # The claim lease expires under the server fence; do not complete a task
+    # that this principal was never authorized to execute.
+    if (_legacy_worker_recovery_denied(claimed_task)
+            or not _legacy_worker_llm_dispatch_eligible(
+                claimed_task, caps, lmstudio_url)):
+        return False
+    # Re-check target and capabilities on the server's authoritative claim,
+    # not only on the possibly stale READY list.  A successful CAS claim
+    # alone is not proof the newly returned task matches this worker's scope.
+    target = claimed_task.get("target_agent_id")
+    if target is not None and target != node_id:
+        return False
+    required = claimed_task.get("required_capabilities")
+    if required is not None:
+        if not isinstance(required, list) or any(
+            not isinstance(cap, str) or not cap.strip() for cap in required
+        ):
+            return False
+        permitted = {cap for cap in caps if isinstance(cap, str)
+                     and cap.strip().lower() != "recovery"}
+        if not set(required).issubset(permitted):
+            return False
+    task = claimed_task
 
     stop_heartbeat = threading.Event()
 
@@ -468,7 +618,8 @@ def _claim_and_run(
                 "POST",
                 f"{assistx_url.rstrip('/')}/api/tasks/{task_id}/heartbeat",
                 auth=auth,
-                data={"node_id": node_id, "agent_id": node_id, "claim_id": claim_id},
+                data={"node_id": node_id, "agent_id": node_id,
+                      "claim_id": claim_id, "session_id": session_id},
                 timeout=10,
             )
 
@@ -549,8 +700,23 @@ def _claim_and_run(
                         data=request,
                         timeout=300,
                     )
-                    success = llm_status == 200
+                    # HTTP 200 proves transport success, not a generated answer.
+                    # Do not count an empty choice as useful completed work.
+                    choices = body.get("choices") if isinstance(body, dict) else None
+                    first = choices[0] if isinstance(choices, list) and choices else None
+                    message = first.get("message") if isinstance(first, dict) else None
+                    generated = message.get("content") if isinstance(message, dict) else None
+                    finish_reason = first.get("finish_reason") if isinstance(first, dict) else None
+                    incomplete = (isinstance(finish_reason, str)
+                                  and finish_reason in {"length", "content_filter"})
+                    success = (llm_status == 200 and isinstance(generated, str)
+                               and bool(generated.strip()) and not incomplete)
                     result = body if isinstance(body, dict) else {"result": body}
+                    if llm_status == 200 and not success:
+                        # A truncated/filtered response is not completed work.
+                        error = ("incomplete_or_filtered_model_generation" if incomplete
+                                 else "empty_or_invalid_model_generation")
+                        result = {**result, "error": error}
         else:
             result = {"error": f"unsupported task_type={task_type}"}
     except Exception as exc:  # pragma: no cover - defensive worker boundary
@@ -561,20 +727,28 @@ def _claim_and_run(
 
     # AssistX exposes a single completion endpoint; failures are reported via
     # POST /complete with status=FAILED (no separate /fail route exists).
-    _http(
+    requested_terminal = "DONE" if success else "FAILED"
+    completion_status, completion = _http(
         "POST",
         f"{assistx_url.rstrip('/')}/api/tasks/{task_id}/complete",
         auth=auth,
         data={
             "node_id": node_id,
             "agent_id": node_id,
-            "status": "DONE" if success else "FAILED",
+            "status": requested_terminal,
             "summary": str(result.get("error") or result.get("summary") or "")[:500],
             "result": result,
             "session_id": session_id,
             "claim_id": claim_id,
         },
     )
+    acknowledged_task = completion.get("task") if isinstance(completion, dict) else None
+    if (completion_status != 200 or not isinstance(acknowledged_task, dict)
+            or acknowledged_task.get("id") != task_id
+            or acknowledged_task.get("status") != requested_terminal):
+        # A generated answer is not a committed task. Never claim success
+        # without the authoritative terminal receipt or blindly replay work.
+        return False
 
 
 def _poll_once(
@@ -585,13 +759,32 @@ def _poll_once(
     node_id: str,
     caps: list[str],
     lmstudio_url: str | None,
+    on_auth_denial: Callable[[int], None] | None = None,
+    observed_status: list[int] | None = None,
 ) -> bool:
+    if _machine_task_legacy_hold():
+        # No machine identity grants old Basic-backed Task or Router effects.
+        return False
+    # Use backend's status, agent_id and repeated capabilities contract.
+    # This worker lacks token-fenced recovery claim/heartbeat/completion;
+    # recovery tasks must remain unavailable in this legacy worker.
+    advertised_caps = sorted({cap for cap in caps
+                              if isinstance(cap, str) and cap
+                              and cap.strip().lower() != "recovery"})
+    query = urllib.parse.urlencode([
+        ("status", "READY"), ("limit", "20"), ("agent_id", node_id),
+        *(("capabilities", cap) for cap in advertised_caps),
+    ])
     status, body = _http(
         "GET",
-        f"{assistx_url.rstrip('/')}/api/agent/tasks?state=READY&limit=20",
+        f"{assistx_url.rstrip('/')}/api/agent/tasks?{query}",
         auth=auth,
         timeout=15,
     )
+    if observed_status is not None:
+        observed_status.append(status)
+    if status in {401, 403} and on_auth_denial is not None:
+        on_auth_denial(status)
     if status != 200 or not isinstance(body, dict):
         return False
     tasks = body.get("tasks", body.get("items", []))
@@ -599,11 +792,24 @@ def _poll_once(
         return False
 
     for task in tasks:
-        if not isinstance(task, dict):
+        if (not isinstance(task, dict) or _legacy_worker_recovery_denied(task)
+                or not _legacy_worker_llm_dispatch_eligible(
+                    task, caps, lmstudio_url)):
             continue
-        required = set(task.get("required_capabilities") or [])
-        if required.issubset(set(caps)):
-            _claim_and_run(
+        if task.get("target_agent_id") not in (None, node_id):
+            continue
+        required_field = task.get("required_capabilities") or []
+        if not isinstance(required_field, list) or any(
+            not isinstance(cap, str) for cap in required_field
+        ):
+            continue
+        required = set(required_field)
+        if "recovery" in required:
+            continue  # No token-bound recovery identity in this worker.
+        if required.issubset(set(advertised_caps)):
+            if not (task.get("task_id") or task.get("id")):
+                continue
+            attempted = _claim_and_run(
                 assistx_url=assistx_url,
                 router_url=router_url,
                 auth=auth,
@@ -612,7 +818,9 @@ def _poll_once(
                 task=task,
                 lmstudio_url=lmstudio_url,
             )
-            return True
+            # A rejected claim must yield; never hot-loop on the same task.
+            # Successful legacy _claim_and_run returns None after execution.
+            return attempted is not False
     return False
 
 
@@ -625,8 +833,13 @@ def run(
     lmstudio_url: str | None,
 ) -> None:
     del concurrency  # current worker loop intentionally executes one claimed task at a time
+    if _machine_task_legacy_hold():
+        raise RuntimeError("machine identity has no legacy Task authority")
+    if type(poll_interval) not in (int, float) or not math.isfinite(poll_interval) or poll_interval < 0:
+        raise ValueError("invalid_poll_interval")
     node_id = _detect_hostname()
     auth = _auth_from_env()
+    auth_denials = 0
 
     while True:
         # Re-detect per cycle: a value cached at startup is what a node booted
@@ -639,6 +852,8 @@ def run(
             data=_health_payload(node_id, caps, models),
             timeout=10,
         )
+        denied_statuses: list[int] = []
+        observed_status: list[int] = []
         worked = _poll_once(
             assistx_url=assistx_url,
             router_url=router_url,
@@ -646,25 +861,37 @@ def run(
             node_id=node_id,
             caps=caps,
             lmstudio_url=lmstudio_url,
+            on_auth_denial=denied_statuses.append,
+            observed_status=observed_status,
         )
-        if not worked:
-            time.sleep(poll_interval)
+        status = observed_status[-1] if observed_status else 0
+        if denied_statuses or status in (401, 403):
+            # Auth rejection is not an empty queue. Never guess or disclose
+            # credentials; reduce repeated unauthorized requests instead.
+            # Both branches are bounded (exponent capped, 300s ceiling).
+            if denied_statuses:
+                # Legacy on_auth_denial callback contract (origin/main):
+                # capped base and exponent.
+                auth_denials = min(auth_denials + 1, 9)
+                base = min(300.0, max(1.0, poll_interval))
+                time.sleep(min(300.0, base * (2 ** min(auth_denials - 1, 8))))
+            else:
+                # observed_status contract (targeted-poll prerequisite chain).
+                auth_denials = min(auth_denials + 1, 8)
+                time.sleep(min(300.0, max(1.0, poll_interval) * (2 ** auth_denials)))
+        elif not worked:
+            auth_denials = 0
+            time.sleep(max(1.0, poll_interval))
+        else:
+            auth_denials = 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run this machine as an AssistX fleet worker")
-    parser.add_argument(
-        "--assistx-url", default=os.getenv("FLEET_ASSISTX_URL", "http://assistx:8000")
-    )
-    parser.add_argument(
-        "--router-url", default=os.getenv("FLEET_ROUTER_URL", "http://router:8088")
-    )
-    parser.add_argument(
-        "--poll-interval", type=float, default=float(os.getenv("FLEET_POLL_INTERVAL", "10"))
-    )
-    parser.add_argument(
-        "--concurrency", type=int, default=int(os.getenv("FLEET_CONCURRENCY", "1"))
-    )
+    parser.add_argument("--assistx-url", default=os.getenv("FLEET_ASSISTX_URL", "http://assistx:8000"))
+    parser.add_argument("--router-url", default=os.getenv("FLEET_ROUTER_URL", "http://router:8088"))
+    parser.add_argument("--poll-interval", type=float, default=float(os.getenv("FLEET_POLL_INTERVAL", "10")))
+    parser.add_argument("--concurrency", type=int, default=int(os.getenv("FLEET_CONCURRENCY", "1")))
     parser.add_argument("--lmstudio-url", default=os.getenv("FLEET_LMSTUDIO_URL"))
     args = parser.parse_args()
     run(

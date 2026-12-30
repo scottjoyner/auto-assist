@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from assistx.deployment_canary import (
     CACHE_CHECKS,
     DeploymentCanary,
@@ -137,6 +139,7 @@ def test_fenced_task_canary_proves_stale_completion_rejection():
 
 
 def test_improvement_canary_proposal_is_targeted(monkeypatch):
+    pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
     from assistx import api
 
     class FakeNeo:

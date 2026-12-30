@@ -1,0 +1,94 @@
+import json
+import pytest
+from fastapi import APIRouter, FastAPI
+from fastapi.testclient import TestClient
+from assistx import mobile_agent_routes as mobile
+from test_mobile_harness_turns import Store, fixture, OWNER, SECRET
+
+PATH = "/api/v1/agent/harness-turns"
+HEADERS = {"Tailscale-User-Login": OWNER["owner_subject"]}
+
+class HTTPStore(Store):
+    def close(self):
+        pass
+
+@pytest.fixture
+def configured(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASSISTX_FLEET_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRUSTED_AUTH_HEADER", "Tailscale-User-Login")
+    monkeypatch.setenv("KIPNERTER_TAILNET_ALLOWED_LOGINS", OWNER["owner_subject"])
+    monkeypatch.setenv("KIPNERTER_HARNESS_ALLOWED_LOGINS", OWNER["owner_subject"])
+    monkeypatch.setenv("KIPNERTER_EVIDENCE_PROXY_PEERS", "127.0.0.1")
+    monkeypatch.setenv("ASSISTX_REQUIRE_OWNER_BINDING", "true")
+    monkeypatch.setenv("KIPNERTER_MOBILE_HARNESS_TURNS", "1")
+    monkeypatch.setenv("FLEET_EXECUTOR_AGENT_ID", "fleet-executor")
+    monkeypatch.setattr(mobile, "_configured_mobile_handle_secret", lambda: SECRET)
+    p, wire = fixture()
+    monkeypatch.setattr(mobile, "_current_runtime_projection", lambda: p)
+    store = HTTPStore()
+    def app(verified=True):
+        a=FastAPI()
+        if verified:
+            @a.middleware("http")
+            async def inject(request, call_next):
+                request.scope.setdefault("state", {})["verified_owner"]={**OWNER, "authenticated":True}
+                return await call_next(request)
+        router=APIRouter()
+        mobile.register_mobile_agent_routes(router, lambda *_:"legacy", fleet_evidence_factory=lambda:store)
+        a.include_router(router)
+        return a
+    return app, wire, store
+
+def _peer_client(app, peer):
+    # The pinned Starlette version has no TestClient(client=...) argument.
+    # Set the ASGI transport peer directly, not a spoofable request header.
+    async def with_peer(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "client": (peer, 12345)}
+        await app(scope, receive, send)
+    return TestClient(with_peer)
+
+
+def client(app, verified=True, peer="127.0.0.1"):
+    return _peer_client(app(verified), peer)
+
+def test_submit_observe_idempotent(configured):
+    app, wire, store=configured
+    c=client(app)
+    first=c.post(PATH,json=wire,headers=HEADERS)
+    assert first.status_code==202, first.text
+    assert first.json()["state"]=="queued"
+    assert first.headers["cache-control"]=="private, no-store"
+    assert c.get(PATH+"/"+wire["turn_id"],headers=HEADERS).json()==first.json()
+    assert c.post(PATH,json=wire,headers=HEADERS).json()==first.json()
+    assert store.writes==1
+    assert c.post(PATH,json={**wire,"conversation_id":"f"*32},headers=HEADERS).status_code==409
+
+def test_owner_and_peer_required(configured):
+    app, wire, store=configured
+    assert client(app,False).post(PATH,json=wire,headers=HEADERS).status_code==403
+    assert client(app,peer="192.0.2.1").post(PATH,json=wire,headers=HEADERS).status_code==403
+    assert client(app).post(PATH,json=wire).status_code==403
+    assert store.writes==0
+
+def test_disabled(configured,monkeypatch):
+    app,wire,store=configured
+    monkeypatch.delenv("KIPNERTER_MOBILE_HARNESS_TURNS")
+    assert client(app).post(PATH,json=wire,headers=HEADERS).status_code==404
+    assert store.writes==0
+
+def test_malformed_or_oversized(configured):
+    app,wire,store=configured
+    c=client(app)
+    assert c.post(PATH,content='{"turn_id":"a","turn_id":"b"}',headers=HEADERS).status_code==422
+    assert c.post(PATH,content="x"*65537,headers=HEADERS).status_code==413
+    assert c.post(PATH,json={**wire,"owner_subject":"spoof"},headers=HEADERS).status_code==422
+    assert store.writes==0
+
+def test_ambiguous_ack_observe(configured):
+    app,wire,store=configured
+    c=client(app)
+    store.ambiguous=True
+    assert c.post(PATH,json=wire,headers=HEADERS).status_code==503
+    assert c.get(PATH+"/"+wire["turn_id"],headers=HEADERS).json()["state"]=="queued"
+    assert store.writes==1

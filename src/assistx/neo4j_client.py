@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -361,6 +362,12 @@ class Neo4jClient:
         session_id: str | None = None,
         max_items: int = 20,
         include_sources: list[str] | None = None,
+        *,
+        prefix_id: str | None = None,
+        privacy_scope: str | None = None,
+        scope_id: str | None = None,
+        model_id: str | None = None,
+        ttl_seconds: int = 3600,
     ) -> dict[str, Any]:
         packet_id = uuid.uuid4().hex
         payload = {
@@ -369,7 +376,20 @@ class Neo4jClient:
             "query_hash": hashlib.sha1(query.encode("utf-8")).hexdigest(),
             "max_items": max_items,
             "include_sources": include_sources or [],
+            "status": "READY",
+            "expires_at_ts": int(time.time() * 1000)
+            + max(1, int(ttl_seconds)) * 1000,
         }
+        # Optional links make the packet eligible for allocation tier 3.
+        # Existing callers keep working unchanged.
+        for key, value in (
+            ("prefix_id", prefix_id),
+            ("privacy_scope", privacy_scope),
+            ("scope_id", scope_id),
+            ("model_id", model_id),
+        ):
+            if value:
+                payload[key] = value
         with self._session() as s:
             q = (
                 "CREATE (p:ContextPacket {id:$id}) "
@@ -670,6 +690,105 @@ class Neo4jClient:
                     {"parent_id": parent_id, "ticket_id": ticket_id},
                 )
             return ticket_id
+
+    def create_owned_task(
+        self,
+        *,
+        title: str,
+        task_type: str,
+        status: str,
+        kind: str | None,
+        required_capabilities: list[str] | None,
+        target_agent_id: str | None,
+        priority: str | None,
+        payload: dict[str, Any] | None,
+        idempotency_key: str | None,
+        preemptible: bool,
+        max_migrations: int,
+        owner: dict[str, str],
+    ) -> dict[str, Any]:
+        """Separate owner-scoped, create-only task writer (strict mode only).
+
+        Requires a *previously installed* Neo4j uniqueness constraint; no
+        database migration is attempted by the application. An idempotent
+        retry returns the same Task unchanged; it cannot rewrite another
+        user's stored task or mutate a task after it is claimed.
+        """
+        from .owner_identity import OWNER_CONSTRAINT, scoped_key, canonical_identity
+
+        identity = canonical_identity(owner, origin="verified task owner")
+        key = scoped_key(identity, idempotency_key or uuid.uuid4().hex)
+        creation_nonce = uuid.uuid4().hex
+        task_id = uuid.uuid4().hex
+        props = {
+            "title": title,
+            "ticket_type": task_type,
+            "status": status,
+            "kind": kind or task_type,
+            "required_capabilities": required_capabilities or [],
+            "target_agent_id": target_agent_id,
+            "priority": priority,
+            "payload_json": json.dumps(payload or {}),
+            "preemptible": bool(preemptible),
+            "max_migrations": max(0, min(int(max_migrations), 10)),
+            "owner_issuer": identity["owner_issuer"],
+            "owner_subject": identity["owner_subject"],
+        }
+
+        with self._session() as session:
+            constraint = session.run(
+                """
+                SHOW CONSTRAINTS
+                YIELD name, type, labelsOrTypes, properties
+                WHERE name=$name
+                RETURN name, type, labelsOrTypes, properties
+                LIMIT 1
+                """,
+                {"name": OWNER_CONSTRAINT},
+            ).single()
+            # Cypher 5 and Cypher 25 expose different names for the same
+            # node property uniqueness constraint. Do not accept relationship
+            # uniqueness or key/existence constraints as substitutes.
+            if (not constraint or constraint.get("type") not in
+                ("UNIQUENESS", "NODE_PROPERTY_UNIQUENESS")
+                or list(constraint.get("labelsOrTypes") or []) != ["Task"]
+                or list(constraint.get("properties") or []) != ["owner_idempotency_key"]):
+                raise ValueError("exact Task owner uniqueness constraint missing: NO_GO")
+
+            def create(tx):
+                row = tx.run(
+                    """
+                    MERGE (t:Task {owner_idempotency_key:$owner_key})
+                    ON CREATE SET t.id=$id, t.creation_nonce=$nonce,
+                        t.created_at=datetime(), t.created_at_ts=timestamp(),
+                        t.updated_at=datetime(), t.updated_at_ts=timestamp(),
+                        t += $props
+                    RETURN t.id AS id,
+                           t.creation_nonce AS creation_nonce,
+                           t.owner_issuer AS owner_issuer,
+                           t.owner_subject AS owner_subject
+                    """,
+                    {"owner_key":key, "id":task_id, "nonce":creation_nonce,
+                     "props":props},
+                ).single()
+                if not row:
+                    raise ValueError("owner task creation not acknowledged")
+                if (row.get("owner_issuer") != identity["owner_issuer"] or
+                    row.get("owner_subject") != identity["owner_subject"]):
+                    raise ValueError("owner idempotency key collision: NO_GO")
+                return {"task_id":row["id"],
+                        "created":row.get("creation_nonce")==creation_nonce,
+                        "dispatch_id":None}
+            result = session.execute_write(create)
+        if result["created"]:
+            notify_task_created(
+                task_id=result["task_id"],
+                correlation_id=(payload or {}).get("correlation_id"),
+                title=title,
+                required_capabilities=required_capabilities,
+                kind=kind,
+            )
+        return result
 
     def create_tasks_batch(self, tasks: list[dict]) -> int:
         """Create many READY tasks in a single session.
@@ -983,8 +1102,20 @@ class Neo4jClient:
                     break
             _PRIO_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3,
                           "BACKGROUND": 4, "BATCH": 5, "UNSET": 9}
-            items.sort(key=lambda t: (_PRIO_RANK.get((t.get("priority") or "UNSET").upper(), 9),
-                                      t.get("created_at_ts", 0) or 0))
+            def _stable_task_order(task: dict[str, Any]) -> tuple[int, int | float]:
+                # Older Task graph rows contain non-string priorities and mixed
+                # timestamp types. Never let one malformed READY row crash the
+                # operator list or accidentally gain high-priority ordering.
+                priority = task.get("priority")
+                rank = _PRIO_RANK.get(priority.upper(), 9) if isinstance(priority, str) else 9
+                created = task.get("created_at_ts")
+                if (isinstance(created, bool)
+                        or not isinstance(created, (int, float))
+                        or (isinstance(created, float) and not math.isfinite(created))):
+                    created = 0
+                return rank, created
+
+            items.sort(key=_stable_task_order)
             return items
 
     def claim_task(
@@ -1002,28 +1133,74 @@ class Neo4jClient:
         effective_lease = lease_seconds if lease_seconds is not None else 900
         with self._session() as s:
             if idempotency_key:
+                # A repeated claim ID alone is not authorization to reuse a
+                # lease. Fence replay on the current Task principal, session,
+                # state, expiry, audience and capability scope in the graph.
+                # No state is mutated by this lookup.
                 prior = s.run(
-                    "MATCH (t:Task {id:$task_id, claim_id:$claim_id}) RETURN t",
-                    {"task_id": task_id, "claim_id": idempotency_key},
+                    "MATCH (t:Task {id:$task_id, claim_id:$claim_id}) "
+                    "WHERE t.status='CLAIMED' "
+                    "AND t.claimed_by=$agent_id "
+                    "AND t.agent_session_id=$session_id "
+                    "AND t.lease_expires_at_ts > timestamp() "
+                    "AND (t.target_agent_id IS NULL OR t.target_agent_id=$agent_id) "
+                    "AND all(required IN coalesce(t.required_capabilities, "
+                    "t.capabilities, []) WHERE required IN $capabilities) "
+                    "AND NOT EXISTS { "
+                    "  MATCH (t)-[:DISPATCHED_AS]->(pc:Dispatch) "
+                    "  WHERE pc.paperclip_issue_id IS NOT NULL "
+                    "} "
+                    "RETURN t",
+                    {
+                        "task_id": task_id,
+                        "claim_id": idempotency_key,
+                        "agent_id": agent_id,
+                        "session_id": session_id,
+                        "capabilities": caps,
+                    },
                 ).single()
                 if prior:
-                    return {"claimed": True, "claim_id": claim_id, "idempotent": True, "task": dict(prior["t"])}
+                    task = dict(prior["t"])
+                    expiry = task.get("lease_expires_at_ts")
+                    required = task.get("required_capabilities")
+                    if required is None:
+                        required = task.get("capabilities") or []
+                    if (task.get("id") == task_id
+                            and task.get("claim_id") == claim_id
+                            and task.get("status") == "CLAIMED"
+                            and task.get("claimed_by") == agent_id
+                            and session_id
+                            and task.get("agent_session_id") == session_id
+                            and type(expiry) is int
+                            and expiry > int(time.time() * 1000)
+                            and task.get("target_agent_id") in (None, agent_id)
+                            and isinstance(required, list)
+                            and all(isinstance(cap, str) and cap in caps
+                                    for cap in required)
+                            and not task.get("paperclip_dispatched")):
+                        return {
+                            "claimed": True,
+                            "claim_id": claim_id,
+                            "idempotent": True,
+                            "task": task,
+                        }
 
             rec = s.run(
                 """
                 MATCH (t:Task {id:$task_id})
                 WHERE t.status='READY'
+                  AND coalesce(t.stale_claim_retry_hold,false)=false
+                  AND (t.claim_id IS NULL OR t.claim_id <> $claim_id)
+                  AND (coalesce(t.kind,'') <> 'native_harness_turn' OR
+                       (coalesce(t.execution_attempt,0)=0 AND 'native_harness_turn' IN $capabilities))
                 OPTIONAL MATCH (t)-[:HAS_ALLOCATION]->(ar:AllocationReservation {status:'ACTIVE'})
                 WHERE ar.expires_at_ts > timestamp()
                 WITH t, ar
                 WHERE (ar IS NULL OR ar.node_id=$agent_id)
                   AND (t.target_agent_id IS NULL OR t.target_agent_id=$agent_id)
-                  AND (
-                    size($capabilities)=0
-                    OR all(
-                      required IN coalesce(t.required_capabilities, t.capabilities, [])
-                      WHERE required IN $capabilities
-                    )
+                  AND all(
+                    required IN coalesce(t.required_capabilities, t.capabilities, [])
+                    WHERE required IN $capabilities
                   )
                   AND NOT EXISTS {
                     MATCH (t)-[:DISPATCHED_AS]->(pc:Dispatch)
@@ -1064,7 +1241,9 @@ class Neo4jClient:
                         "WITH a MATCH (t:Task {id:$task_id}) MERGE (a)-[:CLAIMED]->(t)",
                         {"sid": session_id, "agent_id": agent_id, "task_id": task_id},
                     )
-                return {"claimed": True, "task": task}
+                # Match the idempotent-claim response shape so all callers
+                # can carry the authoritative claim fence through execution.
+                return {"claimed": True, "claim_id": claim_id, "task": task}
 
             existing = s.run(
                 "MATCH (t:Task {id:$task_id}) "
@@ -1083,7 +1262,7 @@ class Neo4jClient:
             if existing["paperclip_dispatched"]:
                 return {"claimed": False, "reason": "paperclip_dispatched"}
             required = existing.get("required_capabilities") or existing.get("capabilities") or []
-            if caps and required and not all(cap in caps for cap in required):
+            if required and not all(cap in caps for cap in required):
                 return {"claimed": False, "reason": "capability_mismatch", "required_capabilities": required}
             if existing["target_agent_id"] and existing["target_agent_id"] != agent_id:
                 return {"claimed": False, "reason": "target_agent_mismatch"}
@@ -1324,6 +1503,29 @@ class Neo4jClient:
             "manifest": dict(row["k"]) if row and row["k"] else None,
         }
 
+    def list_context_packets(
+        self,
+        *,
+        prefix_id: str | None = None,
+        scope_id: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Context packets eligible for allocation tier 3 (catalog read only)."""
+        with self._session() as session:
+            rows = session.run(
+                "MATCH (p:ContextPacket) "
+                "WHERE ($prefix_id = '' OR p.prefix_id = $prefix_id) "
+                "  AND ($scope_id = '' OR p.scope_id = $scope_id) "
+                "RETURN p ORDER BY coalesce(p.created_at_ts, p.updated_at_ts, 0) DESC "
+                "LIMIT $limit",
+                {
+                    "prefix_id": prefix_id or "",
+                    "scope_id": scope_id or "",
+                    "limit": max(1, min(int(limit), 2000)),
+                },
+            )
+            return [dict(row["p"]) for row in rows]
+
     def list_kv_cache_manifests(
         self,
         *,
@@ -1368,6 +1570,60 @@ class Neo4jClient:
                 result.append(item)
             return result
 
+    def list_fleet_nodes(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        with self._session() as session:
+            rows = session.run(
+                "MATCH (n:FleetNode) RETURN n ORDER BY n.node_id LIMIT $limit",
+                {"limit": max(1, min(int(limit), 2000))},
+            )
+            return [dict(r["n"]) for r in rows]
+
+    def list_runtime_instances(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        with self._session() as session:
+            rows = session.run(
+                "MATCH (r:RuntimeInstance) RETURN r ORDER BY r.runtime_instance_id LIMIT $limit",
+                {"limit": max(1, min(int(limit), 2000))},
+            )
+            return [dict(r["r"]) for r in rows]
+
+    def list_service_endpoints(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        with self._session() as session:
+            rows = session.run(
+                "MATCH (e:ServiceEndpoint) RETURN e ORDER BY e.endpoint_id LIMIT $limit",
+                {"limit": max(1, min(int(limit), 2000))},
+            )
+            return [dict(r["e"]) for r in rows]
+
+    def list_model_endpoints(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        with self._session() as session:
+            rows = session.run(
+                "MATCH (e:ModelEndpoint) RETURN e ORDER BY e.endpoint_id LIMIT $limit",
+                {"limit": max(1, min(int(limit), 2000))},
+            )
+            return [dict(r["e"]) for r in rows]
+
+    def list_capabilities(self, *, limit: int = 2000) -> list[dict[str, Any]]:
+        with self._session() as session:
+            rows = session.run(
+                "MATCH (c:Capability) RETURN c ORDER BY c.capability_id LIMIT $limit",
+                {"limit": max(1, min(int(limit), 5000))},
+            )
+            return [dict(r["c"]) for r in rows]
+
+    def list_access_paths(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        """Approved, unexpired AccessPaths -- matches runtime_projection's
+        admission rule so discovery cannot admit a URL that projection rejects."""
+        with self._session() as session:
+            rows = session.run(
+                "MATCH (a:AccessPath) "
+                "WHERE coalesce(a.approved, false) = true "
+                "  AND coalesce(a.expires_at_ts, 0) > timestamp() "
+                "RETURN a ORDER BY a.runtime_instance_id, "
+                "coalesce(a.preference, a.priority, 100) LIMIT $limit",
+                {"limit": max(1, min(int(limit), 2000))},
+            )
+            return [dict(r["a"]) for r in rows]
+
     def kv_cache_status(self, *, limit: int = 500) -> dict[str, Any]:
         manifests = self.list_kv_cache_manifests(active_only=False, limit=limit)
         active = [
@@ -1404,11 +1660,16 @@ class Neo4jClient:
     ) -> dict[str, Any] | None:
         if status and status not in EXECUTABLE_TASK_STATUSES:
             raise ValueError(f"Unsupported task status: {status}")
+        if status in TERMINAL_TASK_STATUSES:
+            raise ValueError("Terminal task status requires fenced completion, not heartbeat")
         props = {
             "heartbeat_by": agent_id,
-            "agent_session_id": session_id,
             "heartbeat_metadata_json": json.dumps(metadata or {}),
         }
+        # Omitted session_id must not erase the claimed owner's session.
+        # This preserves compatibility without relaxing claim/lease checks.
+        if session_id is not None:
+            props["agent_session_id"] = session_id
         with self._session() as s:
             rec = s.run(
                 """
@@ -1416,7 +1677,10 @@ class Neo4jClient:
                 WHERE coalesce(t.execution_attempt, 0)=0
                    OR (
                      t.claimed_by=$agent_id
-                     AND ($claim_id IS NULL OR t.claim_id=$claim_id)
+                     AND $claim_id IS NOT NULL
+                     AND t.claim_id=$claim_id
+                     AND t.lease_expires_at_ts > timestamp()
+                     AND ($session_id IS NULL OR t.agent_session_id=$session_id)
                      AND t.status IN ['CLAIMED','RUNNING','PAUSING']
                    )
                 SET t += $props,
@@ -1436,12 +1700,18 @@ class Neo4jClient:
                     "task_id": task_id,
                     "agent_id": agent_id,
                     "claim_id": claim_id,
+                    "session_id": session_id,
                     "props": props,
                     "status": status,
                     "lease_seconds": lease_seconds,
                 },
             ).single()
             return dict(rec["t"]) if rec else None
+
+    def complete_core_task(self, *, task_id, agent_id, claim_id, projection, result):
+        from .core_graph_delivery import complete_core_task
+        return complete_core_task(self, task_id=task_id, agent_id=agent_id,
+                                  claim_id=claim_id, projection=projection, result=result)
 
     def complete_task(
         self,
@@ -1458,40 +1728,48 @@ class Neo4jClient:
             raise ValueError(f"Completion status must be one of: {sorted(TERMINAL_TASK_STATUSES)}")
         with self._session() as s:
             if idempotency_key:
+                # Idempotent completion is an exact, read-only replay, not an
+                # alternate write authority. Do not reopen or re-status a
+                # completed Task from another node/claim/terminal outcome.
                 prior = s.run(
-                    "MATCH (t:Task {id:$task_id})-[:EXECUTED_BY]->(r:AgentRun {completion_id:$completion_id}) "
-                    "RETURN t, r.id AS run_id",
-                    {"task_id": task_id, "completion_id": idempotency_key},
+                    """
+                    MATCH (t:Task {id:$task_id})-[:EXECUTED_BY]->
+                          (r:AgentRun {completion_id:$completion_id})
+                    WHERE t.status=$status
+                      AND t.completed_by=$agent_id
+                      AND r.agent=$agent_id
+                      AND r.status=$status
+                      AND ($session_id IS NULL OR t.agent_session_id=$session_id)
+                      AND (
+                        (coalesce(t.execution_attempt,0)=0
+                         AND $claim_id IS NULL AND r.claim_id IS NULL)
+                        OR ($claim_id IS NOT NULL
+                            AND t.claim_id=$claim_id
+                            AND r.claim_id=$claim_id)
+                      )
+                    RETURN t, r.id AS run_id
+                    """,
+                    {
+                        "task_id": task_id,
+                        "completion_id": idempotency_key,
+                        "agent_id": agent_id,
+                        "session_id": session_id,
+                        "status": status,
+                        "claim_id": claim_id,
+                    },
                 ).single()
                 if prior:
                     prior_task = dict(prior["t"])
-                    prior_task["run_id"] = prior["run_id"]
-                    prior_task["idempotent"] = True
-                    # Still update the task status and result even if idempotent,
-                    # so a later successful execution can un-FAIL a prior failure.
-                    if prior_task.get("status") != status:
-                        s.run(
-                            """
-                            MATCH (t:Task {id:$task_id})
-                            SET t.status=$status,
-                                t.result_summary=$summary,
-                                t.result_json=$result_json,
-                                t.completed_by=$agent_id,
-                                t.completed_at=datetime(),
-                                t.completed_at_ts=timestamp(),
-                                t.updated_at=datetime(),
-                                t.updated_at_ts=timestamp()
-                            """,
-                            {
-                                "task_id": task_id,
-                                "status": status,
-                                "summary": summary,
-                                "result_json": json.dumps(result or {}),
-                                "agent_id": agent_id,
-                            },
-                        )
-                        prior_task["status"] = status
-                    return prior_task
+                    if (prior_task.get("id") == task_id
+                            and prior_task.get("status") == status
+                            and prior_task.get("completed_by") == agent_id
+                            and (session_id is None or
+                                 prior_task.get("agent_session_id") == session_id)
+                            and (claim_id is None or
+                                 prior_task.get("claim_id") == claim_id)):
+                        prior_task["run_id"] = prior["run_id"]
+                        prior_task["idempotent"] = True
+                        return prior_task
             run_id = uuid.uuid4().hex
             rec = s.run(
                 """
@@ -1499,7 +1777,10 @@ class Neo4jClient:
                 WHERE coalesce(t.execution_attempt, 0)=0
                    OR (
                      t.claimed_by=$agent_id
-                     AND ($claim_id IS NULL OR t.claim_id=$claim_id)
+                     AND $claim_id IS NOT NULL
+                     AND t.claim_id=$claim_id
+                     AND t.lease_expires_at_ts > timestamp()
+                     AND ($session_id IS NULL OR t.agent_session_id=$session_id)
                      AND t.status IN ['CLAIMED','RUNNING']
                    )
                 SET t.status=$status,
@@ -1516,7 +1797,7 @@ class Neo4jClient:
                     t.updated_at=datetime(),
                     t.updated_at_ts=timestamp()
                 CREATE (r:AgentRun {id:$run_id, task_id:$task_id, agent:$agent_id,
-                    completion_id:$completion_id,
+                    completion_id:$completion_id, claim_id:$claim_id,
                     status:$status, summary:$summary, result_json:$result_json,
                     started_at_ts:coalesce(t.claimed_at_ts, timestamp()),
                     ended_at:datetime(), ended_at_ts:timestamp(),

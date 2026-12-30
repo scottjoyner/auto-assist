@@ -173,61 +173,63 @@ def test_sqlite_session_history_is_not_treated_as_concurrent_process_duplication
     assert supervisor.detect_duplicate_worktrees(records) == []
 
 
-def test_discover_live_sessions_readonly_query_only():
-    import sys, sqlite3
-    sys.path.insert(0, "scripts")
-    from free_subagent_supervisor import discover_live_sessions, _opencode_db_uri
-    result = discover_live_sessions(query_only=True)
-    assert isinstance(result, list)
-    # Verify path derived from HOME (not a literal hardcoded /home/scott in source)
-    db_uri = _opencode_db_uri()
-    assert db_uri.startswith("file:")
-    assert "opencode.db" in db_uri
-    # Prove mode=ro + PRAGMA query_only by asserting a write fails
+def test_discover_live_sessions_readonly_query_only(tmp_path, monkeypatch):
+    import sqlite3, time
+    # Never read or depend on an operator's actual OpenCode session DB.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    db = tmp_path / ".local" / "share" / "opencode" / "opencode.db"
+    db.parent.mkdir(parents=True)
+    with sqlite3.connect(db) as seed:
+        seed.execute(
+            "CREATE TABLE session (id TEXT, title TEXT, slug TEXT, directory TEXT, "
+            "agent TEXT, model TEXT, time_updated INTEGER, time_archived INTEGER)"
+        )
+        seed.execute("INSERT INTO session VALUES (?,?,?,?,?,?,?,?)",
+            ("synthetic-1","read-only fixture","fixture","/tmp/fixture",
+             "test-agent",json.dumps({"id":"test/model"}),
+             int(time.time()*1000),None))
+    result = supervisor.discover_live_sessions(query_only=True)
+    assert isinstance(result, list) and len(result) == 1
+    assert result[0]["session"] == "synthetic-1"
+    db_uri = supervisor._opencode_db_uri()
+    assert db_uri.startswith("file:") and "opencode.db" in db_uri
     conn = sqlite3.connect(db_uri, uri=True)
     conn.execute("PRAGMA query_only = ON")
     try:
-        conn.execute("CREATE TEMP TABLE _assert_write_fail (id INTEGER)")
-        assert False, "Write should have failed on mode=ro with query_only"
-    except sqlite3.OperationalError:
-        pass  # expected
-    conn.close()
+        import pytest
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TEMP TABLE _assert_write_fail (id INTEGER)")
+    finally:
+        conn.close()
 
 
-def test_projection_with_trace_exporter_integration():
-    import sys, json
-    sys.path.insert(0, "scripts")
+def test_discover_live_sessions_absent_db_returns_empty(tmp_path, monkeypatch):
+    # Clean CI/container hosts have no OpenCode database. Discovery is advisory
+    # and read-only; an absent database means no live sessions, not an error.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert supervisor.discover_live_sessions(query_only=True) == []
+
+
+def test_projection_with_trace_exporter_integration(tmp_path, monkeypatch):
     from free_subagent_supervisor import emit_projection
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # Test-only fixture in a disposable directory, no source tree writes.
+    trace_exporter_path = tmp_path / "empty_trace_exporter.py"
+    trace_exporter_path.write_text("def export_sessions(db_path):\n    return []\n")
 
-    # Create a temporary trace exporter module for testing
-    import importlib.util
-    import pathlib
-
-    trace_exporter_path = pathlib.Path(__file__).parent / "fixtures" / "empty_trace_exporter.py"
-    if not trace_exporter_path.exists():
-        # Create a mock trace exporter
-        trace_exporter_path.write_text('''
-import json
-import pathlib
-import sqlite3
-from typing import Any
-
-def export_sessions(db_path: pathlib.Path) -> list[dict[str, Any]]:
-    return []
-''')
-
-    # Test projection with trace exporter (will fail gracefully if no DB)
     proj = emit_projection(
         free_models=[{"id": "openrouter/claude-3.5-sonnet", "provider": "openrouter", "pricing": {"prompt": "0", "completion": "0"}}],
         state_path=FIXTURE_STATE,
-        trace_exporter_path=trace_exporter_path
+        trace_exporter_path=trace_exporter_path,
     )
-
-    # Check that trace exporter integration fields are present
-    assert "trace_records_count" in proj
-    assert "trace_records_sample" in proj
-    assert "trace_provider_summary" in proj
-    assert "trace_exporter_error" not in proj or isinstance(proj.get("trace_exporter_error"), str)
+    assert proj["trace_records_count"] == 0
+    assert proj["trace_records_status"] == "source_unavailable"
+    assert proj["trace_records_sample"] == []
+    assert proj["trace_provider_summary"] == {}
+    assert proj["trace_route_kind_summary"] == {}
+    assert proj["trace_model_attribution_summary"] == {}
+    assert proj["trace_unresolved_router_aliases"] == []
+    assert "trace_exporter_error" not in proj
 
 
 def test_trace_exporter_readonly_query_only():
@@ -914,3 +916,237 @@ def test_projection_surfaces_session_discovery_failure_and_holds(monkeypatch, tm
     assert proj["subagent_records"] == 0
     assert proj["suggested_scale_verdict"] == "hold"
     assert proj["session_discovery_error"] == "RuntimeError: opencode db unavailable"
+
+
+def test_terminate_subagent_does_not_signal_unverified_pid(monkeypatch):
+    import os
+
+    def reject_kill(*args):
+        raise AssertionError("never signal a PID from an untrusted state record")
+
+    monkeypatch.setattr(os, "kill", reject_kill)
+    result = supervisor.terminate_subagent(999999999, "sess-dead")
+    assert result["action"] == "denied_unverified_process_owner"
+    assert result["pid"] == 999999999
+
+
+def test_cleanup_stale_identifies_old_records():
+    from datetime import UTC, datetime, timedelta
+
+    with tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False) as tf:
+        path = pathlib.Path(tf.name)
+    try:
+        old_ts = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = {
+            "title": "stale-test",
+            "objective": "o",
+            "model": "openrouter/anthropic/claude-3.5-sonnet",
+            "worktree": "/tmp/wt-stale",
+            "pid": 4242,
+            "session": "stale-sess",
+            "status": "active",
+            "updated_at": old_ts,
+        }
+        path.write_text(json.dumps(rec, sort_keys=True) + "\n")
+        recs = supervisor.inspect_subagents(path)
+        targets = supervisor.cleanup_stale(recs, max_age_minutes=10)
+        assert len(targets) == 1
+        assert targets[0]["pid"] == 4242
+        assert targets[0]["reason"] == "stale"
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_cleanup_duplicates_identifies_conflicts():
+    with tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False) as tf:
+        path = pathlib.Path(tf.name)
+    try:
+        supervisor.register_subagent({
+            "title": "dup-a", "objective": "o", "model": "openrouter/anthropic/claude-3.5-sonnet",
+            "worktree": "/tmp/wt-dup", "pid": 111, "session": "sess-a", "status": "active",
+        }, path)
+        supervisor.register_subagent({
+            "title": "dup-b", "objective": "o", "model": "openrouter/anthropic/claude-3.5-sonnet",
+            "worktree": "/tmp/wt-dup", "pid": 222, "session": "sess-b", "status": "active",
+        }, path)
+        recs = supervisor.inspect_subagents(path)
+        targets = supervisor.cleanup_duplicates(recs)
+        assert len(targets) == 1
+        assert targets[0]["reason"] == "duplicate_worktree"
+        assert targets[0]["pid"] == 222
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_cleanup_looping_identifies_conflicts():
+    with tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False) as tf:
+        path = pathlib.Path(tf.name)
+    try:
+        supervisor.register_subagent({
+            "title": "loop-a", "objective": "o", "model": "openrouter/anthropic/claude-3.5-sonnet",
+            "worktree": "/tmp/wt-loop", "pid": 111, "session": "loop-sess", "status": "active",
+        }, path)
+        supervisor.register_subagent({
+            "title": "loop-b", "objective": "o", "model": "openrouter/anthropic/claude-3.5-sonnet",
+            "worktree": "/tmp/wt-loop", "pid": 222, "session": "loop-sess", "status": "running",
+        }, path)
+        recs = supervisor.inspect_subagents(path)
+        targets = supervisor.cleanup_looping(recs)
+        assert len(targets) == 1
+        assert targets[0]["reason"] == "looping"
+        assert targets[0]["pid"] == 222
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_direct_admit_subagent_denied_without_creating_state(tmp_path, monkeypatch):
+    def no_registration(*args, **kwargs):
+        raise AssertionError("admission cannot call observational registration")
+
+    monkeypatch.setattr(supervisor, "register_subagent", no_registration)
+    state = tmp_path / "never-created.jsonl"
+    result = supervisor.admit_subagent({"id": "openrouter/fixture:free"}, state)
+    assert result["admitted"] is False
+    assert result["blocked"] is True
+    assert result["dispatch_authorized"] is False
+    assert result["provider_calls"] == 0
+    assert result["state_mutated"] is False
+    assert result["reason"] == "resource_owned_process_and_admission_authority_required"
+    assert not state.exists()
+
+
+def test_direct_admit_does_not_rewrite_existing_registry(tmp_path):
+    state = tmp_path / "existing.jsonl"
+    before = b'{"status":"active","model":"fixture/existing","pid":123}\n'
+    state.write_bytes(before)
+    result = supervisor.admit_subagent({"id": "router/free"}, state)
+    assert result["admitted"] is False
+    assert state.read_bytes() == before
+
+
+def test_untrusted_registration_cannot_claim_admitted_status(tmp_path):
+    state = tmp_path / "uncreated.jsonl"
+    import pytest
+    with pytest.raises(ValueError, match="admission_state_requires_resource_owned_authority"):
+        supervisor.register_subagent({
+            "title": "fake", "model": "openrouter/fixture:free",
+            "status": " admitted ", "pid": 0, "session": ""
+        }, state)
+    assert not state.exists()
+
+
+def test_cli_rejects_direct_registered_admission(tmp_path, capsys):
+    state = tmp_path / "never-created.jsonl"
+    requested = json.dumps({"model": "openrouter/fixture:free", "status": "admitted"})
+    code = supervisor.main(["--register-subagent", requested, "--state", str(state)])
+    assert code == 1
+    response = json.loads(capsys.readouterr().out)
+    assert response["registered"] is False
+    assert "admission_state_requires_resource_owned_authority" in response["error"]
+    assert not state.exists()
+
+
+def test_registration_rejects_authority_field_even_if_status_running(tmp_path):
+    state = tmp_path / "never-created.jsonl"
+    import pytest
+    for key in ("admitted", "dispatch_authorized", "execution_authorized", "quota_authorized"):
+        with pytest.raises(ValueError, match="admission_state_requires_resource_owned_authority"):
+            supervisor.register_subagent({
+                "model": "fixture/model", "status": "running", key: True,
+            }, state)
+        assert not state.exists()
+
+
+def test_existing_registry_preserved_on_fake_admission(tmp_path):
+    state = tmp_path / "existing.jsonl"
+    state.write_text('{"status":"running","model":"fixture"}\n')
+    before = state.read_bytes()
+    import pytest
+    with pytest.raises(ValueError, match="admission_state_requires_resource_owned_authority"):
+        supervisor.register_subagent({"model": "fixture", "status": "AdMiTtEd"}, state)
+    assert state.read_bytes() == before
+
+
+def test_supervise_hold_terminates_stale_dry_run():
+    from datetime import UTC, datetime, timedelta
+
+    with tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False) as tf:
+        path = pathlib.Path(tf.name)
+    try:
+        old_ts = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = {
+            "title": "stale-supervise", "objective": "o", "model": "openrouter/anthropic/claude-3.5-sonnet",
+            "worktree": "/tmp/wt-supervise", "pid": 5555, "session": "supervise-stale",
+            "status": "active", "updated_at": old_ts,
+        }
+        path.write_text(json.dumps(rec, sort_keys=True) + "\n")
+        proj = supervisor.emit_projection(
+            free_models=[{"id": "kilo/kilo-auto/free", "provider": "kilo", "base_url": supervisor.KILO_ANONYMOUS_BASE_URL}],
+            state_path=path,
+            discover_fn=lambda query_only=True: [],
+        )
+        assert proj["suggested_scale_verdict"] == "hold"
+        result = supervisor.run_supervision_loop(projection=proj, state_path=path, dry_run=True)
+        assert result["verdict"] == "hold"
+        assert result["dry_run"] is True
+        stale_actions = [a for a in result["actions_taken"] if a["reason"] == "stale"]
+        assert len(stale_actions) == 1
+        assert stale_actions[0]["pid"] == 5555
+        assert stale_actions[0]["action"] == "dry_run"
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_supervise_healthy_admits_subagent_dry_run():
+    with tempfile.NamedTemporaryFile("w+", suffix=".jsonl", delete=False) as tf:
+        path = pathlib.Path(tf.name)
+    try:
+        proj = supervisor.emit_projection(
+            free_models=[{"id": "kilo/kilo-auto/free", "provider": "kilo", "base_url": supervisor.KILO_ANONYMOUS_BASE_URL}],
+            state_path=path,
+            discover_fn=lambda query_only=True: [],
+        )
+        assert proj["suggested_scale_verdict"] == "healthy"
+        result = supervisor.run_supervision_loop(projection=proj, state_path=path, dry_run=True)
+        assert result["verdict"] == "healthy"
+        assert result["dry_run"] is True
+        assert len(result["actions_taken"]) >= 1
+        assert any(a.get("action") == "dry_run" for a in result["actions_taken"])
+    finally:
+        path.unlink(missing_ok=True)
+
+def test_active_supervision_denies_stale_record_process_termination(monkeypatch, tmp_path):
+    def reject(*args, **kwargs):
+        raise AssertionError("active process effects must not be reached")
+
+    monkeypatch.setattr(supervisor, "terminate_subagent", reject)
+    path = tmp_path / "subagents.jsonl"
+    path.write_text('{"pid":1,"session":"forged","status":"active"}\n')
+    previous = path.read_bytes()
+    result = supervisor.run_supervision_loop(
+        projection={"suggested_scale_verdict": "hold", "subagent_records": 1},
+        state_path=path, dry_run=False)
+    assert result["verdict"] == "hold"
+    assert result["blocked"] is True
+    assert result["actions_taken"] == []
+    assert path.read_bytes() == previous
+
+
+def test_active_supervision_denies_unverified_admission(monkeypatch, tmp_path):
+    def reject(*args, **kwargs):
+        raise AssertionError("admission must require resource authority")
+
+    monkeypatch.setattr(supervisor, "admit_subagent", reject)
+    path = tmp_path / "empty.jsonl"
+    result = supervisor.run_supervision_loop(
+        projection={"suggested_scale_verdict": "healthy", "free_model_ids": ["free/example"]},
+        state_path=path, dry_run=False)
+    assert result["verdict"] == "hold"
+    assert result["requested_verdict"] == "healthy"
+    assert result["actions_taken"] == []
+    assert not path.exists()
+
+
+def test_cli_active_supervision_requires_resource_owned_authority(capsys):
+    assert supervisor.main(["--supervise", "--no-dry-run"]) == 3
+    assert "active_supervision_denied_without_resource_owned_authority" in capsys.readouterr().err

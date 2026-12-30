@@ -10,3 +10,11 @@ repos:
     hooks:
       - id: mypy
         additional_dependencies: [types-PyYAML]
+  - repo: local
+    hooks:
+      - id: secret-detection
+        name: Secret detection pre-commit hook
+        entry: .git/hooks/secret_detection.py
+        language: system
+        always_run: true
+        stages: [commit]

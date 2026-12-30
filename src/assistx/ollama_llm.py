@@ -2,7 +2,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict
 
-from .llm_client import chat as _chat, tool_json as _tool_json
+from . import llm
 from .config import settings
 from .cache import cache_get, cache_set, make_key
 from .logging_utils import get_logger
@@ -64,7 +64,7 @@ def json_chat(prompt: str, schema_hint: str | None = None, temperature: float = 
             {"role": "system", "content": SYSTEM_BASE + ("\nSchema:" + schema_hint if schema_hint else "")},
             {"role": "user", "content": prompt},
         ]
-        raw = _chat(messages, model=model, json_mode=True)
+        raw = llm.get_llm_client().chat(messages, model=model, json_mode=True)
         return raw
 
     raw = _cache_or_call(key, _do)
@@ -91,7 +91,7 @@ def text_chat(prompt: str, temperature: float = 0.2) -> str:
             {"role": "system", "content": SYSTEM_BASE},
             {"role": "user", "content": prompt},
         ]
-        return _chat(messages, model=model).strip()
+        return llm.get_llm_client().chat(messages, model=model).strip()
 
     out = _cache_or_call(key, _do)
     LLM_TOKENS.labels(model=model, mode="text").inc(_estimate_tokens(prompt))

@@ -2,14 +2,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from .contracts.event_envelope import EventEnvelope
+from .contracts.event_envelope import EVENT_LINK_TARGETS, EventEnvelope
 from .coordination_metadata import build_event_metadata
 from .neo4j_client import Neo4jClient
+
+# Reserved private graph key, separate from the public model_endpoint_id.
+# Existing collided data still requires a separately approved operator migration.
+MODEL_SERVICE_KEY_PREFIX = "model_ep:v1:"
+RESERVED_SERVICE_KEY_PREFIX = "model_ep:"
+
+
+def _model_service_key(model_endpoint_id: str) -> str:
+    """Opaque stable identity for model nodes with the ServiceEndpoint label."""
+    return MODEL_SERVICE_KEY_PREFIX + hashlib.sha256(model_endpoint_id.encode("utf-8")).hexdigest()
+
 
 SCHEMA_VERSION = "2026-06-08.v1"
 SUPPORTED_SCHEMA_VERSIONS = {"1.0", "2026-06-08.v1"}
@@ -473,6 +485,11 @@ def upsert_swarm_node(neo: Neo4jClient, payload: Dict[str, Any]) -> Dict[str, An
     props = _neo4j_props({**payload, "node_id": node_id, "status": payload.get("status") or "online"})
     capabilities = payload.get("capabilities") or []
     services = payload.get("services") or []
+    # Validate entire batch BEFORE any graph write; model_ep: is reserved.
+    for svc in services:
+        candidate = str(svc.get("endpoint_id") or f"{node_id}:{svc.get('service_type', 'service')}")
+        if candidate.startswith(RESERVED_SERVICE_KEY_PREFIX):
+            raise EventValidationError("reserved model endpoint graph identity namespace")
     with neo._session() as s:
         s.run(
             """
@@ -593,9 +610,8 @@ def probe_model_endpoint(neo: Neo4jClient, endpoint: Dict[str, Any]) -> Dict[str
         base_url = base_url[:-3]
     models_url = f"{base_url}/v1/models"
     try:
-        req = urllib.request.Request(models_url, method="GET")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = json.loads(resp.read().decode())
+        from .model_probe_transport import fetch_model_catalog
+        body = fetch_model_catalog(models_url, endpoint)
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, json.JSONDecodeError) as e:
         label = _endpoint_label(neo)
         with neo._session() as s:
@@ -688,7 +704,10 @@ def _infer_context_length(model_id: str) -> int:
 def upsert_model_endpoint(neo: Neo4jClient, payload: Dict[str, Any], event_node_id: Optional[str] = None) -> Dict[str, Any]:
     node_id = str(payload.get("node_id") or event_node_id or "unknown")
     endpoint_id = str(payload.get("model_endpoint_id") or payload.get("endpoint_id") or f"{node_id}:model:{payload.get('base_url','unknown')}")
+    service_graph_id = _model_service_key(endpoint_id)
     props = _neo4j_props({**payload, "model_endpoint_id": endpoint_id, "node_id": node_id, "status": payload.get("status") or "online"})
+    # An external/payload endpoint_id must not override the namespaced key.
+    props.pop("endpoint_id", None)
     model_ids: List[str] = []
     with neo._session() as s:
         rec = s.run(
@@ -697,16 +716,17 @@ def upsert_model_endpoint(neo: Neo4jClient, payload: Dict[str, Any], event_node_
             ON CREATE SET n.created_at=datetime(), n.created_at_ts=timestamp(), n.status='online'
             SET n.updated_at=datetime(), n.updated_at_ts=timestamp()
             MERGE (e:ModelEndpoint:ServiceEndpoint {model_endpoint_id:$endpoint_id})
-            ON CREATE SET e.created_at=datetime(), e.created_at_ts=timestamp()
+            ON CREATE SET e.created_at=datetime(), e.created_at_ts=timestamp(),
+                e.endpoint_id=$service_graph_id
             SET e += $props,
-                e.endpoint_id=coalesce(e.endpoint_id, $endpoint_id),
+                e.endpoint_id=coalesce(e.endpoint_id, $service_graph_id),
                 e.service_type='model_endpoint',
                 e.updated_at=datetime(),
                 e.updated_at_ts=timestamp()
             MERGE (n)-[:EXPOSES]->(e)
             RETURN e
             """,
-            {"node_id": node_id, "endpoint_id": endpoint_id, "props": props},
+            {"node_id": node_id, "endpoint_id": endpoint_id, "service_graph_id": service_graph_id, "props": props},
         ).single()
         for model in payload.get("models") or []:
             model_id = model.get("model_id") or f"{endpoint_id}:{model.get('served_name') or model.get('id') or model.get('name') or 'unknown'}"
@@ -1009,6 +1029,8 @@ def record_trace_event(
     assignment_id: Optional[str] = None,
     payload: Optional[Dict[str, Any]] = None,
     links: Optional[List[Dict[str, Any]]] = None,
+    source_event_id: Optional[str] = None,
+    occurred_at: Optional[datetime] = None,
 ) -> str:
     """Persist a ``(:TraceEvent)`` and wire it into its ``(:TraceGroup)``.
 
@@ -1022,8 +1044,19 @@ def record_trace_event(
     ``TraceGroup.current_state`` is recomputed from the latest event in the
     group so the control plane always reflects the most recent observation.
     """
-    event_id = f"trace:{correlation_id}:{event_type}:{uuid.uuid4().hex[:12]}"
+    # Events arriving through the durable outbox need a stable trace identity.
+    # A retry/replay must MERGE the original TraceEvent, not manufacture another
+    # random event under the same correlation group.
+    if source_event_id:
+        stable_key = f"assistx:trace:{source}:{source_event_id}"
+        event_id = f"trace:{uuid.uuid5(uuid.NAMESPACE_URL, stable_key).hex}"
+    else:
+        event_id = f"trace:{correlation_id}:{event_type}:{uuid.uuid4().hex[:12]}"
     payload_json = _json_dumps(payload or {})
+    event_ts = occurred_at or datetime.now(timezone.utc)
+    if event_ts.tzinfo is None:
+        event_ts = event_ts.replace(tzinfo=timezone.utc)
+    event_ts_ms = int(event_ts.timestamp() * 1000)
 
     # Derive explicit links from the scalar ids when the caller supplied them
     # without a structured link list.
@@ -1037,40 +1070,72 @@ def record_trace_event(
     if assignment_id and not any(l.get("target_type") == "Assignment" for l in resolved_links):
         resolved_links.append({"rel": "FOR_ASSIGNMENT", "target_type": "Assignment", "target_id": assignment_id})
 
+    # Validate all dynamic Cypher identifiers before opening a database session.
+    # Relationship types and labels are not parameterizable in Cypher, so only
+    # contract-approved pairs may reach the query construction below.
+    for link in resolved_links:
+        rel = str(link.get("rel") or "FOR_TASK").upper()
+        target_type = str(link.get("target_type") or "Task")
+        if rel not in EVENT_LINK_TARGETS or target_type not in EVENT_LINK_TARGETS[rel]:
+            raise EventValidationError("unsupported trace link relationship/target pair")
+
     with neo._session() as s:
-        s.run(
+        result = s.run(
             """
             MERGE (t:TraceEvent {event_id:$event_id})
-            ON CREATE SET t.created_at=datetime(), t.created_at_ts=timestamp()
-            SET t.correlation_id=$correlation_id,
+            ON CREATE SET
+                t.created_at=datetime(),
+                t.created_at_ts=timestamp(),
+                t.correlation_id=$correlation_id,
                 t.event_type=$event_type,
                 t.source=$source,
+                t.source_event_id=$source_event_id,
                 t.task_id=$task_id,
                 t.dispatch_id=$dispatch_id,
                 t.route_id=$route_id,
                 t.assignment_id=$assignment_id,
                 t.payload_json=$payload_json,
-                t.ts=datetime(),
-                t.ts_ms=timestamp()
+                t.ts=$event_ts,
+                t.ts_ms=$event_ts_ms
+            RETURN t.correlation_id AS correlation_id,
+                   t.event_type AS event_type,
+                   t.source AS source,
+                   t.source_event_id AS source_event_id,
+                   t.payload_json AS payload_json
             """,
             {
                 "event_id": event_id,
                 "correlation_id": correlation_id,
                 "event_type": event_type,
                 "source": source,
+                "source_event_id": source_event_id,
+                "event_ts": event_ts,
+                "event_ts_ms": event_ts_ms,
                 "task_id": task_id,
                 "dispatch_id": dispatch_id,
                 "route_id": route_id,
                 "assignment_id": assignment_id,
                 "payload_json": payload_json,
             },
-        ).consume()
+        )
+        trace = result.single()
+        if (
+            not trace
+            or trace["correlation_id"] != correlation_id
+            or trace["event_type"] != event_type
+            or trace["source"] != source
+            or trace["source_event_id"] != source_event_id
+            or trace["payload_json"] != payload_json
+        ):
+            raise ValueError("stable trace event identity conflicts with existing content")
 
         # Link to the domain nodes this event is about.
         for link in resolved_links:
             rel = str(link.get("rel") or "FOR_TASK").upper()
             target_type = str(link.get("target_type") or "Task")
             target_id = str(link.get("target_id") or "")
+            if rel not in EVENT_LINK_TARGETS or target_type not in EVENT_LINK_TARGETS[rel]:
+                raise EventValidationError("unsupported trace link relationship/target pair")
             if not target_id:
                 continue
             s.run(
@@ -1178,6 +1243,7 @@ def record_trace_from_envelope(
     neo: Neo4jClient,
     envelope: EventEnvelope,
     source: Optional[str] = None,
+    source_event_id: Optional[str] = None,
 ) -> str:
     """Record a trace event from a canonical ``EventEnvelope``.
 
@@ -1193,6 +1259,8 @@ def record_trace_from_envelope(
         source=source or str(envelope.source_repo),
         payload=dict(envelope.payload or {}),
         links=links,
+        source_event_id=source_event_id,
+        occurred_at=envelope.ts,
     )
 
 
@@ -1231,6 +1299,12 @@ def list_traces(
             // event-count list would be unreadable.
             WITH g, events, first_ts, last_ts, types,
                  CASE
+                   WHEN g.correlation_id STARTS WITH 'agentloop:' AND any(x IN types WHERE x IN [
+                     'agentloop.run.publication_denied','agentloop.run.denied','agentloop.run.invalid_result',
+                     'agentloop.run.invalid_tool_result','agentloop.run.tool_rejected',
+                     'agentloop.run.budget_exhausted','agentloop.run.repeated_tool']) THEN "failed"
+                   WHEN g.correlation_id STARTS WITH 'agentloop:' AND any(x IN types WHERE x IN [
+                     'agentloop.inference.unconfirmed','agentloop.tool.unconfirmed']) THEN "open"
                    WHEN any(x IN types WHERE x ENDS WITH ".failed") THEN "failed"
                    WHEN any(x IN types WHERE x ENDS WITH ".completed")
                      OR any(x IN types WHERE x ENDS WITH ".accepted") THEN "completed"
@@ -1258,6 +1332,10 @@ def list_traces(
             }
             for row in rows
         ]
+        # Only exact agent-loop IDs already selected by the bounded index.
+        from .agent_loop_trace_summary import enrich_index
+        if os.getenv("KIPNERTER_GATEWAY_TRACE_SURFACE", "0") == "1":
+            enrich_index(s, traces)
     return {"traces": traces, "total": total, "limit": limit, "offset": offset}
 
 

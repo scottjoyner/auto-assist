@@ -11,6 +11,7 @@ Tests for the new dashboard features including:
 import pytest
 from fastapi.testclient import TestClient
 
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 import assistx.api as api
 from assistx.api import app
 from assistx.llm import client as llm_client

@@ -1,3 +1,5 @@
+import pytest
+
 from assistx.execution_control import ExecutionControlPlane
 
 
@@ -147,6 +149,7 @@ def test_preemption_requires_running_preemptible_task():
 
 
 def test_claim_endpoint_does_not_forward_an_unsupported_claim_token(monkeypatch):
+    pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
     from assistx import api
 
     class ClaimNeo:

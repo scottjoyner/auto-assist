@@ -326,6 +326,7 @@ def _tx_claim_passive_task(tx: Any, body: PassiveClaimIn, claim_id: str, now_ms:
         MATCH (t:Task)
         WHERE coalesce(t.id, t.task_id) = $task_id
           AND toUpper(coalesce(t.status, 'READY')) IN ['READY','REVIEW']
+          AND coalesce(t.stale_claim_retry_hold,false)=false
         SET t.previous_status = t.status,
             t.status = 'CLAIMED_PASSIVE',
             t.passive_claim_id = $claim_id,

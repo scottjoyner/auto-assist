@@ -1,3 +1,6 @@
+import pytest
+
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 import assistx.api as api
 import assistx.fleet_executor as fleet_executor
 

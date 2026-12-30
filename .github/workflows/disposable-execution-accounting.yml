@@ -1,0 +1,47 @@
+name: Selected execution accounting real graph qualification
+
+on:
+  pull_request:
+    paths:
+      - 'src/assistx/model_specific_*.py'
+      - 'src/assistx/core_completion_evidence.py'
+      - 'src/assistx/execution_receipt_*.py'
+      - 'src/assistx/mobile_agent_routes.py'
+      - 'src/assistx/swarm_core.py'
+      - 'src/assistx/mobile_trace_projection.py'
+      - 'src/assistx/mobile_inference_receipts.py'
+      - 'tests/test_disposable_execution_accounting.py'
+      - 'scripts/qualify-disposable-execution-accounting.sh'
+      - '.github/workflows/disposable-execution-accounting.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['neo4j:5.26.30', 'neo4j:2026.08.1']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install repository test dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Acquire disposable Community producer
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: docker pull "$IMAGE"
+      - name: Qualify actual graph writes and read projections
+        env:
+          IMAGE: ${{ matrix.image }}
+          KIPNERTER_RUN_DISPOSABLE_GRAPH: '1'
+        run: bash scripts/qualify-disposable-execution-accounting.sh "$IMAGE"

@@ -1,4 +1,4 @@
-from . import config, llm_client
+from . import config, llm, llm_client  # llm_client retained for backward compatibility
 
 
 def _install_runtime_safety_boundaries() -> None:
@@ -23,5 +23,5 @@ def _install_runtime_safety_boundaries() -> None:
 
 _install_runtime_safety_boundaries()
 
-__all__ = ["__version__", "llm_client", "config"]
+__all__ = ["__version__", "llm", "llm_client", "config"]
 __version__ = "0.1.0"

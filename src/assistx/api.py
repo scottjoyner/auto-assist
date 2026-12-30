@@ -29,11 +29,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from .deps import load_aioredis_module, load_prometheus_client, load_queue_class, load_redis_module, multipart_available
 from .logging_utils import install_logging_middleware, setup_logging
 from .runtime import build_runtime_health, runtime_profile, validate_runtime_configuration
+from .internal_service_auth import internal_service_identity
+from .magnitude_publisher_auth import magnitude_publisher_identity
 from .benchmark_controller import BenchmarkController, publish_benchmark_outcome
 from .controller_runtime import Neo4jControllerStore
 from .loadout_control import LoadoutControlPlane, Neo4jLoadoutStore
 from .capacity_forecast import build_capacity_forecast
 from .allocation_engine import build_allocation_plan
+from .dashboard_readonly import derive_dashboard_health
 from .diagnosis_engine import diagnose_incident
 from .diagnostic_probes import execute_diagnostic_probes
 from .execution_control import ExecutionControlPlane, start_execution_reconciler
@@ -54,6 +57,7 @@ from .recovery_runbooks import build_runbook, sign_runbook
 from .node_identity import verify_node_token
 from .operations_readiness import build_operations_readiness
 from .self_healing import SelfHealingController
+from .router_admin_transport import RouterAdminReadDenied, fetch_router_admin_ops_summary
 
 CONTENT_TYPE_LATEST, generate_latest = load_prometheus_client()
 redis = load_redis_module()
@@ -524,6 +528,8 @@ _api_logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from .core_startup import seal_core_executor, start_bound_executor
+    core_dispatch = seal_core_executor(app)
     validate_runtime_configuration(strict=True)
     try:
         neo = Neo4jClient()
@@ -562,8 +568,11 @@ async def lifespan(app: FastAPI):
         _lifespan_logger.warning(f"Stale claim reaper not started: {e}")
     try:
         from .fleet_executor import _start_executor_loop
-        _start_executor_loop()
+        start_bound_executor(core_dispatch, _start_executor_loop)
     except Exception as e:
+        if core_dispatch is not None:
+            # Explicitly bound startup must never silently fall back.
+            raise RuntimeError("configured core executor startup failed") from None
         _lifespan_logger.warning(f"Fleet executor not started: {e}")
     try:
         start_recovery_reconciler(Neo4jClient)
@@ -661,7 +670,7 @@ app.add_middleware(
 )
 
 # Include the Phase 2 swarm router with auth dependency
-from .swarm_routes import router as swarm_router, set_auth_dependency
+from .swarm_routes import router as swarm_router, set_auth_dependency, set_service_auth_dependency
 app.include_router(swarm_router)
 
 # Mount static & templates like v1
@@ -796,8 +805,28 @@ def auth(
     return user
 
 
-# Inject the auth dependency into swarm routes
+def internal_service_token_auth(request: Request) -> str:
+    """Authenticate the narrowly scoped router service token without operator credentials."""
+    identity = internal_service_identity(request)
+    if identity is None:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return identity
+
+
+def auth_or_internal_service(
+    request: Request,
+    credentials: HTTPBasicCredentials | None = Depends(security),
+) -> str:
+    """Operator auth plus least-privilege internal access for runtime projection reads."""
+    user = _auth_user_from_credentials(request, credentials)
+    if user is not None:
+        return user
+    return internal_service_token_auth(request)
+
+
+# Inject operator and narrowly scoped machine auth into their respective routes.
 set_auth_dependency(auth)
+set_service_auth_dependency(internal_service_token_auth)
 
 
 _neo_instance: Optional[Neo4jClient] = None
@@ -808,6 +837,16 @@ def _neo() -> Neo4jClient:
         _neo_instance = Neo4jClient()
         _neo_instance.shared = True
     return _neo_instance
+
+
+# Fleet discovery (background thread, every REGISTRY_TTL seconds) must reuse
+# this long-lived shared client instead of constructing a new driver pool.
+# Late import avoids an api <-> fleet import cycle; the provider is lazy.
+try:
+    from .fleet import set_neo_client_provider
+    set_neo_client_provider(_neo)
+except Exception:  # pragma: no cover - enrichment is best-effort
+    pass
 
 _neo_fleet_instance: Optional[Neo4jClient] = None
 _benchmark_controller = BenchmarkController()
@@ -830,9 +869,11 @@ def _neo_fleet() -> Neo4jClient:
     return _neo_fleet_instance
 
 _paperclip_client: Optional[PaperclipClient] = None
+from .workflow_drain import startup_workflow_mode, queue_class, permits_new_claim
+
 _workflow_control_lock = threading.Lock()
 _workflow_control_state: Dict[str, Any] = {
-    "mode": "resume",  # resume | drain
+    "mode": startup_workflow_mode(),  # resume | drain
     "max_concurrent_workflows": 20,
     "max_batch_backlog": 200,
     "updated_at_ts": 0,
@@ -974,12 +1015,10 @@ def _is_claim_allowed_for_workflow_control(task: Dict[str, Any]) -> tuple[bool, 
     mode = str(_get_workflow_control().get("mode") or "resume")
     if mode != "drain":
         return True, ""
-    payload = _json_dict(task.get("payload_json"))
-    queue_class = str(payload.get("queue_class") or task.get("queue_class") or "interactive")
-    # During drain mode, only critical queue-class tasks can be newly claimed.
-    if queue_class == "critical":
+    qclass = queue_class(task)
+    if permits_new_claim(mode, task):
         return True, ""
-    return False, f"workflow control is in drain mode; queue_class={queue_class} is paused"
+    return False, f"workflow control is in drain mode; queue_class={qclass} is paused"
 
 
 def _queue_class_for_task(task: Dict[str, Any]) -> str:
@@ -1121,7 +1160,7 @@ def _apply_workflow_admission(tasks: List[Dict[str, Any]], runtime: Dict[str, in
         else:
             prio = str((task.get("payload_json") or {}).get("priority", task.get("priority") or "")).upper()
         is_urgent = prio in ("CRITICAL", "HIGH")
-        if mode == "drain" and qclass != "critical" and not is_urgent:
+        if not permits_new_claim(mode, task):
             continue
         if running >= max_running and qclass != "critical" and not is_urgent:
             continue
@@ -1284,23 +1323,36 @@ def _fetch_auto_router_fleet_report() -> dict[str, Any]:
         }
 
     source_url = f"{base_url}/admin/ops/summary"
+    admin_token = os.getenv("AUTO_ROUTER_ADMIN_TOKEN", "").strip()
     try:
-        summary = _fetch_json(source_url)
-    except Exception as exc:
+        summary = fetch_router_admin_ops_summary(base_url, admin_token)
+    except RouterAdminReadDenied as exc:
+        reason = str(exc)
+    except Exception:
+        reason = "router_admin_read_unavailable"
+    else:
+        reason = None
+    if reason is not None:
         return {
             "ok": False,
             "configured": True,
             "source_url": source_url,
-            "error": str(exc)[:500],
+            "error": reason,
             "report": {},
             "summary": {},
             "loadouts": [],
             "task_profiles": [],
         }
 
-    report = summary.get("fleet_loadout_report") or {}
+    raw_report = summary.get("fleet_loadout_report") if isinstance(summary, dict) else None
+    report = raw_report if isinstance(raw_report, dict) else {}
+    summary = summary if isinstance(summary, dict) else {}
+    # Fail closed: a router report that carries its own verdict is only green
+    # when that verdict is affirmative. A truthy string/int/null verdict must
+    # not be reinterpreted as success by this endpoint.
+    report_ok = bool(report) and ("ok" not in report or report.get("ok") is True)
     return {
-        "ok": bool(report),
+        "ok": report_ok,
         "configured": True,
         "source_url": source_url,
         "captured_at": report.get("captured_at"),
@@ -2387,6 +2439,106 @@ def api_recovery_evidence_bundle(proposal_id: str, user: str = Depends(auth)):
         neo.close()
 
 
+
+
+
+@app.get("/api/fleet/local-review-observations")
+def api_local_review_observations(user: str = Depends(auth)):
+    """Operator-only historical local review evidence, not production utilization."""
+    from .local_review_observations import summarize_observations
+    neo = _neo()
+    try:
+        with neo._session() as session:
+            return summarize_observations(session)
+    finally:
+        neo.close()
+
+
+
+@app.post("/api/fleet/magnitude-execution-observations/{receipt_id}")
+async def api_ingest_magnitude_execution_observation(
+    receipt_id: str,
+    request: Request,
+    publisher: str = Depends(magnitude_publisher_identity),
+):
+    """Accept one validated outbox receipt; ack only after a durable graph commit."""
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="application/json required")
+    lengths = request.headers.getlist("content-length")
+    if len(lengths) > 1:
+        raise HTTPException(status_code=400, detail="ambiguous content length")
+    if lengths:
+        try:
+            if int(lengths[0]) < 0 or int(lengths[0]) > 32_768:
+                raise HTTPException(status_code=413, detail="receipt body too large")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid content length") from exc
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 32_768:
+            raise HTTPException(status_code=413, detail="receipt body too large")
+        body.extend(chunk)
+    raw = bytes(body)
+
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+
+    try:
+        payload = json.loads(
+            raw,
+            object_pairs_hook=unique_fields,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="invalid receipt JSON") from exc
+    if type(payload) is not dict:
+        raise HTTPException(status_code=422, detail="one receipt object required")
+
+    from .magnitude_observations import import_receipt
+
+    if payload.get("receipt_id") != receipt_id:
+        raise HTTPException(status_code=409, detail="receipt path identity does not match payload")
+    try:
+        neo = _neo()
+        try:
+            with neo._session() as session:
+                acknowledgement = import_receipt(session, payload)
+            logging.getLogger(__name__).info(
+                "magnitude_observation_ingested publisher=%s receipt_id=%s",
+                publisher,
+                receipt_id,
+            )
+            return acknowledgement
+        finally:
+            neo.close()
+    except ValueError as exc:
+        message = str(exc)
+        if "uniqueness constraints missing" in message:
+            raise HTTPException(status_code=503, detail="observation schema is not ready") from exc
+        if "conflicting immutable" in message:
+            raise HTTPException(status_code=409, detail="receipt conflicts with an existing observation") from exc
+        raise HTTPException(status_code=422, detail="receipt validation failed") from exc
+    except ServiceUnavailable as exc:
+        raise HTTPException(status_code=503, detail="observation graph unavailable") from exc
+
+
+@app.get("/api/fleet/magnitude-execution-observations")
+def api_magnitude_execution_observations(user: str = Depends(auth)):
+    """Operator-only historical Magnitude receipts, never live capacity or admission."""
+    from .magnitude_observations import summarize_observations
+    neo = _neo()
+    try:
+        with neo._session() as session:
+            return summarize_observations(session)
+    finally:
+        neo.close()
+
+
 @app.get("/api/fleet/dashboard")
 def api_fleet_dashboard(user: str = Depends(auth)):
     """Unified fleet view: live router reports plus AssistX execution state."""
@@ -2563,6 +2715,7 @@ def api_fleet_dashboard(user: str = Depends(auth)):
     controllers: list[dict[str, Any]] = []
     skill_profiles: list[dict[str, Any]] = []
     kv_cache: dict[str, Any] = {"manifests": [], "summary": {}}
+    context_packets: list[dict[str, Any]] = []
     neo = _neo()
     try:
         with neo._session() as session:
@@ -2586,6 +2739,7 @@ def api_fleet_dashboard(user: str = Depends(auth)):
         controllers = Neo4jControllerStore(neo).list_status()
         skill_profiles = _improvement_cycle.status(neo, limit=500)["profiles"]
         kv_cache = neo.kv_cache_status(limit=500)
+        context_packets = neo.list_context_packets(limit=500)
     except Exception as exc:
         router_errors.append(f"assistx-control-state: {str(exc)[:240]}")
     finally:
@@ -2706,6 +2860,7 @@ def api_fleet_dashboard(user: str = Depends(auth)):
         value_matrix,
         skill_profiles=skill_profiles,
         cache_manifests=kv_cache.get("manifests") or [],
+        context_packets=context_packets,
     )
     diagnoses = [
         diagnose_incident(incident, {"nodes": nodes})
@@ -2714,16 +2869,24 @@ def api_fleet_dashboard(user: str = Depends(auth)):
 
     task_distribution = dict(executor._node_inflight)
     total_inflight = sum(task_distribution.values())
+    source_status = {
+        "router_configured": bool(base_url),
+        "router_ok": bool(network_map),
+        "projection_status": network_map.get("projection_status", "missing"),
+        "live_tailnet_status": live_tailnet.get("status", "unavailable"),
+        "live_tailnet_nodes": len(live_tailnet.get("nodes") or []),
+        "errors": router_errors,
+    }
+    self_healing_status = _self_healing.status()
+    benchmark_status = _benchmark_controller.status()
+    inference_state = {
+        "active_sessions": llm_client.get_inference_sessions(only_active=True),
+        "models_active": llm_client.get_active_inference_models(),
+        "session_count": len(llm_client.get_inference_sessions(only_active=True)),
+    }
     return {
         "timestamp": _now_ts(),
-        "source_status": {
-            "router_configured": bool(base_url),
-            "router_ok": bool(network_map),
-            "projection_status": network_map.get("projection_status", "missing"),
-            "live_tailnet_status": live_tailnet.get("status", "unavailable"),
-            "live_tailnet_nodes": len(live_tailnet.get("nodes") or []),
-            "errors": router_errors,
-        },
+        "source_status": source_status,
         "summary": {
             "total_nodes": len(nodes),
             "healthy_nodes": sum(1 for n in nodes if n["service_ok"]),
@@ -2736,7 +2899,7 @@ def api_fleet_dashboard(user: str = Depends(auth)):
         "models": models,
         "value_matrix": value_matrix,
         "benchmark_plan": benchmark_plan,
-        "benchmark_controller": _benchmark_controller.status(),
+        "benchmark_controller": benchmark_status,
         "controllers": controllers,
         "routing_regret": routing_regret,
         "loadout_simulation": loadout_simulation,
@@ -2746,12 +2909,9 @@ def api_fleet_dashboard(user: str = Depends(auth)):
         "kv_cache": kv_cache,
         "health_plan": health_plan,
         "diagnoses": diagnoses,
-        "self_healing": {**_self_healing.status(), "controls": controls},
-        "inference_state": {
-            "active_sessions": llm_client.get_inference_sessions(only_active=True),
-            "models_active": llm_client.get_active_inference_models(),
-            "session_count": len(llm_client.get_inference_sessions(only_active=True)),
-        },
+        "self_healing": {**self_healing_status, "controls": controls},
+        "inference_state": inference_state,
+        **derive_dashboard_health(nodes),
         "task_distribution": task_distribution,
         "task_summary": {
             "ready_llm": None,
@@ -4087,7 +4247,7 @@ else:
         raise HTTPException(status_code=503, detail="python-multipart is required for /upload-audio")
 
 @app.post("/api/tasks")
-def api_create_task(body: TaskCreateIn, user: str = Depends(auth)):
+def api_create_task(body: TaskCreateIn, request: Request, user: str = Depends(auth)):
     """Create a READY swarm task for fleet nodes to execute.
 
     Returns the created task_id. If ``task_id`` is supplied and already exists
@@ -4098,6 +4258,28 @@ def api_create_task(body: TaskCreateIn, user: str = Depends(auth)):
         payload = dict(body.payload or {})
         if body.correlation_id:
             payload.setdefault("correlation_id", body.correlation_id)
+        from .owner_identity import TaskOwnerError, authenticated_owner, owner_required
+        if owner_required():
+            try:
+                owner = authenticated_owner(request.scope, user)
+                result = neo.create_owned_task(
+                    title=body.title,
+                    task_type=body.task_type,
+                    status=body.status,
+                    kind=body.kind,
+                    required_capabilities=body.required_capabilities,
+                    target_agent_id=body.target_agent_id,
+                    priority=body.priority,
+                    payload=payload,
+                    idempotency_key=body.idempotency_key,
+                    preemptible=body.preemptible,
+                    max_migrations=body.max_migrations,
+                    owner=owner,
+                )
+            except (TaskOwnerError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return {"task_id":result.get("task_id"),
+                    "dispatch_id":result.get("dispatch_id")}
         result = neo.create_task_with_context(
             title=body.title,
             task_type=body.task_type,
@@ -5767,7 +5949,7 @@ def llm_stream(body: LLMStreamIn, user: str = Depends(auth)):
     Supports both Ollama and OpenAI-compatible (LM Studio) backends
     based on the LLM_BACKEND env var.
     """
-    from .llm_client import stream_chat, LLM_MODEL as _default_model
+    from .llm import get_llm_client, LLM_MODEL as _default_model
 
     model = body.model or _default_model
     if not model:
@@ -5787,7 +5969,7 @@ def llm_stream(body: LLMStreamIn, user: str = Depends(auth)):
 
     def gen():
         yield _sse("model", {"model": model})
-        for ev in stream_chat(msgs, model=model, options=body.options):
+        for ev in get_llm_client().stream_chat(msgs, model=model, options=body.options):
             ev_type = ev.get("event", "")
             ev_data = ev.get("data", "")
             yield _sse(ev_type, ev_data)

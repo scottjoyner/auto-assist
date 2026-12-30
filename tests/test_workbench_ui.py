@@ -1,11 +1,46 @@
 from pathlib import Path
+import os
 
 from fastapi.testclient import TestClient
 
+import pytest
+
+pytest.importorskip("langgraph", reason="assistx.api requires the optional langgraph dependency")
 from assistx.api_router import app
+from fastapi_route_compat import effective_routes
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTH = ("neo4j", "redacted-rotate-credentials")
+# Use the test runner's configured operator credentials rather than a
+# historical fixture password that differs from GitHub CI. This is test-only:
+# no runtime relaxation of Basic auth or trusted proxy headers.
+AUTH = (
+    os.environ.get("BASIC_AUTH_USER", "neo4j"),
+    os.environ.get("BASIC_AUTH_PASS", "redacted-rotate-credentials"),
+)
+
+
+def test_production_asgi_exposes_mobile_agent_contract_before_operator_use():
+    """The live api_router:app must mount the routes, not merely define them."""
+    expected = {
+        "/api/v1/auth/whoami": "GET",
+        "/api/v1/runtime/catalog": "GET",
+        "/api/v1/model/chat/completions": "POST",
+        "/api/v1/agent/chat/completions": "POST",
+    }
+    for path, method in expected.items():
+        matches = [
+            route for route in effective_routes(app)
+            if getattr(route, "path", None) == path
+            and method in (getattr(route, "methods", None) or set())
+        ]
+        assert len(matches) == 1, f"production mobile route missing or duplicated: {method} {path}"
+
+    # An unauthenticated request must not proceed into Hermes, model routing,
+    # or catalog lookup. OPTIONS proves path existence without executing it.
+    client = TestClient(app)
+    assert client.options("/api/v1/agent/chat/completions").status_code == 405
+    assert client.options("/api/v1/model/chat/completions").status_code == 405
+    assert client.get("/api/v1/auth/whoami").status_code in {401, 403}
 
 
 def test_workbench_route_renders_chat_first_surface():
@@ -21,6 +56,13 @@ def test_workbench_route_renders_chat_first_surface():
     assert "/static/js/workbench.js" in response.text
     assert "/static/css/workbench.css" in response.text
 
+
+
+
+def test_workbench_rejects_wrong_basic_identity_without_proxy_bypass():
+    client = TestClient(app)
+    response = client.get("/workbench", auth=(AUTH[0], "deliberately-incorrect-test-password"))
+    assert response.status_code == 401
 
 def test_workbench_uses_existing_hermes_agent_boundary_only():
     script = (ROOT / "static" / "js" / "workbench.js").read_text(encoding="utf-8")

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -15,6 +17,27 @@ from urllib.parse import urlparse
 
 import yaml
 from neo4j import GraphDatabase
+
+# This module is also loaded by review/CI using importlib's file-spec API.
+# Resolve the reviewed sibling verifier explicitly rather than importing an
+# arbitrary same-named module from the caller's Python sys.path.
+_THIS_SCRIPT = pathlib.Path(__file__)
+if _THIS_SCRIPT.name != "approve-runtime-projection.py" or _THIS_SCRIPT.is_symlink():
+    raise RuntimeError("owner approval publisher must be the reviewed script")
+_THIS_SCRIPT = _THIS_SCRIPT.resolve(strict=True)
+_VERIFIER_PATH = _THIS_SCRIPT.with_name("runtime_owner_approval_receipt.py")
+if _VERIFIER_PATH.is_symlink():
+    raise RuntimeError("owner approval verifier must not be a symlink")
+_VERIFIER_SPEC = importlib.util.spec_from_file_location(
+    "_assistx_independent_owner_approval_verifier", _VERIFIER_PATH.resolve(strict=True)
+)
+if _VERIFIER_SPEC is None or _VERIFIER_SPEC.loader is None:
+    raise RuntimeError("owner approval verifier is unavailable")
+_VERIFIER = importlib.util.module_from_spec(_VERIFIER_SPEC)
+_VERIFIER_SPEC.loader.exec_module(_VERIFIER)
+load_root_owned_key = _VERIFIER.load_root_owned_key
+read_receipt = _VERIFIER.read_receipt
+verify_receipt = _VERIFIER.verify_receipt
 
 
 _TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
@@ -64,6 +87,70 @@ def _private_url(value: Any) -> bool:
         or address in _TAILSCALE
     )
 
+
+# The roster is an independently supplied *coverage guard*, NOT authorization.
+# Operator identity, physical evidence and signed admission are checked elsewhere.
+def load_required_node_roster(path: pathlib.Path | None) -> dict[str, Any]:
+    if path is None:
+        raise ValueError("explicit --required-nodes-file is mandatory for apply")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("required-node roster must be a regular non-symlinked file")
+    mode = path.stat().st_mode
+    if mode & 0o022:
+        raise ValueError("required-node roster must not be group/world writable")
+    if path.stat().st_size > 16384:
+        raise ValueError("required-node roster exceeds 16 KiB")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("invalid required-node roster JSON") from exc
+    if not isinstance(payload, dict) or set(payload) != {
+        "schema_version", "generation", "expected_current_generation",
+        "approval_id", "node_ids"
+    }:
+        raise ValueError("required-node roster schema is invalid")
+    if type(payload["schema_version"]) is not int or payload["schema_version"] != 1:
+        raise ValueError("required-node roster schema_version must be 1")
+    for field in ("generation", "expected_current_generation"):
+        value = payload[field]
+        if type(value) is not int or value < 0 or value >= 2**63:
+            raise ValueError(f"required-node roster {field} is invalid")
+    if payload["generation"] != payload["expected_current_generation"] + 1:
+        raise ValueError("required-node roster generation must advance by one")
+    if not isinstance(payload["approval_id"], str) or not _known(payload["approval_id"]):
+        raise ValueError("required-node roster approval_id is invalid")
+    nodes = payload["node_ids"]
+    if not isinstance(nodes, list) or not 2 <= len(nodes) <= 64:
+        raise ValueError("required-node roster must cover 2-64 distinct nodes")
+    if any(not isinstance(node, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", node
+    ) for node in nodes) or len(set(nodes)) != len(nodes):
+        raise ValueError("required-node roster has invalid or duplicate node IDs")
+    return payload
+
+
+def validate_required_node_coverage(
+    manifest: dict[str, Any], roster: dict[str, Any] | None
+) -> None:
+    """Fail BEFORE any graph writes if a manifest omits an independently listed node."""
+    if not isinstance(roster, dict):
+        raise ValueError("missing independent required-node roster")
+    if manifest.get("generation") != roster.get("generation") or (
+        manifest.get("expected_current_generation")
+        != roster.get("expected_current_generation")
+    ) or manifest.get("approval_id") != roster.get("approval_id"):
+        raise ValueError("required-node roster and manifest identity differ")
+    runtimes = manifest.get("runtimes")
+    if not isinstance(runtimes, list):
+        raise ValueError("manifest runtime list missing")
+    ids = [r.get("node_id") for r in runtimes if isinstance(r, dict)]
+    expected = roster.get("node_ids")
+    if len(ids) != len(runtimes) or any(not isinstance(x, str) for x in ids) or (
+        not isinstance(expected, list) or not 2 <= len(expected) <= 64
+    ) or any(not isinstance(x, str) for x in expected) or (
+        len(ids) != len(set(ids))
+    ) or set(ids) != set(expected):
+        raise ValueError("manifest does not exactly cover independent required-node roster")
 
 def _canonical(payload: dict[str, Any]) -> bytes:
     return json.dumps(
@@ -225,6 +312,9 @@ def validate_manifest(payload: dict[str, Any]) -> ValidatedManifest:
                 failures.append(f"{model_label}.capabilities must be a non-empty list")
             elif "local_only" not in {str(item) for item in capabilities}:
                 failures.append(f"{model_label}.capabilities must include local_only")
+            task_family_scores = model.get("task_family_scores")
+            if task_family_scores is not None and not isinstance(task_family_scores, dict):
+                failures.append(f"{model_label}.task_family_scores must be a mapping")
 
     if failures:
         raise ValueError("; ".join(sorted(set(failures))))
@@ -235,23 +325,47 @@ def validate_manifest(payload: dict[str, Any]) -> ValidatedManifest:
     )
 
 
-def _apply_transaction(tx: Any, manifest: ValidatedManifest, now_ms: int) -> dict[str, Any]:
+def _apply_transaction(
+    tx: Any, manifest: ValidatedManifest, now_ms: int,
+    required_roster: dict[str, Any],
+    owner_receipt: dict[str, Any] | None = None,
+    owner_key: Any = None,
+) -> dict[str, Any]:
+    # Preserve the original independent-roster preflight contract (including
+    # older four-argument callers), without ever permitting unsigned writes.
     payload = manifest.payload
+    validate_required_node_coverage(payload, required_roster)
+    if owner_receipt is None or owner_key is None:
+        raise ValueError("independent_owner_signed_receipt_required")
+    # Reverify receipt time inside the write transaction. Cannot proceed on a
+    # receipt that expired during connection/retry; verification occurs BEFORE
+    # the first Neo4j mutation. The generation CAS stays mandatory.
+    roster_checksum = hashlib.sha256(_canonical(required_roster)).hexdigest()
+    owner_receipt_sha256 = verify_receipt(
+        manifest, owner_receipt, owner_key,
+        required_roster_sha256=roster_checksum, now_ms=now_ms
+    )
     generation = int(payload["generation"])
     expected = int(payload["expected_current_generation"])
     expires_at_ts = now_ms + int(payload["ttl_seconds"]) * 1000
+    # Update the generation PROPERTY atomically, under Neo4j's write lock,
+    # before retiring any approved runtimes. A standalone read-then-compare
+    # can race concurrent writers. In the mismatch case the exception aborts
+    # the transaction, rolling this increment back with zero other changes.
     state = tx.run(
         """
         MERGE (s:FleetProjectionState {name:'canonical'})
         ON CREATE SET s.generation=0, s.status='uninitialized',
                       s.created_at=datetime(), s.created_at_ts=timestamp()
-        RETURN coalesce(s.generation, 0) AS generation
+        SET s.generation=coalesce(s.generation,0)+1
+        RETURN s.generation AS generation
         """
     ).single()
-    current = int(state["generation"] if state else 0)
-    if current != expected:
+    granted = int(state["generation"] if state else -1)
+    if granted != generation:
         raise RuntimeError(
-            f"generation compare-and-swap failed: expected {expected}, current {current}"
+            f"generation compare-and-swap failed: expected {expected}, "
+            f"current {granted - 1}"
         )
 
     tx.run(
@@ -389,6 +503,11 @@ def _apply_transaction(tx: Any, manifest: ValidatedManifest, now_ms: int) -> dic
                 SET artifact.quantization=$quantization,
                     artifact.context_length=$context_length,
                     artifact.capabilities_json=$capabilities_json,
+                    artifact.task_family_scores_json = CASE
+                        WHEN $task_family_scores_json IS NULL
+                        THEN artifact.task_family_scores_json
+                        ELSE $task_family_scores_json
+                    END,
                     artifact.updated_at=datetime(),
                     artifact.updated_at_ts=timestamp()
                 WITH artifact
@@ -421,6 +540,11 @@ def _apply_transaction(tx: Any, manifest: ValidatedManifest, now_ms: int) -> dic
                 quantization=model["quantization"],
                 context_length=int(model["context_length"]),
                 capabilities_json=json.dumps(sorted(set(model["capabilities"]))),
+                task_family_scores_json=(
+                    json.dumps(model["task_family_scores"], sort_keys=True)
+                    if isinstance(model.get("task_family_scores"), dict)
+                    else None
+                ),
                 evidence_ref=model["evidence_ref"],
                 generation=generation,
                 approved_by=payload["approved_by"],
@@ -429,6 +553,14 @@ def _apply_transaction(tx: Any, manifest: ValidatedManifest, now_ms: int) -> dic
                 expires_at_ts=expires_at_ts,
             ).consume()
 
+    # Check the owner receipt has not expired while preparing writes.
+    # Any expiration aborts the entire transaction, including the CAS and
+    # all staged node updates; do not permit a late grant at commit time.
+    verify_receipt(
+        manifest, owner_receipt, owner_key,
+        required_roster_sha256=roster_checksum,
+        now_ms=int(time.time() * 1000),
+    )
     tx.run(
         """
         MATCH (s:FleetProjectionState {name:'canonical'})
@@ -438,6 +570,7 @@ def _apply_transaction(tx: Any, manifest: ValidatedManifest, now_ms: int) -> dic
             s.approved_by=$approved_by,
             s.approval_id=$approval_id,
             s.manifest_checksum=$manifest_checksum,
+            s.owner_approval_receipt_sha256=$owner_approval_receipt_sha256,
             s.expires_at_ts=$expires_at_ts,
             s.updated_at=datetime(), s.updated_at_ts=timestamp()
         """,
@@ -446,12 +579,14 @@ def _apply_transaction(tx: Any, manifest: ValidatedManifest, now_ms: int) -> dic
         approved_by=payload["approved_by"],
         approval_id=payload["approval_id"],
         manifest_checksum=manifest.checksum,
+        owner_approval_receipt_sha256=owner_receipt_sha256,
         expires_at_ts=expires_at_ts,
     ).consume()
     return {
         "generation": generation,
         "revision": payload["revision"],
         "manifest_checksum": manifest.checksum,
+        "owner_approval_receipt_sha256": owner_receipt_sha256,
         "runtime_count": runtime_count,
         "model_count": model_count,
         "access_path_count": path_count,
@@ -468,6 +603,9 @@ def main() -> int:
     )
     parser.add_argument("manifest", type=pathlib.Path)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--owner-approval-receipt", type=pathlib.Path,
+                        help="fresh independent owner signature (required for --apply)")
+    parser.add_argument("--required-nodes-file", type=pathlib.Path)
     parser.add_argument("--evidence-output", type=pathlib.Path)
     args = parser.parse_args()
 
@@ -476,6 +614,10 @@ def main() -> int:
         if not isinstance(payload, dict):
             raise ValueError("manifest root must be a mapping")
         manifest = validate_manifest(payload)
+        required_roster = None
+        if args.apply or args.required_nodes_file is not None:
+            required_roster = load_required_node_roster(args.required_nodes_file)
+            validate_required_node_coverage(manifest.payload, required_roster)
     except (OSError, yaml.YAMLError, ValueError) as exc:
         print(f"RUNTIME_PROJECTION_APPROVAL: BLOCKED {exc}", file=sys.stderr)
         return 2
@@ -490,6 +632,25 @@ def main() -> int:
         "runtime_count": len(manifest.payload["runtimes"]),
     }
     if args.apply:
+        # The runtime service cannot sign its own operator authorization.
+        # This trust root must be independently provisioned by an admin.
+        # Reject all unsigned, stale, or manifest-mismatched approvals BEFORE
+        # any Neo4j connection or writes, even if DB credentials are present.
+        try:
+            if args.owner_approval_receipt is None:
+                raise ValueError("independent_owner_signed_receipt_required")
+            owner_key = load_root_owned_key()
+            owner_receipt = read_receipt(args.owner_approval_receipt)
+            roster_checksum = hashlib.sha256(_canonical(required_roster)).hexdigest()
+            receipt_hash = verify_receipt(
+                manifest, owner_receipt, owner_key,
+                required_roster_sha256=roster_checksum,
+                now_ms=int(time.time()*1000),
+            )
+        except (ValueError, OSError) as exc:
+            print(f"RUNTIME_PROJECTION_APPROVAL: BLOCKED {type(exc).__name__}", file=sys.stderr)
+            return 2
+        summary["owner_approval_receipt_sha256"] = receipt_hash
         uri = os.getenv("NEO4J_URI", "").strip()
         user = os.getenv("NEO4J_USER", "neo4j").strip()
         password = os.getenv("NEO4J_PASSWORD", "").strip()
@@ -507,6 +668,9 @@ def main() -> int:
                     _apply_transaction,
                     manifest,
                     int(time.time() * 1000),
+                    required_roster,
+                    owner_receipt,
+                    owner_key,
                 )
         except Exception as exc:
             print(
