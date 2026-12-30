@@ -1,6 +1,8 @@
 import os
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from subprocess_reference import Outcome, Request, execute
 
 
@@ -56,3 +58,25 @@ class SubprocessTests(unittest.TestCase):
                        {"max_output_bytes": 1048577}, {"argv": ("/x", "\0")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 Request(**({"argv": (sys.executable,)} | kwargs))
+
+    def test_untyped_and_subclass_requests_rejected_before_spawn(self):
+        class UncheckedRequest(Request):
+            pass
+
+        valid = Request((sys.executable,))
+        for value in (SimpleNamespace(**vars(valid)), UncheckedRequest(valid.argv)):
+            with self.subTest(kind=type(value).__name__), patch(
+                    "subprocess_reference.subprocess.Popen") as spawn:
+                with self.assertRaisesRegex(ValueError, "typed request required"):
+                    execute(value)
+                spawn.assert_not_called()
+
+    def test_reconstructed_invalid_request_rejected_before_spawn(self):
+        for name, value in (("argv", ("relative",)), ("timeout_s", 0),
+                            ("max_output_bytes", 1048577)):
+            request = Request((sys.executable,))
+            object.__setattr__(request, name, value)
+            with self.subTest(field=name), patch("subprocess_reference.subprocess.Popen") as spawn:
+                with self.assertRaises(ValueError):
+                    execute(request)
+                spawn.assert_not_called()

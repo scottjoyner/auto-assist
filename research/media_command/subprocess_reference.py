@@ -50,6 +50,9 @@ def execute(request: Request) -> Receipt:
     post-spawn work; cleanup has a separate one-second reap budget. Escaped
     descendants and external side effects are outside this reference contract.
     """
+    if type(request) is not Request:
+        raise ValueError("typed request required")
+    Request.__post_init__(request)
     if os.name != "posix":
         raise NotImplementedError("POSIX reference only")
     try:
