@@ -1,0 +1,10 @@
+test_canonical_bounds_and_snapshot (test_native_result_browser.ResultTests.test_canonical_bounds_and_snapshot) ... ok
+test_exact_cross_runtime_result (test_native_result_browser.ResultTests.test_exact_cross_runtime_result) ... ok
+test_pin_and_substitution_refusals (test_native_result_browser.ResultTests.test_pin_and_substitution_refusals) ... ok
+test_rehashed_manifest_and_candidate_refused (test_native_result_browser.ResultTests.test_rehashed_manifest_and_candidate_refused) ... ok
+test_rehashed_result_fields_refused (test_native_result_browser.ResultTests.test_rehashed_result_fields_refused) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 6.983s
+
+OK
