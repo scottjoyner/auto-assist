@@ -1,0 +1,7 @@
+# MC-FLEET-003U — isolated measured-profile validator
+
+2026-12-31. Base 1fc49cfc10194b57df83aa4ab59206258a5c98f1. Inspected README, paired producer, recorded report and reuse regression source. No 003U branch matched the branch search. New read-only standard-library validator checks the external report pin, fixed census, pair ordering, source and result identities, duration sums, encoder counts, summary accounting and retention budget. No strategy selection or execution authorization.
+
+Isolated local synthetic fixtures: python3 -B -m unittest -v test_measured_reuse_profile (run with the two new files in an isolated scratch directory). Ran 6 tests in 0.008s; OK. Includes 17 malformed report mutations and three invalid budgets. Git blob pins: source da6934d01ebc9c11344247ea6adbf5e33909d3d2, tests 6841b76c59bacd772cbd1a7e91f6b91dc765c23d.
+
+Limits: original historical report inspected but not independently replayed by the new validator; no full regression, native Magnitude integration, FFmpeg execution, hosted CI invocation or fleet qualification. Digest fields are checked for format and consistency, not proof of underlying media custody. Median arithmetic uses Python numeric semantics. Retention count is not physical storage overhead. Next: pin and replay the actual report, tighten numeric bounds and qualify native consumer parity. Production HOLD, MC-009 NAS reconciliation pending. No commercial deliverables produced.
