@@ -2,7 +2,8 @@
 import hashlib
 import json
 import re
-from statistics import median
+from decimal import Decimal, DecimalException
+from fractions import Fraction
 
 
 def require(condition, reason):
@@ -28,13 +29,31 @@ def unique_object(items):
     return result
 
 
+def exact_median(values):
+    """Return a JSON-compatible exact median or refuse an unrepresentable half."""
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    total = ordered[middle - 1] + ordered[middle]
+    if total % 2 == 0:
+        return total // 2
+    exact = Fraction(total, 2)
+    result = float(exact)
+    require(result == exact, 'median not exactly representable')
+    return result
+
+
+def reject_constant(value):
+    raise ValueError('non-finite JSON number')
+
+
 def validate(raw, *, expected_sha256, retention_budget_bytes):
     """Validate exact pinned bytes and fixed four-source/two-repeat census."""
     require(type(raw) is bytes and len(raw) <= 65536, 'report size/type')
     require(hashlib.sha256(raw).hexdigest() == digest(expected_sha256), 'report pin')
     budget = integer(retention_budget_bytes)
     try:
-        report = json.loads(raw, object_pairs_hook=unique_object)
+        report = json.loads(raw, object_pairs_hook=unique_object,
+                            parse_float=Decimal, parse_constant=reject_constant)
         require(report['schema'] == 'mc-native-render-paired-competition-v1', 'schema')
         require(report['fixture_only'] is True and report['publication'] == 'HOLD'
                 and report['promotion_authorized'] is False
@@ -78,14 +97,18 @@ def validate(raw, *, expected_sha256, retention_budget_bytes):
                     require(integer(row['encoder_invocations']) == encodes, 'encoder census')
                     output.append(total)
         summary = dict(pairs=8, fresh_total_ns=sum(fresh), reuse_total_ns=sum(reuse),
-                       fresh_median_ns=median(fresh), reuse_median_ns=median(reuse),
+                       fresh_median_ns=exact_median(fresh), reuse_median_ns=exact_median(reuse),
                        reuse_wins=sum(r < f for f, r in zip(fresh, reuse)),
                        enrollment_total_ns=enrollment, retained_bytes=retained,
                        fresh_encodes=8, reuse_encodes=0)
         require(set(report['summary']) == set(summary), 'summary keys')
         for key, value in summary.items():
             actual = report['summary'][key]
-            require(type(actual) in (int, float) and actual == value, 'summary arithmetic')
+            if key in ('fresh_median_ns', 'reuse_median_ns'):
+                require(type(actual) in (int, Decimal) and actual == Decimal(value),
+                        'summary arithmetic')
+            else:
+                require(type(actual) is int and actual == value, 'summary arithmetic')
         lifecycle = integer(sum(reuse) + enrollment)
         integer(sum(fresh)); integer(retained)
         return dict(summary, reuse_with_enrollment_ns=lifecycle,
@@ -94,5 +117,5 @@ def validate(raw, *, expected_sha256, retention_budget_bytes):
                     retention_budget_met=retained <= budget,
                     selected_strategy=None, execution_authorized=False,
                     promotion_authorized=False, publication='HOLD')
-    except (KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+    except (KeyError, TypeError, AttributeError, OverflowError, RecursionError, DecimalException) as exc:
         raise ValueError('invalid report structure') from exc
