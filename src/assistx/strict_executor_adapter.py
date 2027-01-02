@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -232,6 +236,287 @@ def install_strict_executor_adapter(adapter: Any) -> None:
                 return None
             raise
 
+    def strata_task_v2_ready(self) -> tuple[bool, str]:
+        """Check deployment prerequisites before the poller claims a V2 task."""
+        binary = os.getenv("ASSISTX_STRATA_TASK_V2_BIN", "").strip()
+        policy = os.getenv("ASSISTX_STRATA_TRUSTED_POLICY", "").strip()
+        policy_sha = os.getenv("ASSISTX_STRATA_TRUSTED_POLICY_SHA256", "").strip()
+        spool_override = os.getenv("ASSISTX_STRATA_TASK_SPOOL_DIR", "").strip()
+        spool = spool_override or tempfile.gettempdir()
+        if not binary or not os.path.isabs(binary) or not os.access(binary, os.X_OK):
+            return False, "strata_v2_binary_not_provisioned"
+        try:
+            binary_stat = os.stat(binary, follow_symlinks=False)
+        except OSError:
+            return False, "strata_v2_binary_not_provisioned"
+        if not stat.S_ISREG(binary_stat.st_mode):
+            return False, "strata_v2_binary_must_be_regular_file"
+        if not policy or not os.path.isabs(policy):
+            return False, "strata_v2_trust_policy_not_provisioned"
+        if len(policy_sha) != 64 or any(char not in "0123456789abcdef" for char in policy_sha):
+            return False, "strata_v2_trust_policy_digest_invalid"
+        try:
+            parent = os.path.dirname(policy)
+            parent_stat = os.stat(parent, follow_symlinks=False)
+            spool_stat = os.stat(spool, follow_symlinks=False)
+        except OSError:
+            return False, "strata_v2_private_input_or_spool_unavailable"
+        if (
+            not stat.S_ISDIR(parent_stat.st_mode)
+            or parent_stat.st_uid != os.geteuid()
+            or stat.S_IMODE(parent_stat.st_mode) & 0o077
+        ):
+            return False, "strata_v2_policy_parent_must_be_private_and_owned"
+        policy_fd = -1
+        try:
+            policy_fd = os.open(policy, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            policy_stat = os.fstat(policy_fd)
+            if (
+                not stat.S_ISREG(policy_stat.st_mode)
+                or policy_stat.st_uid != os.geteuid()
+                or policy_stat.st_nlink != 1
+                or stat.S_IMODE(policy_stat.st_mode) & 0o077
+                or not 0 < policy_stat.st_size <= 65536
+            ):
+                return False, "strata_v2_policy_file_must_be_private_regular_single_link_and_bounded"
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = os.read(policy_fd, 8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 65536:
+                    return False, "strata_v2_policy_file_exceeds_size_bound"
+                digest.update(chunk)
+            if total != policy_stat.st_size:
+                return False, "strata_v2_policy_file_changed_during_preflight"
+            if digest.hexdigest() != policy_sha:
+                return False, "strata_v2_policy_digest_mismatch"
+        except OSError:
+            return False, "strata_v2_policy_file_unavailable_or_symlinked"
+        finally:
+            if policy_fd >= 0:
+                os.close(policy_fd)
+        if not stat.S_ISDIR(spool_stat.st_mode):
+            return False, "strata_v2_spool_parent_not_directory"
+        if spool_override and (
+            spool_stat.st_uid != os.geteuid() or stat.S_IMODE(spool_stat.st_mode) & 0o077
+        ):
+            return False, "strata_v2_spool_must_be_private_and_owned"
+        if not spool_override and not (stat.S_IMODE(spool_stat.st_mode) & stat.S_ISVTX):
+            return False, "strata_v2_default_temp_parent_must_be_sticky"
+        return True, "ready"
+
+    def run_strata_task_v2(self, task_id: str, session_id: str, task: dict[str, Any]) -> dict[str, Any]:
+        """Run the native SensorGraph worker under the current live AssistX claim.
+
+        Only the claim-authenticated poller calls this after claim_task(). Trust
+        policy and binary paths are service configuration, never task fields.
+        The task token stays in this process; the native child receives no API
+        credential and cannot create or complete AssistX claims.
+        """
+        if (task_id != self._active_task_id or session_id != self._active_session_id
+                or not self.task_token or self._lease_lost.is_set()):
+            return {"success": False, "error": "active_executor_claim_required"}
+        claims = dict(self.task_claims)
+        # The token issuer intentionally omits jti from the response's metadata
+        # projection, while the signed bearer itself retains it. The API's live
+        # JWT middleware validates that signature/JTI on every heartbeat and
+        # completion; do not require a field that the issuer never returns here.
+        required_scopes = {"heartbeat", "complete"}
+        scopes = claims.get("scopes")
+        if (claims.get("task_id") != task_id or claims.get("claim_id") != self._active_claim_id
+                or claims.get("agent_id") != adapter.AGENT_ID
+                or not required_scopes.issubset(set(scopes or []))
+                or type(claims.get("projection_generation")) is not int
+                or claims["projection_generation"] <= 0
+                or type(claims.get("exp")) is not int or claims["exp"] <= int(time.time()) + 5):
+            return {"success": False, "error": "executor_claim_scope_or_expiry_invalid"}
+        owner_issuer = claims.get("owner_issuer")
+        owner_subject = claims.get("owner_subject")
+        if (not isinstance(owner_issuer, str) or not owner_issuer
+                or not isinstance(owner_subject, str) or not owner_subject):
+            return {"success": False, "error": "canonical_task_owner_claim_missing"}
+
+        task_body = task.get("payload") or task.get("payload_json") or {}
+        if isinstance(task_body, str):
+            try:
+                task_body = json.loads(task_body)
+            except json.JSONDecodeError:
+                task_body = {}
+        if not isinstance(task_body, dict):
+            return {"success": False, "error": "invalid_task_payload"}
+        evidence = task_body.get("sensorgraft_strata_v2")
+        if not isinstance(evidence, dict):
+            return {"success": False, "error": "sensorgraft_strata_v2_payload_missing"}
+        allowed = {"field_name", "row_index", "source_envelope", "custody_envelope", "replay_proof", "result_bytes"}
+        if set(evidence) != allowed:
+            return {"success": False, "error": "sensorgraft_strata_v2_payload_shape_invalid"}
+        execution_attempt = task.get("execution_attempt")
+        if type(execution_attempt) is not int or execution_attempt <= 0:
+            return {"success": False, "error": "task_execution_attempt_invalid"}
+
+        ready, readiness_error = strata_task_v2_ready(self)
+        if not ready:
+            return {"success": False, "error": readiness_error}
+        binary = os.getenv("ASSISTX_STRATA_TASK_V2_BIN", "").strip()
+        policy = os.getenv("ASSISTX_STRATA_TRUSTED_POLICY", "").strip()
+        policy_sha = os.getenv("ASSISTX_STRATA_TRUSTED_POLICY_SHA256", "").strip()
+        spool_override = os.getenv("ASSISTX_STRATA_TASK_SPOOL_DIR", "").strip()
+        # The container's default /tmp must be sticky; each invocation gets a
+        # separate owner-only TemporaryDirectory beneath it.
+        spool = spool_override or tempfile.gettempdir()
+
+        request = {
+            "schema": "assistx.strata-task.v2", "task_id": task_id,
+            "claim_id": self._active_claim_id, "agent_id": adapter.AGENT_ID,
+            "owner_issuer": owner_issuer, "owner_subject": owner_subject,
+            "projection_generation": claims["projection_generation"],
+            "execution_attempt": execution_attempt, **evidence,
+        }
+        proc: subprocess.Popen[str] | None = None
+        try:
+            request_bytes = json.dumps(
+                request, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            if not request_bytes or len(request_bytes) > 1_048_576:
+                return {"success": False, "error": "strata_v2_request_size_invalid"}
+            with tempfile.TemporaryDirectory(prefix="assistx-strata-v2-", dir=spool) as directory:
+                request_path = os.path.join(directory, "request.json")
+                journal_path = os.path.join(directory, "receipt.journal")
+                snapshot_path = os.path.join(directory, "snapshot.journal")
+                fd = os.open(request_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(request_bytes)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                now_unix = str(int(time.time()))
+                command = [binary, request_path, policy, policy_sha, now_unix, journal_path, snapshot_path]
+                remaining = max(0, claims["exp"] - int(time.time()) - 3)
+                timeout = min(max(1, int(os.getenv("ASSISTX_STRATA_TASK_TIMEOUT", "240"))), remaining)
+                if timeout < 5:
+                    return {"success": False, "error": "executor_claim_too_close_to_expiry"}
+                started = time.monotonic()
+                child_env = {
+                    key: os.environ[key]
+                    for key in ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH")
+                    if os.environ.get(key) is not None
+                }
+                proc = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=child_env,
+                    start_new_session=(os.name == "posix"),
+                )
+                self._active_process = proc
+                error = ""
+                stdout = stderr = ""
+                deadline = started + timeout
+                while True:
+                    if self._lease_lost.is_set():
+                        error = "executor_lease_lost"
+                        _terminate_process(proc)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        error = "timeout"
+                        _terminate_process(proc)
+                        break
+                    try:
+                        # communicate() drains both pipes while waiting; polling
+                        # first can deadlock when a receipt/export fills stdout.
+                        stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if error:
+                    stdout, stderr = proc.communicate()
+                self._active_process = None
+                elapsed = time.monotonic() - started
+                if error:
+                    return {"success": False, "error": error, "stderr": (stderr or "")[-4000:], "elapsed": elapsed}
+                if proc.returncode != 0:
+                    return {
+                        "success": False,
+                        "error": f"strata_v2_exit_{proc.returncode}",
+                        "stderr": (stderr or "")[-4000:],
+                        "elapsed": elapsed,
+                    }
+                if self._lease_lost.is_set() or not self.task_token:
+                    return {"success": False, "error": "executor_lease_lost", "elapsed": elapsed}
+                try:
+                    result = json.loads(stdout or "")
+                except json.JSONDecodeError:
+                    return {
+                        "success": False,
+                        "error": "strata_v2_invalid_result_json",
+                        "stderr": (stderr or "")[-4000:],
+                        "elapsed": elapsed,
+                    }
+                export = result.get("export") if isinstance(result, dict) else None
+                records = export.get("records") if isinstance(export, dict) else None
+                journal_head = result.get("journal_head") if isinstance(result, dict) else None
+                def valid_hash(value: Any) -> bool:
+                    return (
+                        isinstance(value, str)
+                        and len(value) == 64
+                        and all(char in "0123456789abcdef" for char in value)
+                    )
+                if (
+                    not isinstance(result, dict)
+                    or result.get("schema") != "assistx.strata-task-result.v2"
+                    or result.get("task_id") != task_id
+                    or result.get("claim_id") != self._active_claim_id
+                    or result.get("agent_id") != adapter.AGENT_ID
+                    or result.get("projection_generation") != claims["projection_generation"]
+                    or result.get("execution_attempt") != execution_attempt
+                    or result.get("production_admission") is not False
+                    or not valid_hash(journal_head)
+                    or not valid_hash(result.get("request_sha256"))
+                    or not valid_hash(result.get("result_sha256"))
+                    or not valid_hash(result.get("capability_id"))
+                    or not valid_hash(result.get("dispatch_provenance_sha256"))
+                    or not isinstance(export, dict)
+                    or export.get("complete") is not True
+                    or export.get("production_admission") is not False
+                    or export.get("read_only") is not True
+                    or export.get("journal_head") != journal_head
+                    or export.get("batch_head") != journal_head
+                    or not isinstance(records, list)
+                    or len(records) != 1
+                ):
+                    return {
+                        "success": False,
+                        "error": "strata_v2_result_identity_or_receipt_mismatch",
+                        "elapsed": elapsed,
+                    }
+                for output_path in (journal_path, snapshot_path):
+                    output_stat = os.stat(output_path, follow_symlinks=False)
+                    if (not stat.S_ISREG(output_stat.st_mode) or output_stat.st_uid != os.geteuid()
+                            or output_stat.st_nlink != 1 or stat.S_IMODE(output_stat.st_mode) & 0o077
+                            or output_stat.st_size <= 0):
+                        return {"success": False, "error": "strata_v2_receipt_file_invalid", "elapsed": elapsed}
+                return {
+                    "success": True,
+                    "result": result,
+                    "output": json.dumps(result, separators=(",", ":")),
+                    "elapsed": elapsed,
+                }
+        except Exception as exc:
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        _terminate_process(proc)
+                    proc.communicate(timeout=2.0)
+                except Exception:
+                    logger.exception("failed to reap SensorGraph V2 child task=%s", task_id)
+            self._active_process = None
+            logger.exception("SensorGraph V2 worker failed task=%s", task_id)
+            return {"success": False, "error": f"strata_v2_worker_error:{type(exc).__name__}", "elapsed": 0.0}
+
     def get_context(self, task_id: str, query: str):
         if self._lease_lost.is_set():
             return {}
@@ -449,6 +734,8 @@ def install_strict_executor_adapter(adapter: Any) -> None:
         adapter.AssistXClient._request = client_request
         adapter.AssistXClient.claim_task = claim_task
         adapter.AssistXClient.get_context = get_context
+        adapter.AssistXClient.strata_task_v2_ready = strata_task_v2_ready
+        adapter.AssistXClient.run_strata_task_v2 = run_strata_task_v2
         adapter.AssistXClient.heartbeat = heartbeat
         adapter.AssistXClient.complete_task = complete_task
         adapter.run_hermes = strict_run_hermes
