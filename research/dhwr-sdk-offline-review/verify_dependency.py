@@ -9,7 +9,7 @@ for line in (ROOT/'sensorgraft.manifest').read_text().splitlines():
     if path in expected: raise SystemExit('duplicate manifest path')
     expected[path]=sha
 actual={}
-for base in ['src','tests','examples','Cargo.toml','Cargo.lock']:
+for base in ['src','tests','examples','Cargo.toml','Cargo.lock','research/mfck']:
     root=dependency/base
     for p in ([root] if root.is_file() else root.rglob('*')):
         if p.is_symlink(): raise SystemExit('symlink in build scope')
